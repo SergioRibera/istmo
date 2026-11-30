@@ -56,7 +56,8 @@ pub fn channels_from_build(hex: Option<&str>) -> Vec<ChannelSpec> {
 /// `None` when the app bundles none or does not build with
 /// `istmo-build`. Hand it to `DesktopNotificationsBuilder::with_sound_dir`:
 /// Linux then plays `Sound::Named(name)` from it through the fdo
-/// `sound-file` hint. The path is the build's `OUT_DIR`, so it serves
+/// `sound-file` hint, or as a sealed memfd on the notification portal
+/// (version 2). The path is the build's `OUT_DIR`, so it serves
 /// `cargo run`; a packaged app passes the directory it installs the
 /// sounds to instead.
 #[macro_export]
@@ -66,8 +67,8 @@ macro_rules! bundled_sounds {
     };
 }
 
-/// The file in `dir` that plays `name` through the fdo `sound-file`
-/// hint: `<name>.oga`, `<name>.ogg` or `<name>.wav`, the first present.
+/// The file in `dir` that plays `name` (fdo `sound-file` hint, portal
+/// memfd): `<name>.oga`, `<name>.ogg` or `<name>.wav`, the first present.
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 pub(crate) fn bundled_sound_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     if name.is_empty() || name.contains(['/', '\\', '.']) {
