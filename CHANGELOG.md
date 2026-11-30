@@ -51,7 +51,9 @@
   dismissals while running), KDE Plasma job views for progress, and the
   notification portal v1 / v2 in Flatpak, Snap and registered host apps
   (reply and call purposes, exported actions through
-  `org.freedesktop.Application.ActivateAction`). `LinuxOptions` sets the
+  `org.freedesktop.Application.ActivateAction`; v2 icons from files and
+  bundled sounds as sealed memfd `file-descriptor` values, v1 icon
+  bytes). `LinuxOptions` sets the
   app id and the route; `take_activation_token()` hands back the XDG
   activation token of the latest activation.
 - `istmo-notifications` web host (`WebNotifications`, `wasm32`): the

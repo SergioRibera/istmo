@@ -236,7 +236,10 @@ else `with_app_id`, else the executable's name.
   tap while it is closed; that needs a D-Bus `.service` file for the app
   id and `DBusActivatable=true` in the desktop file (packaging writes
   both). Reply buttons and call buttons use the portal's purposes where
-  it supports them.
+  it supports them. Image files and bundled sounds go to portal v2 as
+  sealed memfds (`file-descriptor`; v1 gets the icon bytes). The portal
+  has no sound names: a `Sound::Named` without a bundled file plays the
+  default sound.
 - Call `desktop::linux::take_activation_token()` when a response raises
   a window: it hands back the XDG activation token the server or portal
   sent, so the compositor lets the window take focus.

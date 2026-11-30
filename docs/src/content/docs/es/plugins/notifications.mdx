@@ -242,7 +242,11 @@ no `with_app_id`, si no el nombre del ejecutable.
   app al tocar con ella cerrada; hace falta un archivo `.service` de
   D-Bus para el app id y `DBusActivatable=true` en el archivo desktop (los
   escribe el empaquetado). Los botones de respuesta y de llamada usan los
-  propósitos del portal donde los soporta.
+  propósitos del portal donde los soporta. Las imágenes y los sonidos
+  empaquetados van al portal v2 como memfd sellados (`file-descriptor`;
+  el v1 recibe los bytes del icono). El portal no tiene nombres de
+  sonido: un `Sound::Named` sin archivo empaquetado suena con el sonido
+  por defecto.
 - Llama a `desktop::linux::take_activation_token()` cuando una respuesta
   levanta una ventana: devuelve el token de activación XDG que envió el
   servidor o el portal, para que el compositor le dé el foco.
