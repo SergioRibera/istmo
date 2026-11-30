@@ -28,6 +28,7 @@ mod app_activation;
 mod fdo;
 mod kde_job;
 mod portal;
+mod sealed;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

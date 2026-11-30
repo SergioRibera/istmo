@@ -15,11 +15,16 @@
 //! * v2: reply buttons carry the purpose `im.reply-with-text`, the
 //!   plugin's call buttons `call.accept` / `call.decline` /
 //!   `call.hang-up`, each only when `SupportedOptions` lists it;
-//!   categories likewise; display hints and `silent` sound for silent
-//!   updates.
+//!   categories likewise; display hints; `sound` `silent` / `default`
+//!   or a bundled file as `("file-descriptor", h)`; icons from files as
+//!   `("file-descriptor", h)` (v1: the deprecated `("bytes", ay)`). Each
+//!   fd is a sealed memfd copy ([`SealedCopy`]), made per post and
+//!   dropped once `AddNotification` returned.
 //! * The portal has no closed signal: dismissals are not reported.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::fd::OwnedFd;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use istmo_core::sync::lock;
@@ -27,9 +32,10 @@ use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::message::Type;
-use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
+use zbus::zvariant::{Fd, OwnedValue, StructureBuilder, Value};
 
 use super::app_activation::Application;
+use super::sealed::SealedCopy;
 use super::{Owner, Picked, pick_image, platform, set_activation_token, spawn};
 use crate::coalesce::Rate;
 use crate::desktop::{Activation, Backend, BackendInfo, BackendSink, Carried, ShowMode, Shown};
@@ -49,6 +55,9 @@ pub(super) const ACTION: &str = "istmo-notification";
 const REPLY_PURPOSE: &str = "im.reply-with-text";
 /// Buttons shown; GNOME draws three.
 const MAX_ACTIONS: u32 = 3;
+/// Largest bundled sound sent to the portal (it plays whole files; a
+/// longer one is a packaging mistake, not a notification sound).
+const MAX_SOUND_BYTES: u64 = 8 * 1024 * 1024;
 
 // Keys of the action target dictionary.
 const T_ID: &str = "istmo-id";
@@ -300,6 +309,27 @@ impl Portal {
             ACTION.to_owned()
         }
     }
+
+    /// The `icon` option: a theme name as `themed`; a file as a sealed
+    /// `file-descriptor` (v2), falling back to `bytes` when no memfd can
+    /// be made, or as `bytes` (v1).
+    fn icon(&self, picked: Option<Picked<'_>>) -> Option<Value<'static>> {
+        match picked? {
+            Picked::Named(name) => serialized("themed", Value::from(vec![name.to_owned()])),
+            Picked::File(path) => {
+                let sealed = (self.version >= 2)
+                    .then(|| sealed_file("istmo-notification-icon", path, MAX_IMAGE_BYTES as u64))
+                    .flatten();
+                sealed.or_else(|| {
+                    let Some(bytes) = read_image(path) else {
+                        tracing::debug!(path = %path.display(), "notifications: icon not read");
+                        return None;
+                    };
+                    serialized("bytes", Value::from(bytes))
+                })
+            }
+        }
+    }
 }
 
 /// Serves `org.freedesktop.Application` and owns `app_id` when the name
@@ -419,16 +449,46 @@ fn target<'a>(
     Value::from(dict)
 }
 
-/// A serialized `GIcon`: `(sv)`.
-fn icon(kind: &str, value: Value<'_>) -> Value<'static> {
-    let structure = StructureBuilder::new()
-        .add_field(kind.to_owned())
+/// A serialized icon or sound: `(sv)`, the value inside its variant.
+fn serialized<'a>(kind: &'static str, value: Value<'a>) -> Option<Value<'a>> {
+    StructureBuilder::new()
+        .add_field(kind)
         .append_field(Value::Value(Box::new(value)))
         .build()
-        .map(|s| Value::from(s).try_into_owned().map(Value::from));
-    match structure {
-        Ok(Ok(value)) => value,
-        _ => Value::from(""),
+        .map(Value::from)
+        .inspect_err(|err| tracing::debug!(%err, kind, "notifications: portal value not built"))
+        .ok()
+}
+
+/// `("file-descriptor", h)` with a sealed copy of `path`; `None` (logged)
+/// when the copy failed.
+fn sealed_file(name: &str, path: &Path, cap: u64) -> Option<Value<'static>> {
+    let copy = SealedCopy::of_file(name, path, cap)
+        .inspect_err(|err| {
+            tracing::debug!(%err, path = %path.display(), "notifications: no sealed copy");
+        })
+        .ok()?;
+    serialized("file-descriptor", Value::Fd(Fd::from(OwnedFd::from(copy))))
+}
+
+/// The `sound` option (v2): `silent`, `default`, or a bundled file (the
+/// host turned `Sound::Named` into its path) as a sealed fd. The portal
+/// has no sound names: a name without a file, or a file that cannot be
+/// copied, plays the default sound.
+fn sound(sound: Option<&Sound>, silent: bool) -> Option<Value<'static>> {
+    if silent {
+        return Some(Value::from("silent"));
+    }
+    match sound? {
+        Sound::Silent => Some(Value::from("silent")),
+        Sound::Default => Some(Value::from("default")),
+        Sound::Named(name) => Some(
+            // A name holding `/` is a file (fdo `sound-file` uses the same rule).
+            name.contains('/')
+                .then(|| sealed_file("istmo-notification-sound", Path::new(name), MAX_SOUND_BYTES))
+                .flatten()
+                .unwrap_or_else(|| Value::from("default")),
+        ),
     }
 }
 
@@ -453,18 +513,8 @@ impl Backend for Portal {
         if let Some(level) = n.interruption {
             dict.insert("priority", Value::from(priority(level)));
         }
-        match pick_image(n, shown.images, false) {
-            Some(Picked::File(path)) => {
-                if let Some(bytes) = read_image(path) {
-                    dict.insert("icon", icon("bytes", Value::from(bytes)));
-                } else {
-                    tracing::debug!(path = %path.display(), "notifications: icon not read");
-                }
-            }
-            Some(Picked::Named(name)) => {
-                dict.insert("icon", icon("themed", Value::from(vec![name.to_owned()])));
-            }
-            None => {}
+        if let Some(icon) = self.icon(pick_image(n, shown.images, false)) {
+            dict.insert("icon", icon);
         }
         let user_data = n.user_data.as_deref();
         dict.insert("default-action", Value::from(action.as_str()));
@@ -543,10 +593,8 @@ impl Backend for Portal {
             }
             let silent = matches!(n.sound, Some(Sound::Silent))
                 || shown.mode == (ShowMode::Replace { alert: false });
-            if silent {
-                dict.insert("sound", Value::from("silent"));
-            } else if matches!(n.sound, Some(Sound::Default)) {
-                dict.insert("sound", Value::from("default"));
+            if let Some(sound) = sound(n.sound.as_ref(), silent) {
+                dict.insert("sound", sound);
             }
         }
         self.conn
@@ -588,7 +636,7 @@ const fn priority(level: Interruption) -> &'static str {
 }
 
 /// The image bytes, refused above the plugin's image cap.
-fn read_image(path: &std::path::Path) -> Option<Vec<u8>> {
+fn read_image(path: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.len() > MAX_IMAGE_BYTES as u64 {
         return None;

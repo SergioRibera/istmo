@@ -38,6 +38,9 @@ pollster = { workspace = true }
 # freedesktop Notifications, the notification portal and kuiserver on the
 # session bus; blocking API, no tokio.
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+# Sealed memfds for the portal's v2 `file-descriptor` icons and sounds,
+# without unsafe (already in the graph through istmo-core).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The live-update sender runs as a local task; `js` gives jiff the
@@ -140,6 +143,8 @@ pollster = { workspace = true }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A fake notification server on a private bus (tests/linux_dbus.rs).
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+# Checks the seals of the memfds the fake portal receives.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 # `tests/web.rs` runs under `wasm-bindgen-test-runner` (Node).
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
