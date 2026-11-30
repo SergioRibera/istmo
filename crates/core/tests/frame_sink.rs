@@ -665,15 +665,19 @@ fn stress_every_buffer_is_released_exactly_once() {
         let consumer = {
             let sink = Arc::clone(&sink);
             std::thread::spawn(move || {
+                // Clones are released on threads of their own; the test
+                // joins them before counting instead of sleeping on them.
+                let mut releasers = Vec::new();
                 for _ in 0..if cfg!(miri) { 50 } else { 2000 } {
                     let guard = sink.lock().unwrap();
                     let Some(sink) = guard.as_ref() else { break };
                     if let Some(frame) = sink.try_recv() {
                         let clone = frame.buffer.clone();
                         drop(frame);
-                        std::thread::spawn(move || drop(clone));
+                        releasers.push(std::thread::spawn(move || drop(clone)));
                     }
                 }
+                releasers
             })
         };
         std::thread::sleep(Duration::from_millis(5));
@@ -691,10 +695,11 @@ fn stress_every_buffer_is_released_exactly_once() {
         for producer in producers {
             producer.join().unwrap();
         }
-        consumer.join().unwrap();
+        for releaser in consumer.join().unwrap() {
+            releaser.join().unwrap();
+        }
         drop(sink.lock().unwrap().take());
         rt.shutdown();
-        std::thread::sleep(Duration::from_millis(20));
         assert_eq!(
             created.load(Ordering::SeqCst),
             released.load(Ordering::SeqCst),
