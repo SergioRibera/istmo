@@ -128,7 +128,8 @@ mod tests {
 
     #[test]
     fn for_root_reads_scoped_paths() {
-        let tmp = std::env::temp_dir().join("istmo-ios-assets-scoped");
+        let tmp =
+            std::env::temp_dir().join(format!("istmo-ios-assets-scoped-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("plugin-istmo.demo")).unwrap();
         fs::write(tmp.join("root.txt"), b"root").unwrap();
@@ -158,7 +159,8 @@ mod tests {
 
     #[test]
     fn staged_folder_reference_wins_over_the_bundle_root() {
-        let tmp = std::env::temp_dir().join("istmo-ios-assets-folder");
+        let tmp =
+            std::env::temp_dir().join(format!("istmo-ios-assets-folder-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("Assets/plugin-istmo.demo/sub")).unwrap();
         fs::write(tmp.join("Assets/img.txt"), b"staged").unwrap();

@@ -397,7 +397,8 @@ mod tests {
 
     #[test]
     fn desktop_backend_reads_from_env_dir() {
-        let tmp = std::env::temp_dir().join("istmo-assets-desktop-env");
+        let tmp =
+            std::env::temp_dir().join(format!("istmo-assets-desktop-env-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("plugin-istmo.example")).unwrap();
         fs::write(tmp.join("root.txt"), b"root").unwrap();

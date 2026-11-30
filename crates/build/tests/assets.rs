@@ -13,7 +13,8 @@ use istmo_build::{
 };
 
 fn tmp_root(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("istmo-build-assets-{name}"));
+    let dir =
+        std::env::temp_dir().join(format!("istmo-build-assets-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

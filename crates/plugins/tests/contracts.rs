@@ -39,9 +39,14 @@ fn extract(files: &[&str], generated: &[&str], trait_name: &str) -> Contract {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{trait_name}.rs"));
+    // Per process: two runs of this binary (two `cargo test`s on one
+    // target dir) must not truncate each other's file mid-read.
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{trait_name}-{}.rs", std::process::id()));
     std::fs::write(&path, joined).expect("write joined source");
-    extract_contract(&path, trait_name).expect("extract contract")
+    let contract = extract_contract(&path, trait_name);
+    let _ = std::fs::remove_file(&path);
+    contract.expect("extract contract")
 }
 
 /// Every schema type must match the extracted one. With
