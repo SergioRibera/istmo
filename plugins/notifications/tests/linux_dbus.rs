@@ -491,19 +491,23 @@ fn fdo_backend_against_a_fake_server() {
         }
     );
     // The host reads the info again once the backend sees the new owner
-    // (a bus signal, then a queued report).
+    // (a bus signal, then a queued report). Until then the old server's
+    // info may still be cached, so wait for the new one by value.
     let (_server, calls) = fake_server("Plain", &["body"]);
     let deadline = Instant::now() + TIMEOUT;
     let caps = loop {
         s.host.settle();
         let caps = pollster::block_on(s.client.capabilities()).unwrap();
-        if caps.backend != "fdo" {
+        if caps.backend == "fdo:Plain 1.9" {
             break caps;
         }
-        assert!(Instant::now() < deadline, "info not read again");
+        assert!(
+            Instant::now() < deadline,
+            "info not read again: {}",
+            caps.backend
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert_eq!(caps.backend, "fdo:Plain 1.9");
     assert_eq!(caps.support(Feature::InlineReply), Support::Unsupported);
     assert_eq!(caps.support(Feature::Actions), Support::Unsupported);
     // No `value` support: progress is text; no actions.
