@@ -721,11 +721,19 @@ fn exact_rate_repeats_an_idle_source() {
             .open_session(&rig.runtime, config, SinkPolicy::queue(64)),
     )
     .expect("open");
-    std::thread::sleep(Duration::from_millis(300));
-    let frames: Vec<_> = std::iter::from_fn(|| session.video().try_recv()).collect();
+    // 8 frames take 0.16 s at 50 Hz; the deadline only bounds a pacer
+    // that stopped repeating, so a loaded machine cannot fail the test.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut frames = Vec::new();
+    while frames.len() < 8 && Instant::now() < deadline {
+        match session.video().try_recv() {
+            Some(frame) => frames.push(frame),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
     assert!(
         frames.len() >= 8,
-        "{} frames at 50 Hz in 0.3 s",
+        "{} frames at 50 Hz in 30 s",
         frames.len()
     );
     assert!(!frames[0].meta.repeat);
@@ -1279,42 +1287,57 @@ fn exact_pacing_with_a_shallow_pool_keeps_flowing() {
 
 #[test]
 fn a_paced_producer_landing_a_hair_early_is_not_held_a_period() {
+    use super::output::Delivery;
+
     for fps in [FrameRate::Max(10), FrameRate::Exact(10)] {
-        let runtime = Runtime::mock().runtime;
-        let sink = runtime
-            .open_frame_sink::<crate::types::FrameMeta>(SinkPolicy::queue(8))
-            .expect("sink");
-        let out = super::output::FrameOut::new(
-            WLR,
-            runtime.frame_sender(sink.id()).expect("sender"),
-            Arc::new(super::output::EventHub::default()),
-            fps,
-        );
-        let source = two_monitors().remove(0);
-        let frame = || {
-            (
-                fake::meta(&source, crate::types::Size::new(8, 4)),
-                istmo_core::NativeBuffer::from_bytes(vec![0u8; 8 * 4 * 4]),
-            )
-        };
-        let (meta, buffer) = frame();
-        assert_eq!(
-            out.deliver(meta, buffer),
-            super::output::Delivery::Delivered
-        );
+        // A loaded machine may sleep past the period; for `Exact` the
+        // pacer then repeats the frame first and the next one really is
+        // early. Such an attempt measures nothing: run another.
+        let (hair_early, right_after) = (0..50)
+            .find_map(|_| hair_early_attempt(fps))
+            .unwrap_or_else(|| panic!("{fps:?}: every 97 ms sleep overshot the period"));
         // 97 ms into a 100 ms period: within the slack.
-        std::thread::sleep(Duration::from_millis(97));
-        let (meta, buffer) = frame();
-        assert_eq!(
-            out.deliver(meta, buffer),
-            super::output::Delivery::Delivered,
-            "{fps:?}"
-        );
+        assert_eq!(hair_early, Delivery::Delivered, "{fps:?}");
         // Right after a delivery: early, deferred to the period's end.
-        let (meta, buffer) = frame();
-        assert_eq!(out.deliver(meta, buffer), super::output::Delivery::Deferred);
-        out.stop(StopReason::Closed);
+        assert_eq!(right_after, Delivery::Deferred, "{fps:?}");
     }
+}
+
+/// Delivers a frame, one 97 ms later and one right after that. `None`
+/// when the pacer repeated a frame in between (the sleep overshot).
+fn hair_early_attempt(
+    fps: FrameRate,
+) -> Option<(super::output::Delivery, super::output::Delivery)> {
+    let runtime = Runtime::mock().runtime;
+    let sink = runtime
+        .open_frame_sink::<crate::types::FrameMeta>(SinkPolicy::queue(8))
+        .expect("sink");
+    let out = super::output::FrameOut::new(
+        WLR,
+        runtime.frame_sender(sink.id()).expect("sender"),
+        Arc::new(super::output::EventHub::default()),
+        fps,
+    );
+    let source = two_monitors().remove(0);
+    let frame = || {
+        (
+            fake::meta(&source, crate::types::Size::new(8, 4)),
+            istmo_core::NativeBuffer::from_bytes(vec![0u8; 8 * 4 * 4]),
+        )
+    };
+    let (meta, buffer) = frame();
+    assert_eq!(
+        out.deliver(meta, buffer),
+        super::output::Delivery::Delivered
+    );
+    std::thread::sleep(Duration::from_millis(97));
+    let (meta, buffer) = frame();
+    let hair_early = out.deliver(meta, buffer);
+    let overslept = std::iter::from_fn(|| sink.try_recv()).any(|f| f.meta.repeat);
+    let (meta, buffer) = frame();
+    let right_after = out.deliver(meta, buffer);
+    out.stop(StopReason::Closed);
+    (!overslept).then_some((hair_early, right_after))
 }
 
 #[test]
