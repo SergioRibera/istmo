@@ -450,6 +450,9 @@ fn rapid_rect_changes_coalesce_to_the_latest_via_one_updater_task() {
     let outbound = init.outbound.clone();
 
     let (release_tx, release_rx) = flume::bounded::<()>(1);
+    // The backend holds the first update in flight; the test syncs more
+    // rects only once it is, so they can only coalesce behind it.
+    let (in_flight_tx, in_flight_rx) = flume::bounded::<()>(1);
 
     let backend_rt = rt.clone();
     let backend_outbound = outbound.clone();
@@ -484,6 +487,7 @@ fn rapid_rect_changes_coalesce_to_the_latest_via_one_updater_task() {
             other => panic!("expected first update, got {other:?}"),
         };
 
+        in_flight_tx.send(()).unwrap();
         release_rx.recv().unwrap();
         backend_rt
             .dispatch_inbound(Envelope::new(Frame::Respond {
@@ -535,7 +539,9 @@ fn rapid_rect_changes_coalesce_to_the_latest_via_one_updater_task() {
         height: 50,
     }));
 
-    thread::sleep(std::time::Duration::from_millis(50));
+    // A backend that panicked drops the sender: `recv` errors instead of
+    // hanging, and `join` below reports the panic.
+    let _ = in_flight_rx.recv();
 
     slot.sync(SlotTarget::Show(BannerRect {
         x: 20,

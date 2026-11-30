@@ -209,7 +209,8 @@ mod tests {
 
     #[test]
     fn env_override_wins() {
-        let tmp = std::env::temp_dir().join("istmo-desktop-env-wins");
+        let tmp =
+            std::env::temp_dir().join(format!("istmo-desktop-env-wins-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join("x.txt"), b"env").unwrap();

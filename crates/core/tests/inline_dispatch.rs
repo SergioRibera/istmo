@@ -2,8 +2,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
@@ -141,8 +141,55 @@ fn inline_dispatch_finishes_waiting_hosts_on_a_worker() {
     );
 }
 
+/// Number of calls [`isolated_calls_block_persistent_workers_not_the_caller`]
+/// issues at once.
+const BLOCKING_CALLS: usize = 16;
+
+/// Only bounds a broken runtime: a passing run never waits this long.
+const GATE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Holds every [`BlockingHost`] call until all of them are running at
+/// once and the test has finished issuing them.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    arrived: usize,
+    open: bool,
+}
+
+impl Gate {
+    /// Blocks the calling thread until the gate is open with every call
+    /// inside; `false` when [`GATE_TIMEOUT`] passed first.
+    fn arrive_and_wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.arrived += 1;
+        self.changed.notify_all();
+        !self
+            .changed
+            .wait_timeout_while(state, GATE_TIMEOUT, |s| {
+                !(s.open && s.arrived == BLOCKING_CALLS)
+            })
+            .unwrap()
+            .1
+            .timed_out()
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().open = true;
+        self.changed.notify_all();
+    }
+}
+
 /// Host whose calls block the thread serving them: the default mode.
-struct BlockingHost;
+/// Answers `[all calls met at the gate as u8] ++ serving thread name`.
+struct BlockingHost {
+    gate: Arc<Gate>,
+}
 
 impl Dispatch for BlockingHost {
     fn plugin_id(&self) -> &'static str {
@@ -157,10 +204,10 @@ impl Dispatch for BlockingHost {
         _cancel: CancelToken,
     ) -> DispatchFuture<'a> {
         Box::pin(async {
-            thread::sleep(Duration::from_millis(50));
-            Ok(Outcome::Ok(
-                thread::current().name().unwrap_or("").as_bytes().to_vec(),
-            ))
+            let met = self.gate.arrive_and_wait();
+            let mut reply = vec![u8::from(met)];
+            reply.extend_from_slice(thread::current().name().unwrap_or("").as_bytes());
+            Ok(Outcome::Ok(reply))
         })
     }
 }
@@ -170,29 +217,33 @@ fn isolated_calls_block_persistent_workers_not_the_caller() {
     let init = Runtime::mock();
     let rt: Arc<Runtime> = init.runtime;
     drop(init.outbound);
-    rt.register_host(BlockingHost);
+    let gate = Arc::new(Gate::default());
+    rt.register_host(BlockingHost {
+        gate: Arc::clone(&gate),
+    });
 
-    // Sixteen calls blocking at once all run concurrently.
-    let started = std::time::Instant::now();
-    let handles: Vec<_> = (0..16)
+    // No host can finish before the gate opens, so a `call` that waited
+    // for its host would stall here until the gate timed out.
+    let handles: Vec<_> = (0..BLOCKING_CALLS)
         .map(|_| {
             rt.call("test.blocking", None, "m", Vec::new())
                 .expect("call")
         })
         .collect();
-    assert!(
-        started.elapsed() < Duration::from_millis(40),
-        "issuing the calls must not wait for them"
-    );
+    gate.open();
     for handle in handles {
-        let name = handle.recv_blocking().expect("recv").expect("ok");
+        let reply = handle.recv_blocking().expect("recv").expect("ok");
+        let (&met, name) = reply.split_first().expect("non-empty reply");
+        assert_eq!(
+            met, 1,
+            "issuing the calls must not wait for them, and all {BLOCKING_CALLS} run at once"
+        );
         assert!(
-            String::from_utf8_lossy(&name).starts_with("istmo-blocking-"),
+            String::from_utf8_lossy(name).starts_with("istmo-blocking-"),
             "served by {:?}",
-            String::from_utf8_lossy(&name)
+            String::from_utf8_lossy(name)
         );
     }
-    assert!(started.elapsed() < Duration::from_millis(16 * 50));
 }
 
 /// Generated-host style: a blocking method among inline ones.
