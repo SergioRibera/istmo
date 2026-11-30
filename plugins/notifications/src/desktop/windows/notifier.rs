@@ -15,6 +15,12 @@
 //! first; if Windows already showed it (the history holds a toast of
 //! that tag marked with that fire time), the host's toast replaces it
 //! without a popup. Shows of ids without a due mark skip all of this.
+//!
+//! Snoozes up to a day are Windows' own ([`super::snooze`]): the app is
+//! not told. Scheduled toasts of the group that `arm` did not add are
+//! taken for snoozed copies and left alone, except when the app cancels,
+//! replaces or delivers again a tag whose toast offered the snooze: its
+//! newest state wins over the copy.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -32,6 +38,7 @@ use windows_core::{HSTRING, Interface};
 use super::args::Args;
 use super::marks::{DELIVERY_SLACK_MS, Marks, SHOWN_WINDOW_MS};
 use super::registration::{platform, registered};
+use super::snooze::{self, SnoozableTags};
 use super::toast_xml::{self, Carry, Options, Toast};
 use super::{GROUP, activator, ident};
 use crate::desktop::{Backend, BackendInfo, BackendSink, ShowMode, Shown, Upcoming};
@@ -68,6 +75,7 @@ pub(crate) fn start(sink: BackendSink) -> Result<Arc<dyn Backend>, NotificationE
         sink: sink.clone(),
         shown: Arc::default(),
         marks: Mutex::default(),
+        snoozable: Mutex::default(),
     });
     // Scheduled toasts of an earlier process may be pending or just shown.
     backend.inherit_marks();
@@ -150,6 +158,8 @@ struct ToastBackend {
     shown: Arc<Mutex<ShownTable>>,
     /// Fire times of the scheduled toasts of this app.
     marks: Mutex<Marks>,
+    /// Tags whose toast offered the system snooze.
+    snoozable: Mutex<SnoozableTags>,
 }
 
 const fn date_time(unix_ms: i64) -> DateTime {
@@ -198,6 +208,25 @@ fn first_attribute(doc: &XmlDocument, element: &str, name: &str) -> Option<Strin
         .and_then(|e| e.GetAttribute(&HSTRING::from(name)))
         .ok()?;
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Whether `doc` offers the system snooze.
+fn has_system_snooze(doc: &XmlDocument) -> bool {
+    let Ok(nodes) = doc.GetElementsByTagName(&HSTRING::from("action")) else {
+        return false;
+    };
+    let attribute = |element: &XmlElement, name: &str| {
+        element
+            .GetAttribute(&HSTRING::from(name))
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    };
+    (&nodes).into_iter().any(|node| {
+        node.cast::<XmlElement>().is_ok_and(|element| {
+            attribute(&element, "activationType") == "system"
+                && attribute(&element, "arguments") == "snooze"
+        })
+    })
 }
 
 /// The texts of the `text` elements of `doc`, in order.
@@ -258,17 +287,68 @@ impl ToastBackend {
             .and_then(|args| args.fire_ms)
     }
 
+    /// Whether `toast` is a scheduled toast of the group that `arm` added
+    /// (else a system snooze waiting, or someone else's).
+    fn armed(&self, toast: &ScheduledToastNotification) -> bool {
+        if !toast.Group().is_ok_and(|g| g == self.group) {
+            return false;
+        }
+        let Ok(at) = toast.DeliveryTime() else {
+            return false;
+        };
+        let fire = toast
+            .Content()
+            .ok()
+            .and_then(|content| launch_args(&content))
+            .and_then(|args| args.fire_ms);
+        snooze::armed_by_us(fire, unix_ms(at))
+    }
+
+    /// Whether `toast` is a snoozed copy in the group: there, but not
+    /// added by `arm`.
+    fn snoozed_copy(&self, toast: &ScheduledToastNotification) -> bool {
+        toast.Group().is_ok_and(|g| g == self.group) && !self.armed(toast)
+    }
+
+    /// Drops the snoozed copies of `tag` (every tag when `None`) waiting
+    /// inside Windows.
+    fn drop_snoozed(&self, tag: Option<&HSTRING>) {
+        let scheduled = match self.notifier.GetScheduledToastNotifications() {
+            Ok(scheduled) => scheduled,
+            Err(err) => {
+                tracing::debug!(%err, "notifications: scheduled toasts unreadable");
+                return;
+            }
+        };
+        for toast in &scheduled {
+            if tag.is_none_or(|tag| toast.Tag().is_ok_and(|t| t == *tag))
+                && self.snoozed_copy(&toast)
+                && let Err(err) = self.notifier.RemoveFromSchedule(&toast)
+            {
+                tracing::debug!(%err, "notifications: snoozed toast not removed");
+            }
+        }
+    }
+
     /// Marks what an earlier process scheduled: pending scheduled toasts
     /// and scheduled toasts the history shows as fired within the window.
+    /// Remembers the tags that may have a snoozed copy: copies waiting
+    /// now and toasts in the notification center offering the snooze.
     fn inherit_marks(&self) {
         let now = Self::now();
         let mut found = Vec::new();
+        let mut snoozable = Vec::new();
         if let Ok(scheduled) = self.notifier.GetScheduledToastNotifications() {
             for toast in &scheduled {
-                if toast.Group().is_ok_and(|g| g == self.group)
-                    && let (Ok(tag), Ok(at)) = (toast.Tag(), toast.DeliveryTime())
-                {
-                    found.push((tag.to_string(), unix_ms(at)));
+                let Ok(tag) = toast.Tag() else {
+                    continue;
+                };
+                if self.armed(&toast) {
+                    if let Ok(at) = toast.DeliveryTime() {
+                        found.push((tag.to_string(), unix_ms(at)));
+                    }
+                } else if self.snoozed_copy(&toast) {
+                    snoozable.push(tag.to_string());
                 }
             }
         }
@@ -276,18 +356,34 @@ impl ToastBackend {
             Self::history().and_then(|h| h.GetHistoryWithId(&self.aumid).map_err(|e| platform(&e)))
         {
             for toast in &history {
-                if toast.Group().is_ok_and(|g| g == self.group)
-                    && let Some(fire) = Self::fired_at(&toast)
+                if !toast.Group().is_ok_and(|g| g == self.group) {
+                    continue;
+                }
+                let Ok(tag) = toast.Tag() else {
+                    continue;
+                };
+                if let Some(fire) = Self::fired_at(&toast)
                     && fire >= now.saturating_sub(SHOWN_WINDOW_MS)
-                    && let Ok(tag) = toast.Tag()
                 {
                     found.push((tag.to_string(), fire));
                 }
+                if toast
+                    .Content()
+                    .is_ok_and(|content| has_system_snooze(&content))
+                {
+                    snoozable.push(tag.to_string());
+                }
             }
         }
-        let mut marks = lock(&self.marks);
-        for (tag, fire) in &found {
-            marks.mark(tag, *fire);
+        {
+            let mut marks = lock(&self.marks);
+            for (tag, fire) in &found {
+                marks.mark(tag, *fire);
+            }
+        }
+        let mut tags = lock(&self.snoozable);
+        for tag in &snoozable {
+            tags.insert(tag);
         }
     }
 
@@ -303,8 +399,8 @@ impl ToastBackend {
         if let Ok(scheduled) = self.notifier.GetScheduledToastNotifications() {
             let mut pending = false;
             for toast in &scheduled {
-                let ours = toast.Group().is_ok_and(|g| g == self.group)
-                    && toast.Tag().is_ok_and(|t| t == *tag);
+                // A snoozed copy is not this occurrence's toast.
+                let ours = toast.Tag().is_ok_and(|t| t == *tag) && self.armed(&toast);
                 let Some(at) = toast.DeliveryTime().ok().map(unix_ms) else {
                     continue;
                 };
@@ -457,17 +553,32 @@ impl Backend for ToastBackend {
         if silent && self.try_update(&n.id, &tag, &toast) {
             return Ok(());
         }
+        // The newest content wins over a snoozed copy of an older one.
+        if lock(&self.snoozable).contains(n.id.as_str()) {
+            self.drop_snoozed(Some(&tag));
+        }
         // An alerting show (new, or a repeat replacing the previous
         // occurrence) may be the delivery a scheduled toast just made.
         let suppress = silent || self.shown_by_schedule(&n.id, &tag);
         self.post(shown, &tag, &toast, suppress)
-            .map_err(|err| platform(&err))
+            .map_err(|err| platform(&err))?;
+        let mut snoozable = lock(&self.snoozable);
+        if toast.system_snooze {
+            snoozable.insert(n.id.as_str());
+        } else {
+            snoozable.remove(n.id.as_str());
+        }
+        Ok(())
     }
 
     fn remove(&self, id: &NotificationId) -> Result<(), NotificationError> {
         let entry = lock(&self.shown).toasts.remove(id);
         if let Some(entry) = entry {
             entry.unhook();
+        }
+        let snoozable = lock(&self.snoozable).remove(id.as_str());
+        if snoozable {
+            self.drop_snoozed(Some(&HSTRING::from(id.as_str())));
         }
         Self::history()?
             .RemoveGroupedTagWithId(&HSTRING::from(id.as_str()), &self.group, &self.aumid)
@@ -483,6 +594,9 @@ impl Backend for ToastBackend {
         for entry in &entries {
             entry.unhook();
         }
+        // Snoozed copies too, also of toasts no process remembers.
+        lock(&self.snoozable).clear();
+        self.drop_snoozed(None);
         // Also the toasts of earlier processes: every toast of this app is
         // in the group.
         Self::history()?
@@ -573,7 +687,8 @@ impl Backend for ToastBackend {
         match self.notifier.GetScheduledToastNotifications() {
             Ok(scheduled) => {
                 for toast in &scheduled {
-                    if !toast.Group().is_ok_and(|g| g == self.group) {
+                    // Snoozed copies are the user's: never re-armed away.
+                    if !self.armed(&toast) {
                         continue;
                     }
                     let id = toast.Id().map(|id| id.to_string()).unwrap_or_default();

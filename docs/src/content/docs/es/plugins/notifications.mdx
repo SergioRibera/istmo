@@ -351,6 +351,17 @@ AUMID, como mucho 128 caracteres), `[app] name` y
   actualizaciones de progreso usan data binding (sin volver a saltar).
   Las entregas de los próximos 14 días (como mucho 50) también se
   programan en Windows, así aparecen con la app cerrada.
+- Los aplazamientos de hasta un día son los de Windows: cada
+  `Action::snooze` de un toast pasa a ser un elemento de una única lista
+  de intervalos (el título de la acción es el texto del elemento, el
+  retraso redondeado a minutos enteros, como mínimo 1) junto a un solo
+  botón Posponer con el texto de Windows. Windows oculta el toast y lo
+  vuelve a mostrar por su cuenta, también con la app cerrada, y no avisa
+  a la app: no hay respuesta ni evento `Snoozed`. Pon el intervalo en el
+  título de la acción ("10 minutos"). Cancelar, reemplazar o volver a
+  mostrar una notificación aplazada descarta la copia en espera. Los
+  aplazamientos más largos siguen siendo un botón del plugin (que lo
+  reprograma y emite `Snoozed`).
 
 ### Android
 
