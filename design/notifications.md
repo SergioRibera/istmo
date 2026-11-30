@@ -273,7 +273,8 @@ reports: macOS schedules through the desktop host's in-process engine
 (`WhileRunning`), so schedule, repeat, missed and the pending list are
 host-run there; a snooze on macOS, Linux and
 the web is a host re-schedule that only fires while the app runs
-(`WhileRunning`); fdo servers do not expire notifications reliably, so
+(`WhileRunning`); a Windows snooze up to a day is the system's
+(2026-11-30, no `Snoozed` event), a longer one the host's; fdo servers do not expire notifications reliably, so
 the host times them out (`WhileRunning`); Android has no timeout below
 API 26 (`setTimeoutAfter`). Earlier cells of this table were the plan.
 
@@ -1630,8 +1631,8 @@ the rest is `cfg(windows)`.
 
 ### Not done / open
 
-- Snooze stays the host's simulation (re-armed as a scheduled toast, so
-  it survives closing the app) instead of the system snooze action.
+- ~~Snooze stays the host's simulation~~: superseded by "System snooze
+  (2026-11-30)" below for snoozes up to a day.
 - No forwarding when COM starts a second instance of a single-instance
   app during the primary's startup race.
 - Sound files from `[app.notifications] sounds`: packaged `ms-appx`
@@ -1646,6 +1647,73 @@ the rest is `cfg(windows)`.
   fails `REGDB_E_CLASSNOTREG` (Wine has no toast classes). Nothing ran on
   real Windows: `examples/notif_win_probe.rs`
   (`~/win_probe/notifications/`) is the checklist.
+
+### System snooze (2026-11-30, branch `notif-win-snooze`)
+
+Supersedes the snooze rows above for Windows: `ActionKind::Snooze`
+up to a day is Windows' own snooze; `capabilities()` reports `Snooze`
+`Native`. Module `windows/snooze.rs` (pure, tested on Linux).
+
+- **What Learn says** (app notification content, "Snooze/dismiss";
+  toolkit `ToastButtonSnooze.SelectionBoxId`): a system action is
+  `<action activationType="system" arguments="snooze" content=""/>`
+  (`content=""` = Windows' localized "Snooze"); `hint-inputId` names a
+  `selection` input whose item ids are the interval in minutes
+  (non-negative integer); without an input Windows snoozes once for a
+  system-defined interval. Up to 5 inputs, 5 items per selection.
+  Learn does **not** say: a maximum interval, whether an unpackaged app
+  with a COM activator gets it, whether the app hears of it (system
+  actions do not activate the app; nothing documents a Dismissed reason
+  for it), whether the snoozed toast keeps its tag / group, or where it
+  waits meanwhile. The probe's snooze step reports each.
+- **XML**: every snooze whose delay rounds to 1..=1440 minutes
+  (`snooze::minutes`: nearest minute, at least 1) becomes an item of
+  ONE selection input `istmo.snooze` (`istmo.` ids are reserved, so no
+  action collides): item id = minutes, item text = the action's title,
+  duplicates by minutes dropped (first title kept), first one
+  preselected (`defaultInput`). One system button stands where the first
+  snooze action was, with that action's icon if any. One button + one
+  input instead of one per action: Windows' own layout, and fewer of the
+  5 buttons used. Rejected: an input-less button per action (Windows'
+  default interval, not the app's) and a one-item list per action (5
+  lists of one item). Scheduled toasts carry it too (it needs no app).
+- **Longer than a day** stays the host's button (`activationType`
+  background, `Resolved::Snooze`, re-armed as a scheduled toast,
+  `Snoozed` event): 1440 is the longest choice of Windows' own snooze
+  picker; raise `MAX_MINUTES` once a device shows more works.
+- **The host is not told.** No response, no `Snoozed` event, the host
+  keeps the id as delivered (its table still holds the content, so an
+  update or a cancel works as for any shown toast). `delivered()` reads
+  the history, so it lists what Windows shows. Documented in the docs
+  (en/es): title snooze actions with their interval. If Windows reports
+  the snooze as `Dismissed(UserCanceled)` the app gets `Dismissed(User)`
+  and later silent updates are dropped until an alerting one: not
+  fixable without telling the two apart; the probe records the events.
+- **Snoozed copies vs `arm` and marks.** A snooze may wait as a
+  scheduled toast of our tag and group (unknown). `snooze::armed_by_us`:
+  a scheduled toast of the group is ours only when its launch arguments
+  carry a fire time equal to its delivery time (`arm` writes both);
+  a snoozed copy of a scheduled toast keeps the arguments but moves the
+  delivery time, one of a host toast has no fire time. `arm` neither
+  removes nor marks the others (it used to remove every group toast it
+  did not want: it would have cancelled the user's snooze);
+  `inherit_marks` and `shown_by_schedule` ignore them, so a re-pop is
+  never taken for an armed occurrence. A re-popped toast of a scheduled
+  occurrence still carries `s=<fire>` and stands for that occurrence in
+  the history check, as before.
+- **Newest state wins.** `SnoozableTags` (bounded 256) = tags whose
+  toast offered the system snooze (set by `show`, inherited at start
+  from waiting copies and from history toasts with a system snooze
+  action). `remove` of such a tag, a non-data-binding `show` of it and
+  `remove_all` (always) drop the tag's waiting copies, so a cancelled or
+  replaced notification does not come back stale; other tags pay no
+  `WinRT` look-up. Data-binding updates touch nothing (a snoozed toast
+  is not in the center, so the update falls through to a full replace,
+  which drops the copy).
+- Verification: Linux unit tests (`snooze.rs`, toast XML), Windows cross
+  clippy, lib tests under Wine 11.6 (159 pass); probe gained a snooze
+  step (list + button shown, no response, copy listed or not, re-pop,
+  cancel while snoozed). Nothing ran on real Windows.
 
 ## Implementation notes (Android, as built)
 

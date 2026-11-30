@@ -107,7 +107,7 @@ call), `UnavailableNotifications` where there is no backend.
 | Inline reply | native | native | native | native where the server has it, else a button | button |
 | More actions than shown | "More" action | "More" action | "More" action | "More" action | "More" action |
 | Schedule and repeat | native | native (iOS), while running (macOS) | native | while running | while running |
-| Snooze | simulated | simulated (iOS), while running (macOS) | native | while running | while running |
+| Snooze | simulated | simulated (iOS), while running (macOS) | native (up to a day, no `Snoozed` event) | while running | while running |
 | Timeout | native (8.0+) | while running | native | while running | while running |
 | Taps when closed | native | native | native | portal only | service worker |
 

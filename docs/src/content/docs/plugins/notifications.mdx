@@ -338,6 +338,15 @@ waits at most 60 s for the activator. `windows_app!()` reads `[app] id`
   data-binding updates (no popup). Deliveries within the next 14 days
   (at most 50) are also scheduled with Windows, so they appear while the
   app is closed.
+- Snoozes up to one day are Windows' own: every `Action::snooze` of a
+  toast becomes one item of a single interval list (the action's title is
+  the item's text, the delay rounded to whole minutes, at least 1) next
+  to one Snooze button worded by Windows. Windows hides and shows the
+  toast by itself, also when the app is closed, and does not tell the
+  app: there is no response and no `Snoozed` event. Title snooze actions
+  with their interval ("10 minutes"). Cancelling, replacing or showing
+  again a snoozed notification drops the waiting copy. Longer snoozes
+  stay a plugin button (re-scheduled by the plugin, with `Snoozed`).
 
 ### Android
 
