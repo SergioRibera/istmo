@@ -363,3 +363,66 @@ fn bound_values_count_toward_the_size_limit() {
     let err = build_fitting(&n, &rendered, &ImageFiles::default(), shown()).unwrap_err();
     assert!(matches!(err, NotificationError::Invalid(_)), "{err:?}");
 }
+
+#[test]
+fn snoozes_share_one_system_snooze_button() {
+    use std::time::Duration;
+    let n = Notification::new("rem", "Stand-up")
+        .unwrap()
+        .with_action(Action::button("open", "Open").unwrap())
+        .with_action(Action::snooze("s10", "10 minutes", Duration::from_secs(600)).unwrap())
+        .with_action(Action::snooze("s1h", "1 hour", Duration::from_secs(3_600)).unwrap())
+        // Rounds to 10 minutes too: the first title stays.
+        .with_action(Action::snooze("s10b", "Later", Duration::from_secs(610)).unwrap());
+    let t = toast(&n, &ImageFiles::default(), shown());
+    assert!(t.system_snooze);
+    let actions = t.xml.split_once("<actions>").unwrap().1;
+    assert_eq!(
+        actions,
+        "<input type=\"selection\" id=\"istmo.snooze\" defaultInput=\"10\">\
+         <selection id=\"10\" content=\"10 minutes\"/><selection id=\"60\" content=\"1 hour\"/></input>\
+         <action content=\"Open\" arguments=\"istmo1&amp;i=rem&amp;k=open\" activationType=\"foreground\"/>\
+         <action content=\"\" arguments=\"snooze\" activationType=\"system\" hint-inputId=\"istmo.snooze\"/>\
+         </actions></toast>"
+    );
+    // A reminder: the system snooze counts as its button.
+    let reminder = n.with_category(crate::Category::Reminder);
+    assert!(
+        toast(&reminder, &ImageFiles::default(), shown())
+            .xml
+            .contains("scenario=\"reminder\"")
+    );
+}
+
+#[test]
+fn snoozes_longer_than_a_day_stay_the_hosts() {
+    use std::time::Duration;
+    let n = Notification::new("long", "Renew")
+        .unwrap()
+        .with_action(Action::snooze("week", "Next week", Duration::from_secs(7 * 86_400)).unwrap());
+    let t = toast(&n, &ImageFiles::default(), shown());
+    assert!(!t.system_snooze);
+    assert!(!t.xml.contains("activationType=\"system\""));
+    assert!(t.xml.contains(
+        "<action content=\"Next week\" arguments=\"istmo1&amp;i=long&amp;k=week\" activationType=\"background\"/>"
+    ));
+    // Scheduled toasts carry the system snooze too (it needs no app).
+    let short = Notification::new("short", "Tea")
+        .unwrap()
+        .with_action(Action::snooze("s", "5 min", Duration::from_secs(300)).unwrap());
+    let scheduled = toast(
+        &short,
+        &ImageFiles::default(),
+        Options {
+            bind: false,
+            fire_ms: Some(42),
+            ..shown()
+        },
+    );
+    assert!(scheduled.system_snooze);
+    assert!(
+        scheduled
+            .xml
+            .contains("<selection id=\"5\" content=\"5 min\"/>")
+    );
+}

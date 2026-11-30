@@ -75,6 +75,8 @@ pub(crate) struct Toast {
     pub(crate) values: Vec<(&'static str, String)>,
     /// Hash of the XML: equal hashes = only the values differ.
     pub(crate) template: u64,
+    /// Carries the system snooze button ([`super::snooze`]).
+    pub(crate) system_snooze: bool,
 }
 
 /// The escaped form of `c`: `Some("")` for characters XML 1.0 cannot
@@ -337,16 +339,7 @@ pub(crate) fn build(
     out.push_str("</binding></visual>");
     audio(&mut out, n);
 
-    if !rendered.actions.is_empty() {
-        out.push_str("<actions>");
-        for action in &rendered.actions {
-            write_input(&mut out, n, action);
-        }
-        for action in &rendered.actions {
-            write_button(&mut out, n, action, images, options, styled);
-        }
-        out.push_str("</actions>");
-    }
+    let system_snooze = write_actions(&mut out, n, rendered, images, options, styled);
     if let Some(group) = &n.group {
         out.push_str("<header");
         attr(&mut out, "id", group.id.as_str());
@@ -365,7 +358,102 @@ pub(crate) fn build(
         xml: out,
         values: fields.values,
         template,
+        system_snooze,
     }
+}
+
+/// The interval of `action` as a system snooze, when it is a snooze
+/// Windows can run itself.
+fn system_snooze(action: &RenderedAction) -> Option<u32> {
+    action.snooze_ms.and_then(super::snooze::minutes)
+}
+
+/// The `actions` element: inputs first, then buttons in order. Every
+/// snooze Windows can run itself goes into one selection input (item id
+/// = minutes, item text = the action's title, first one preselected)
+/// beside one system snooze button, labelled by Windows, where the
+/// first of them stands. Whether a system snooze was written.
+fn write_actions(
+    out: &mut String,
+    n: &Notification,
+    rendered: &Rendered,
+    images: &ImageFiles,
+    options: Options,
+    styled: bool,
+) -> bool {
+    if rendered.actions.is_empty() {
+        return false;
+    }
+    out.push_str("<actions>");
+    for action in &rendered.actions {
+        write_input(out, n, action);
+    }
+    let mut intervals: Vec<(u32, &str)> = Vec::new();
+    for action in &rendered.actions {
+        if let Some(minutes) = system_snooze(action)
+            && !intervals.iter().any(|(have, _)| *have == minutes)
+        {
+            intervals.push((minutes, &action.title));
+        }
+    }
+    if let Some((first, _)) = intervals.first() {
+        out.push_str("<input type=\"selection\"");
+        attr(out, "id", super::snooze::INPUT_ID);
+        attr(out, "defaultInput", &first.to_string());
+        out.push('>');
+        for (minutes, title) in &intervals {
+            out.push_str("<selection");
+            attr(out, "id", &minutes.to_string());
+            attr(out, "content", title);
+            out.push_str("/>");
+        }
+        out.push_str("</input>");
+    }
+    let mut snooze_written = false;
+    for action in &rendered.actions {
+        if system_snooze(action).is_none() {
+            write_button(out, n, action, images, options, styled);
+        } else if !snooze_written {
+            write_system_snooze(out, n, action, images);
+            snooze_written = true;
+        }
+    }
+    out.push_str("</actions>");
+    snooze_written
+}
+
+/// The system snooze button (`content=""`: Windows writes its own
+/// localized "Snooze").
+fn write_system_snooze(
+    out: &mut String,
+    n: &Notification,
+    action: &RenderedAction,
+    images: &ImageFiles,
+) {
+    out.push_str("<action content=\"\" arguments=\"snooze\" activationType=\"system\"");
+    attr(out, "hint-inputId", super::snooze::INPUT_ID);
+    if let Some(uri) = action_image(n, action, images) {
+        attr(out, "imageUri", &uri);
+    }
+    out.push_str("/>");
+}
+
+/// The `file:` URI of the icon of the action behind `rendered`.
+fn action_image(
+    n: &Notification,
+    rendered: &RenderedAction,
+    images: &ImageFiles,
+) -> Option<String> {
+    let id = rendered
+        .key
+        .split_once('#')
+        .map_or(rendered.key.as_str(), |(id, _)| id);
+    n.actions
+        .iter()
+        .find(|a| a.id.as_str() == id)
+        .and_then(|a| images.get(&ImageSlot::Action(a.id.clone())))
+        .and_then(Path::to_str)
+        .and_then(file_uri)
 }
 
 /// Attribution, images and the progress bar.
@@ -493,18 +581,7 @@ fn write_button(
     if matches!(action.input, Input::Reply | Input::Choices(_)) {
         attr(out, "hint-inputId", &action.key);
     }
-    let id = action
-        .key
-        .split_once('#')
-        .map_or(action.key.as_str(), |(id, _)| id);
-    if let Some(uri) = n
-        .actions
-        .iter()
-        .find(|a| a.id.as_str() == id)
-        .and_then(|a| images.get(&ImageSlot::Action(a.id.clone())))
-        .and_then(Path::to_str)
-        .and_then(file_uri)
-    {
+    if let Some(uri) = action_image(n, action, images) {
         attr(out, "imageUri", &uri);
     }
     if styled && action.destructive {

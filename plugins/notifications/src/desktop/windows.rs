@@ -24,6 +24,7 @@
 mod args;
 mod ident;
 mod marks;
+mod snooze;
 mod toast_xml;
 
 #[cfg(windows)]
@@ -89,7 +90,9 @@ pub(crate) fn info(build: u32, activator: bool) -> BackendInfo {
         (Feature::Actions, Native),
         (Feature::InlineReply, Native),
         (Feature::Choices, Native),
-        (Feature::Snooze, Simulated),
+        // System snooze up to a day (`snooze::MAX_MINUTES`); longer
+        // ones are the host's, re-armed as scheduled toasts.
+        (Feature::Snooze, Native),
         (Feature::Avatar, Native),
         (Feature::Picture, Native),
         (Feature::Messaging, Simulated),

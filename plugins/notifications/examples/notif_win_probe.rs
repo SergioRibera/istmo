@@ -104,6 +104,176 @@ mod probe {
         Notification::new(id, title).expect("valid id")
     }
 
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// Scheduled toasts of the probe with `tag` (a system snooze may
+    /// wait there): `(id, delivery time as Unix ms)`.
+    fn scheduled_copies(tag: &str) -> Result<Vec<(String, i64)>, String> {
+        use windows::UI::Notifications::ToastNotificationManager;
+        use windows_core::HSTRING;
+        const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
+            .map_err(|e| e.to_string())?;
+        let scheduled = notifier
+            .GetScheduledToastNotifications()
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for toast in &scheduled {
+            if toast.Tag().is_ok_and(|t| t == *tag) {
+                let id = toast.Id().map(|id| id.to_string()).unwrap_or_default();
+                let at = toast
+                    .DeliveryTime()
+                    .map_or(0, |at| (at.UniversalTime - UNIX_EPOCH_TICKS) / 10_000);
+                out.push((id, at));
+            }
+        }
+        Ok(out)
+    }
+
+    fn in_history(client: &NotificationsClient, id: &str) -> Result<bool, String> {
+        pollster::block_on(client.delivered())
+            .map(|list| list.iter().any(|d| d.id.value == id))
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Polls up to `secs` for a snoozed copy of `tag` waiting in the
+    /// schedule, or for the toast leaving the notification center.
+    fn wait_snoozed(
+        report: &mut Report,
+        client: &NotificationsClient,
+        tag: &str,
+        secs: u64,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(1));
+            let copies = scheduled_copies(tag);
+            if copies.as_ref().is_ok_and(|c| !c.is_empty()) {
+                report.line(
+                    "INFO",
+                    "snoozed copy listed by GetScheduledToastNotifications",
+                    &format!("{copies:?} now={}", now_ms()),
+                );
+                return true;
+            }
+            if in_history(client, tag) == Ok(false) {
+                report.line(
+                    "INFO",
+                    "snoozed toast left the history; no scheduled copy listed",
+                    &format!("{copies:?}"),
+                );
+                return true;
+            }
+        }
+        report.line(
+            "FAIL",
+            "snooze",
+            &format!("{tag}: not snoozed within {secs} s"),
+        );
+        false
+    }
+
+    /// System snooze: Windows snoozes by itself, the app hears nothing,
+    /// and a cancel drops a snoozed copy.
+    fn snooze_checks(
+        report: &mut Report,
+        client: &NotificationsClient,
+        host: &DesktopNotifications,
+        responses: &istmo_notifications::NotificationResponseStream,
+    ) {
+        use istmo_notifications::Notifications as _;
+        let events = host.events();
+        while events.try_recv().is_ok() {}
+        while responses.try_recv().is_some() {}
+
+        let toast = n("probe.snooze", "Snooze test")
+            .with_body("Pick '1 minute' and press Snooze")
+            .with_action(Action::snooze("s1", "1 minute", Duration::from_secs(60)).expect("id"))
+            .with_action(Action::snooze("s2", "2 minutes", Duration::from_secs(120)).expect("id"));
+        report.check(
+            "show system snooze (1 / 2 minutes)",
+            &pollster::block_on(client.show_checked(toast)),
+        );
+        ask(
+            "In 'Snooze test': is there a list with '1 minute' / '2 minutes' and a 'Snooze' button in Windows' own wording? Pick '1 minute' and press Snooze (60 s).",
+        );
+        let snoozed = wait_snoozed(report, client, "probe.snooze", 60);
+        std::thread::sleep(Duration::from_secs(2));
+        let seen: Vec<_> = events.try_iter().collect();
+        report.line(
+            "INFO",
+            "events after the system snooze (expected: none, or a Dismissed)",
+            &format!("{seen:?}"),
+        );
+        match responses.try_recv() {
+            None => report.line("PASS", "system snooze activates no response", ""),
+            Some(r) => report.line(
+                "FAIL",
+                "system snooze activates no response",
+                &format!("{r:?}"),
+            ),
+        }
+        if snoozed {
+            ask(
+                "Wait ~75 s: 'Snooze test' must pop up again ONCE, about 1 minute after you pressed Snooze.",
+            );
+            std::thread::sleep(Duration::from_secs(75));
+            match in_history(client, "probe.snooze") {
+                Ok(true) => report.line("PASS", "snoozed toast is back in the history", ""),
+                other => report.line(
+                    "FAIL",
+                    "snoozed toast is back in the history",
+                    &format!("{other:?} copies={:?}", scheduled_copies("probe.snooze")),
+                ),
+            }
+            let back: Vec<_> = events.try_iter().collect();
+            report.line("INFO", "events while snoozed", &format!("{back:?}"));
+        }
+        report.check(
+            "cancel snooze test",
+            &pollster::block_on(client.cancel(n("probe.snooze", "x").id)),
+        );
+
+        let toast = n("probe.snooze.cancel", "Snooze then cancel")
+            .with_body("Press Snooze; the app cancels it and it must NOT come back")
+            .with_action(Action::snooze("s1", "1 minute", Duration::from_secs(60)).expect("id"));
+        report.check(
+            "show snooze-then-cancel",
+            &pollster::block_on(client.show_checked(toast)),
+        );
+        ask("In 'Snooze then cancel': press Snooze (60 s).");
+        if wait_snoozed(report, client, "probe.snooze.cancel", 60) {
+            report.check(
+                "cancel while snoozed",
+                &pollster::block_on(client.cancel(n("probe.snooze.cancel", "x").id)),
+            );
+            match scheduled_copies("probe.snooze.cancel") {
+                Ok(copies) if copies.is_empty() => {
+                    report.line("PASS", "no snoozed copy left after cancel", "");
+                }
+                other => report.line(
+                    "FAIL",
+                    "no snoozed copy left after cancel",
+                    &format!("{other:?}"),
+                ),
+            }
+            ask("Wait ~75 s: 'Snooze then cancel' must NOT pop up again.");
+            std::thread::sleep(Duration::from_secs(75));
+            match in_history(client, "probe.snooze.cancel") {
+                Ok(false) => report.line("PASS", "cancelled snooze did not come back", ""),
+                other => report.line(
+                    "FAIL",
+                    "cancelled snooze did not come back",
+                    &format!("{other:?}"),
+                ),
+            }
+        }
+    }
+
     #[expect(clippy::too_many_lines, reason = "the checklist, top to bottom")]
     pub(super) fn main() {
         let mode = app_args()
@@ -222,6 +392,8 @@ mod probe {
             ),
             None => report.line("FAIL", "reply response", "none within 60 s"),
         }
+
+        snooze_checks(&mut report, &client, &host, &responses);
 
         let delivered = pollster::block_on(client.delivered());
         let listed = delivered
