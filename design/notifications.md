@@ -1356,11 +1356,32 @@ tray / launcher-actions setup. No `unsafe`.
   `silent` / `default`. `CallStyle` is reported native when
   `call.incoming` + `call.accept` are supported, but `limits.call` stays
   false so render still adds the call buttons the purposes go on.
-- Icons as `("bytes", ay)` (read from the cached file, 2 MiB cap) or
-  `("themed", [name])`. Deviation: v2 deprecates `bytes` in favour of a
-  sealed memfd `file-descriptor`; sealing needs `memfd_create` (unsafe or
-  a new dependency) and the live portal accepted bytes. Named sounds are
-  not sent (same memfd requirement).
+- Icons: theme names as `("themed", [name])`; files (the host's cache
+  of `Png` / `Jpeg` bytes, or `File`) as `("file-descriptor", h)` on v2
+  and `("bytes", ay)` on v1 (also v2's fallback when no memfd can be
+  made). 2 MiB cap either way.
+- Sound (v2): `silent` (also silent updates), `default`, or a bundled
+  file (the host rewrites `Sound::Named` to its path when
+  `with_sound_dir` is set; a name holding `/` is a file, the fdo rule)
+  as `("file-descriptor", h)`, 8 MiB cap. The portal has no sound names
+  (a string other than `silent` / `default` is refused): a name without
+  a file, or a file that cannot be copied, sends `default`. The portal
+  validates the format (ogg/opus, ogg/vorbis, wav); nothing is sniffed
+  here.
+- fds: `linux/sealed.rs` `SealedCopy` = `memfd_create(CLOEXEC |
+  ALLOW_SEALING)` (safe `rustix`, `fs` feature, already in the graph via
+  core), `std::io::copy` of the file (in-kernel `copy_file_range` /
+  `sendfile`, no userspace buffer), seals `WRITE | SHRINK | GROW`,
+  rewound. One memfd per image / sound per post, dropped once
+  `AddNotification` returned (zbus sends the fd, the portal keeps its own
+  reference). Still no `unsafe`.
+- Gotcha: **no `F_SEAL_SEAL`**. xdg-desktop-portal 1.20.4
+  (`xdp_sealed_fd_new_take_memfd`) always calls `F_ADD_SEALS(GROW |
+  WRITE | SHRINK)`, which fails with `EPERM` under `F_SEAL_SEAL`, and
+  the call is refused with "The file descriptor needs to be sealable"
+  (seen on the live portal; the fake portal accepted it). Seals cannot be
+  removed, so the missing `SEAL` weakens nothing. Tests re-add the seals
+  like the portal does.
 - No picture, no dismissal events (the portal has no closed signal), no
   native timeouts.
 
@@ -1377,13 +1398,20 @@ tray / launcher-actions setup. No `unsafe`.
   capability re-read, text progress, no actions). Fake portal (v2):
   `AddNotification` dict (default action, category, purposes, target),
   exported `ActivateAction` with reply + token, non-exported
-  `ActionInvoked`, `RemoveNotification`.
+  `ActionInvoked`, `RemoveNotification`; v2 icon and bundled sound as
+  sealed memfds (seals checked, re-added, bytes read back), themed icon,
+  sound name without a file -> `default`, `silent`; a v1 portal gets
+  icon `bytes` and no `sound`.
 - Live (`ISTMO_NOTIF_TEST_LIVE=1`, `=portal`), run once on niri with
   Quickshell as notification server and xdg-desktop-portal (GNOME
   backend): fdo route shows, updates and cancels (`fdo:quickshell`,
   inline reply listed); forced portal route (`portal:2`, exported
   actions owned) shows, updates and removes. Taps were not clicked by
   hand.
+- Live portal again (2026-11-30, xdg-desktop-portal 1.20.4, GNOME
+  backend, niri): a 1x1 PNG icon and `message-new-instant.oga` (via
+  `ISTMO_NOTIF_TEST_SOUNDS`) as sealed memfds are accepted (icon and
+  sound validation passed). Whether the sound was heard was not checked.
 - Not verified: Plasma (job views, inline reply), GNOME Shell, dunst /
   mako / swaync drawing `value`, a real Flatpak (sandbox detection,
   D-Bus activation of exported actions, host registry acceptance), the
@@ -1391,7 +1419,6 @@ tray / launcher-actions setup. No `unsafe`.
 
 ### Open (Linux)
 
-- memfd `file-descriptor` icons and sounds for portal v2.
 - Suspend / resume of KDE jobs; `descriptionLabel` fields.
 - `image-data` stays out (decoding); servers without `image-path`
   support show no image.

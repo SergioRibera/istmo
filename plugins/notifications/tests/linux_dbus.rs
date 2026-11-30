@@ -24,8 +24,9 @@ use istmo_notifications::DesktopNotifications;
 use istmo_notifications::desktop::linux::{LinuxOptions, LinuxRoute, take_activation_token};
 use istmo_notifications::{
     Action, DismissReason, Dismissal, Feature, Interruption, Notification, NotificationEvent,
-    NotificationId, NotificationResponseStream, NotificationResponses, Notifications,
-    NotificationsClient, NotificationsHost, Progress, ReplyOptions, Response, Sound, Support,
+    NotificationId, NotificationImage, NotificationResponseStream, NotificationResponses,
+    Notifications, NotificationsClient, NotificationsHost, Progress, ReplyOptions, Response, Sound,
+    Support,
 };
 use zbus::blocking::Connection;
 use zbus::interface;
@@ -212,9 +213,14 @@ impl Drop for Setup {
 }
 
 fn setup(options: LinuxOptions) -> Setup {
+    setup_with(options, None)
+}
+
+fn setup_with(options: LinuxOptions, sounds: Option<&std::path::Path>) -> Setup {
     let dir = std::env::temp_dir().join(format!("istmo-notif-linux-{}", std::process::id()));
     let host = DesktopNotifications::builder(options.start())
         .without_store()
+        .with_sound_dir(sounds)
         .images_in(dir.join("images"))
         .build();
     let rt = Runtime::mock()
@@ -640,6 +646,15 @@ fn kde_job_views_follow_their_server() {
     assert_eq!(dismissal.reason, DismissReason::Other);
 }
 
+/// A valid 1x1 PNG: the real portal validates icons.
+const ONE_PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f,
+    0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 #[test]
 fn live_session_smoke() {
     // `1`: the automatic route; `portal`: the notification portal.
@@ -648,10 +663,15 @@ fn live_session_smoke() {
         Ok(_) => LinuxRoute::Auto,
         Err(_) => return,
     };
-    let s = setup(
+    // `ISTMO_NOTIF_TEST_SOUNDS`: a directory holding `message-new-instant.oga`
+    // (e.g. the freedesktop sound theme's `stereo/`), played as a bundled
+    // sound (portal: a sealed memfd).
+    let sounds = std::env::var_os("ISTMO_NOTIF_TEST_SOUNDS").map(std::path::PathBuf::from);
+    let s = setup_with(
         LinuxOptions::new()
             .with_app_id("dev.istmo.notif_live")
             .with_route(route),
+        sounds.as_deref(),
     );
     let caps = pollster::block_on(s.client.capabilities()).unwrap();
     eprintln!("live backend: {} {:?}", caps.backend, caps.features);
@@ -659,6 +679,8 @@ fn live_session_smoke() {
         .unwrap()
         .with_body("Linux backend smoke test")
         .with_progress(Progress::fraction(0.1).with_label("Working"))
+        .with_icon(NotificationImage::png(ONE_PIXEL_PNG.to_vec()))
+        .with_sound(Sound::Named("message-new-instant".into()))
         .with_action(Action::button("ok", "OK").unwrap());
     pollster::block_on(s.client.show_checked(n)).unwrap();
     for step in 2..=9_u8 {
@@ -679,6 +701,7 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 type Dict = HashMap<String, OwnedValue>;
 
 struct FakePortal {
+    version: u32,
     calls: flume::Sender<(String, Option<Dict>)>,
 }
 
@@ -701,7 +724,7 @@ impl FakePortal {
 
     #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
-        2
+        self.version
     }
 
     #[zbus(property, name = "SupportedOptions")]
@@ -739,15 +762,7 @@ fn portal_backend_against_a_fake_portal() {
     if std::env::var_os(CHILD).is_none() {
         return run_child("portal_backend_against_a_fake_portal");
     }
-    let (tx, calls) = flume::unbounded();
-    let portal = zbus::blocking::connection::Builder::session()
-        .unwrap()
-        .serve_at(PORTAL_PATH, FakePortal { calls: tx })
-        .unwrap()
-        .name(PORTAL)
-        .unwrap()
-        .build()
-        .unwrap();
+    let (portal, calls) = fake_portal(2);
     let app_id = "dev.istmo.portal_test";
     let s = setup(
         LinuxOptions::new()
@@ -840,4 +855,147 @@ fn portal_backend_against_a_fake_portal() {
         calls.recv_timeout(TIMEOUT).unwrap(),
         ("chat".to_owned(), None)
     );
+}
+
+type PortalCalls = flume::Receiver<(String, Option<Dict>)>;
+
+fn fake_portal(version: u32) -> (Connection, PortalCalls) {
+    let (tx, calls) = flume::unbounded();
+    let portal = zbus::blocking::connection::Builder::session()
+        .unwrap()
+        .serve_at(PORTAL_PATH, FakePortal { version, calls: tx })
+        .unwrap()
+        .name(PORTAL)
+        .unwrap()
+        .build()
+        .unwrap();
+    (portal, calls)
+}
+
+fn added(calls: &PortalCalls, id: &str) -> Dict {
+    let (sent, dict) = calls.recv_timeout(TIMEOUT).expect("a call to the portal");
+    assert_eq!(sent, id);
+    dict.expect("AddNotification")
+}
+
+/// A serialized `(sv)` portal value: its kind and the value inside its
+/// variant.
+fn serialized(value: &OwnedValue) -> (String, OwnedValue) {
+    let (kind, inner) =
+        <(String, OwnedValue)>::try_from(value.try_clone().unwrap()).expect("an (sv) value");
+    let zbus::zvariant::Value::Value(inner) = &*inner else {
+        panic!("the second field is not a variant: {inner:?}");
+    };
+    (kind, OwnedValue::try_from(&**inner).unwrap())
+}
+
+/// The bytes behind a `file-descriptor` value, after checking the fd is a
+/// sealed memfd the portal can trust.
+fn sealed_bytes(value: &OwnedValue) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+
+    let zbus::zvariant::Value::Fd(fd) = &**value else {
+        panic!("not an fd: {value:?}");
+    };
+    let fd = fd.as_fd().try_clone_to_owned().unwrap();
+    let seals = rustix::fs::fcntl_get_seals(&fd).expect("a sealable fd (memfd)");
+    let needed =
+        rustix::fs::SealFlags::WRITE | rustix::fs::SealFlags::SHRINK | rustix::fs::SealFlags::GROW;
+    assert!(seals.contains(needed), "seals {seals:?}");
+    // What xdg-desktop-portal does next: re-add the seals (EPERM under
+    // F_SEAL_SEAL).
+    rustix::fs::fcntl_add_seals(&fd, needed).expect("the portal can re-add the seals");
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd).read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn text_of(value: &OwnedValue) -> String {
+    String::try_from(value.try_clone().unwrap()).unwrap()
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n istmo test icon";
+
+#[test]
+fn portal_v2_sends_sealed_memfds() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("portal_v2_sends_sealed_memfds");
+    }
+    let (_portal, calls) = fake_portal(2);
+    let sounds = std::env::temp_dir().join(format!("istmo-notif-sounds-{}", std::process::id()));
+    std::fs::create_dir_all(&sounds).unwrap();
+    std::fs::write(sounds.join("ding.ogg"), b"OggS istmo test sound").unwrap();
+    let s = setup_with(
+        LinuxOptions::new()
+            .with_app_id("dev.istmo.portal_fd")
+            .with_route(LinuxRoute::Portal),
+        Some(&sounds),
+    );
+
+    // A bundled sound and an icon from bytes: both as sealed memfds.
+    let n = Notification::new("fd", "Ana")
+        .unwrap()
+        .with_icon(NotificationImage::png(PNG.to_vec()))
+        .with_sound(Sound::Named("ding".into()));
+    pollster::block_on(s.client.show_checked(n)).unwrap();
+    let dict = added(&calls, "fd");
+    let (kind, icon) = serialized(&dict["icon"]);
+    assert_eq!(kind, "file-descriptor");
+    assert_eq!(sealed_bytes(&icon), PNG);
+    let (kind, sound) = serialized(&dict["sound"]);
+    assert_eq!(kind, "file-descriptor");
+    assert_eq!(sealed_bytes(&sound), b"OggS istmo test sound");
+
+    // A theme icon name stays themed; a sound name without a bundled
+    // file plays the default sound (the portal has no sound names).
+    let n = Notification::new("named", "Ana")
+        .unwrap()
+        .with_icon(NotificationImage::Named("mail-unread".into()))
+        .with_sound(Sound::Named("message-new-instant".into()));
+    pollster::block_on(s.client.show_checked(n)).unwrap();
+    let dict = added(&calls, "named");
+    let (kind, icon) = serialized(&dict["icon"]);
+    assert_eq!(kind, "themed");
+    assert_eq!(
+        Vec::<String>::try_from(icon).unwrap(),
+        vec!["mail-unread".to_owned()]
+    );
+    assert_eq!(text_of(&dict["sound"]), "default");
+
+    let n = Notification::new("quiet", "Ana")
+        .unwrap()
+        .with_sound(Sound::Silent);
+    pollster::block_on(s.client.show_checked(n)).unwrap();
+    assert_eq!(text_of(&added(&calls, "quiet")["sound"]), "silent");
+    drop(s);
+    let _cleanup = std::fs::remove_dir_all(&sounds);
+}
+
+#[test]
+fn portal_v1_sends_icon_bytes() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("portal_v1_sends_icon_bytes");
+    }
+    let (_portal, calls) = fake_portal(1);
+    let s = setup(
+        LinuxOptions::new()
+            .with_app_id("dev.istmo.portal_v1")
+            .with_route(LinuxRoute::Portal),
+    );
+    assert_eq!(
+        pollster::block_on(s.client.capabilities()).unwrap().backend,
+        "portal:1"
+    );
+    let n = Notification::new("v1", "Ana")
+        .unwrap()
+        .with_icon(NotificationImage::png(PNG.to_vec()))
+        .with_sound(Sound::Default);
+    pollster::block_on(s.client.show_checked(n)).unwrap();
+    let dict = added(&calls, "v1");
+    let (kind, icon) = serialized(&dict["icon"]);
+    assert_eq!(kind, "bytes");
+    assert_eq!(Vec::<u8>::try_from(icon).unwrap(), PNG);
+    // `sound` is a v2 option.
+    assert!(!dict.contains_key("sound"));
 }
