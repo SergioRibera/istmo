@@ -280,7 +280,7 @@ mod tests {
     fn desktop_id_prefers_flatpak_then_configured() {
         assert_eq!(desktop_id(Some("org.a.B"), Some("x")), "org.a.B");
         assert_eq!(desktop_id(Some(""), Some("com.x.Y")), "com.x.Y");
-        assert!(!desktop_id(None, None).is_empty());
+        assert_ne!(desktop_id(None, None), "");
     }
 
     #[test]
@@ -301,6 +301,6 @@ mod tests {
             after.changed_since(before),
             [Property::Count(3), Property::CountVisible(true)]
         );
-        assert!(after.changed_since(after).is_empty());
+        assert_eq!(after.changed_since(after), []);
     }
 }
