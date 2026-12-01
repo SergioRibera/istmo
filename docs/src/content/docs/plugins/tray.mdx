@@ -1,6 +1,6 @@
 ---
 title: Tray
-description: Tray icons with menus and static or animated icons on Linux, Windows and macOS, and the favicon on the web.
+description: Tray icons with typed menus on Linux, Windows and macOS, and the favicon on the web. Works from plain Rust or through the istmo bus.
 sidebar:
   order: 13
 ---
@@ -8,17 +8,19 @@ sidebar:
 import PluginTypes from '../../../generated/plugins/tray-types.mdx';
 
 `istmo-tray` puts an item in the system tray: an icon the app swaps at
-run time, an optional title and tooltip, a menu, and a stream of what
-the user does with it. Everything runs in Rust; the plugin generates no
-Kotlin or Swift (`targets = ["desktop", "web"]` in its `istmo.toml`).
+run time, an optional title and tooltip, a menu, and what the user does
+with it. It is a plain Rust crate: an app without an istmo runtime uses
+it directly, and the `istmo` feature adds the same tray as a plugin on
+the bus. It generates no Kotlin or Swift (`targets = ["desktop", "web"]`
+in its `istmo.toml`).
 
 | Platform | Backend |
 | -------- | ------- |
 | Linux | `StatusNotifierItem` + `com.canonical.dbusmenu` over D-Bus: KDE Plasma, waybar, xfce4-panel, GNOME with the AppIndicator extension |
 | Windows | The notification area (`Shell_NotifyIconW`, version 4) |
 | macOS | The menu bar (`NSStatusItem` + `NSMenu`) |
-| Web | `WebTray`: the tab's favicon |
-| Android, iOS | `UnavailableTray`: every call answers `TrayError::Unsupported` |
+| Web | The tab's favicon |
+| Android, iOS | Building a tray fails with `TrayError::Unsupported` |
 
 ## Install
 
@@ -28,147 +30,169 @@ istmo-tray = "0.1.1-alpha.7"
 ```
 
 Features: `svg` (default) rasterises SVG icons at the size each tray
-host asks for, `jpeg` (default) decodes JPEG. PNG is always on.
+host asks for, `jpeg` (default) decodes JPEG, `istmo` adds the plugin
+(see [Through the istmo bus](#through-the-istmo-bus)). PNG is always on.
 
-Register the host for the platform:
+## A tray in a few lines
 
-```rust
-use istmo_tray::{DesktopTray, TrayHost};
-
-runtime.register_host(TrayHost::new(DesktopTray::default()));
-```
-
-The platform connection opens on first use. On macOS the main run loop
-must run: winit and eframe run it; an app whose only UI is the tray
-calls `istmo_tray::run_event_loop(false)` from `main` (and keeps out of
-the Dock) and does its work on another thread.
-
-## Create an item
+Menu items are named by the app's own action type, usually an `enum`.
+Clicks come back as that action; changes address items by it.
 
 ```rust
-use istmo_tray::istmo_menu::{CheckState, IconImage, ImageData, MenuBuilder, RadioGroupId};
-use istmo_tray::{TrayClient, TraySpec};
+use istmo_tray::{Event, Icon, Menu, Tray};
 
-let tray = TrayClient::from_runtime(&runtime)?;
-let theme = RadioGroupId::from(1);
-let menu = MenuBuilder::default()
-    .header(1, "My app")
-    .action(2, "&Open")
-    .check(3, "Start at login", CheckState::Off)
-    .submenu(4, "Theme", |m| {
-        m.radio(5, "Light", theme, true).radio(6, "Dark", theme, false)
-    })
-    .separator(7)
-    .action(8, "&Quit")
-    .into_nodes();
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Act {
+    Open,
+    Pause,
+    Light,
+    Dark,
+    Quit,
+}
 
-let item = tray
-    .create_owned(
-        TraySpec::new("my-app", IconImage::new(ImageData::Svg(ICON.to_vec())).template())
-            .with_tooltip("My app")
-            .with_menu(menu),
+let tray = Tray::builder()
+    .icon(Icon::svg(ICON)?.template())
+    .tooltip("My app")
+    .menu(
+        Menu::new()
+            .header("My app")
+            .item(Act::Open, "&Open")
+            .shortcut("CmdOrCtrl+O")
+            .check(Act::Pause, "Pause sync", false)
+            .submenu("Theme", |m| {
+                m.radio(Act::Light, "Light", true)
+                    .radio(Act::Dark, "Dark", false)
+            })
+            .separator()
+            .item(Act::Quit, "&Quit"),
     )
-    .await?;
-let id = item.tray.id();
+    .on_menu(|action, tray| match action {
+        Act::Quit => istmo_tray::quit(),
+        Act::Pause => println!("paused: {:?}", tray.check_state(&Act::Pause)),
+        _ => {}
+    })
+    .build()?;
+
+istmo_tray::run_event_loop();
 ```
 
-Dropping `item` removes the tray item. `TraySpec::id` stays the same
-across runs: Linux panels and macOS use it to remember where the user
-put the item.
+Dropping `tray` removes the item. `.id("my-app")` sets a name that stays
+the same across runs (Linux panels and macOS remember where the user put
+the item); it defaults to the executable's name.
 
-`PrimaryAction::ShowMenu` (the default) opens the menu on a left click.
-`PrimaryAction::Activate` sends `TrayEvent::Activate` instead and keeps
-the menu on the right click.
+`build` exists only once an icon is set, and each modifier compiles only
+after an entry it fits: `.shortcut()` after an item, `.key()` after a
+submenu, header or separator, `.manual()` after a check or radio item.
+
+## Running
+
+A tray-only app calls `istmo_tray::run_event_loop()` from `main` and
+`istmo_tray::quit()` to leave it. On macOS that runs the application's
+main loop as a menu bar app (no Dock icon) and must be called on the
+main thread; on Linux and Windows the tray has threads of its own and
+the call only waits. An app with its own event loop (winit, eframe,
+GTK) needs neither: the tray runs beside that loop.
 
 ## Icons
 
-The plugin never draws. Icons are files the app supplies: SVG, PNG,
-JPEG (no transparency) or a platform icon name (an SF Symbol on macOS,
-an icon theme name on Linux). An `IconImage` can list several
-representations; the plugin takes an SVG first, else the smallest
-raster at least as large as the size the host asks for. `template()`
+The crate never draws. `Icon::svg`, `Icon::png` and `Icon::jpeg` take
+the file's bytes, `Icon::named` a platform icon name (an SF Symbol on
+macOS, an icon theme name on Linux), and `Icon::from_image` several
+representations tried in order (a name with a PNG to fall back on).
+Decoding happens once, when the `Icon` is made: swapping icons later
+costs a pointer copy, and clones share the decoded image. `template()`
 marks a macOS template image, tinted by the system.
 
 ```rust
-use istmo_tray::istmo_menu::IconRef;
-use istmo_tray::{Animation, AnimationFrame, Repeat, TrayIcon};
+use std::time::Duration;
+use istmo_tray::Animation;
 
-// Decoded once; swapping to it is a lookup.
-let busy = tray.register_icon_owned(busy_image).await?;
-tray.set_icon(id, TrayIcon::Static(IconRef::Registered(busy.icon.id()))).await?;
-
-// One call; the plugin's timer runs the frames.
-tray.set_icon(id, TrayIcon::Animated(Animation {
-    frames: frames.into_iter()
-        .map(|icon| AnimationFrame { icon, duration_ms: 80 })
-        .collect(),
-    repeat: Repeat::Forever,
-})).await?;
+tray.set_icon(&busy)?;
+tray.set_icon(Animation::uniform(frames, Duration::from_millis(80)))?;
+tray.set_icon(Animation::new([(alert, Duration::from_millis(400))]).times(3))?;
 ```
 
-Changes made faster than the platform applies them collapse to the
-latest one, so updating the icon or a menu label from a fast loop costs
-the platform one redraw per pass. Frame durations are raised to
-`capabilities().min_frame_ms`.
+Animations run on the crate's own timer. Changes made faster than the
+platform applies them collapse to the latest one, so updating the icon
+or a label from a fast loop costs one redraw per pass. Frame durations
+are raised to `capabilities().min_frame_ms`.
 
 ## Menus
 
-Menus are [`istmo_menu`](https://docs.rs/istmo-menu) node lists: a flat
-list in display order where a node's `parent` names its submenu. Item
-kinds: actions, checks (on, off, mixed), radio items in groups,
-submenus, separators and section headers; items carry an icon, a
-shortcut shown next to the label, a subtitle and a badge.
+- **Set it again.** `set_menu` takes the whole menu. When the items sit
+  where they were, only the properties that changed reach the platform,
+  and an open menu updates in place where the platform allows. Calling
+  it on every state change is cheap.
+- **Change single items.** `edit` collects changes and applies them all
+  or none:
 
-- A check toggles and a radio item selects itself (clearing its group)
-  before the app hears about the click. `MenuBuilder::manual` leaves
-  the state to the app.
-- `set_menu` replaces the menu. With the same items in the same places
-  it goes to the platform as property changes.
-- `update_items` changes single items: all patches apply or none do.
+  ```rust
+  tray.edit(|e| {
+      e.label(&Act::Open, "Open (3 new)").enabled(&Act::Open, true);
+      e.check(&Act::Pause, true);
+  })?;
+  ```
 
-```rust
-use istmo_tray::istmo_menu::{ItemChange, ItemId, ItemPatch};
+- **Loops and conditions.** `each` adds entries per element, `when`
+  adds some only if a condition holds:
 
-tray.update_items(id, vec![ItemPatch {
-    id: ItemId::from(2),
-    change: ItemChange::Label("Open (3 new)".into()),
-}]).await?;
-```
+  ```rust
+  Menu::new()
+      .each(&recent, |m, file| m.item(Act::OpenFile(file.id), &file.name))
+      .when(is_admin, |m| m.item(Act::Settings, "Settings"))
+  ```
+
+- **Render from state.** A type implementing `MenuSource` hands out its
+  entries borrowing from itself (labels, icons), so the menu is read
+  straight from app state. `Menu` is one such source.
+
+Checks toggle and radio items select themselves (clearing their group)
+before the app hears about the click; `.manual()` leaves the state to
+the app. Radio items next to each other in one submenu form a group.
+`&` in a label marks the mnemonic, `&&` is a literal `&`. Shortcuts
+parse from text: `Ctrl+Shift+S`, `Alt+F4`, `CmdOrCtrl+Q` (Cmd on macOS,
+Ctrl elsewhere).
 
 ## Events
 
 ```rust
-use istmo::StreamItem;
-use istmo_tray::TrayEvent;
+use istmo_tray::Event;
 
-let events = tray.events(id)?;
-while let Ok(StreamItem::Event(event)) = events.recv_async().await {
+for event in tray.events() {
     match event {
-        TrayEvent::ItemActivated(item) if item.value == 8 => break,
-        TrayEvent::CheckChanged(change) => println!("{:?} is {:?}", change.item, change.state),
-        TrayEvent::RadioSelected(change) => println!("theme {:?}", change.item),
-        TrayEvent::Activate(pointer) => println!("clicked at {:?}", pointer.anchor),
+        Event::Item(Act::Open) => open(),
+        Event::Check(Act::Pause, state) => pause(state == CheckState::On),
+        Event::Radio(Act::Dark) => dark_theme(),
+        Event::Click(pointer) => show_window_near(pointer.anchor),
+        Event::Host(state) => println!("tray host: {state:?}"),
         _ => {}
     }
 }
 ```
 
-Events emitted before the first subscriber are kept (the last 64) and
+`tray.events()` iterates (blocking), `try_recv` polls and `recv_async`
+awaits on any executor; any number of receivers may listen. The
+builder's `on_event`, `on_menu` and `on_click` run handlers on a thread
+of the tray's own, with a `TrayHandle` to change the tray from there.
+A `TrayHandle` (`tray.handle()`) does not keep the item alive: calls on
+a removed item fail with `TrayError::UnknownTray`.
+
+Events from before the first receiver are kept (the last 64) and
 replayed to it. Clicks carry an `Anchor`: the icon's rectangle on
 Windows and macOS, the click point on X11. On Wayland the point comes
 from the panel and is often 0, 0, so its precision is `Unreliable`.
 
-`TrayEvent::Host` reports the tray host: `Missing` when nothing shows
-tray items (GNOME without the AppIndicator extension; the item appears
-once a host does), `Restarted` after the panel or explorer.exe
-restarted (the plugin has added the item again).
+`Event::Host` reports the tray host: `Missing` when nothing shows tray
+items (GNOME without the AppIndicator extension; the item appears once
+a host does), `Restarted` after the panel or explorer.exe restarted
+(the item was added again).
 
 ## Capabilities
 
-`capabilities()` says, per feature, whether the backend shows it
-natively, emulates it, leaves it to the tray host or ignores it.
-Properties a backend does not support are ignored, never refused, so
-one menu works everywhere.
+`istmo_tray::capabilities()` says, per feature, whether the backend
+shows it natively, emulates it, leaves it to the tray host or ignores
+it. Properties a backend does not support are ignored, never refused,
+so one menu works everywhere.
 
 | | Linux | Windows | macOS | Web |
 | - | - | - | - | - |
@@ -184,18 +208,75 @@ one menu works everywhere.
 | Double click | ignored | native | native | ignored |
 | Scroll events | native | ignored | native | ignored |
 
-On macOS a double click and the default item only apply with
-`PrimaryAction::Activate`: with `ShowMenu` the first click opens the
-menu. Scroll deltas count 120 per wheel line, as KDE and Windows do.
+`PrimaryAction::ShowMenu` (the default) opens the menu on a left click.
+`PrimaryAction::Activate` reports `Event::Click` instead and keeps the
+menu on the right click. On macOS a double click and the default item
+only apply with `PrimaryAction::Activate`: with `ShowMenu` the first
+click opens the menu. Scroll deltas count 120 per wheel line, as KDE
+and Windows do.
 
 Windows 11 puts new icons in the overflow area; there is no API to pin
-them. `TraySpec::windows_guid` lets Windows remember the user's choice
-across runs, but ties the icon to the executable's path.
+them. `.windows_guid(...)` lets Windows remember the user's choice
+across runs, but ties the icon to the executable's path. Dropping a
+`Tray` waits (half a second at most) until Windows took the icon away,
+so it does not linger after the process exits.
 
 On the web only the favicon changes: one item per document, and
 browsers slow timers in background tabs, so an animation runs at its
 speed only while the tab is visible.
 
+## Through the istmo bus
+
+With the `istmo` feature, `istmo_tray::plugin` is the same tray as the
+`istmo.tray` plugin, for apps that reach it through a runtime (another
+process, Kotlin or Swift code, or the app's own plugin wiring). Both
+share one engine per process.
+
+```toml
+[dependencies]
+istmo-tray = { version = "0.1.1-alpha.7", features = ["istmo"] }
+```
+
+Register the host for the platform (`DesktopTray` on desktop,
+`WebTray` on the web, `UnavailableTray` on mobile) and call it through
+`TrayClient`:
+
+```rust
+use istmo_tray::istmo_menu::{CheckState, IconImage, ImageData, MenuBuilder};
+use istmo_tray::plugin::{DesktopTray, TrayClient, TrayEvent, TrayHost, TraySpec};
+
+runtime.register_host(TrayHost::new(DesktopTray::default()));
+let tray = TrayClient::from_runtime(&runtime)?;
+
+let menu = MenuBuilder::default()
+    .action(1, "&Open")
+    .check(2, "Pause sync", CheckState::Off)
+    .separator(3)
+    .action(4, "&Quit")
+    .into_nodes();
+let item = tray
+    .create_owned(
+        TraySpec::new("my-app", IconImage::new(ImageData::Svg(ICON.to_vec())).template())
+            .with_menu(menu),
+    )
+    .await?;
+
+let events = tray.events(item.tray.id())?;
+while let Ok(istmo::StreamItem::Event(event)) = events.recv_async().await {
+    if event == TrayEvent::ItemActivated(4.into()) {
+        break;
+    }
+}
+```
+
+On the bus, menu items are numbered by the app (`ItemId`), a check or
+radio click arrives as `ItemActivated` followed by `CheckChanged` or
+`RadioSelected`, `register_icon` decodes an icon once for swaps by
+handle, and `update_items` takes `ItemPatch`es. Dropping the owned
+handles removes the item and frees registered icons.
+
 ## Types
+
+The types the plugin sends over the bus:
 
 <PluginTypes />

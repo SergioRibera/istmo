@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Weak};
 
-use istmo_core::NativeHandleId;
 use istmo_menu::{CheckState, ItemId, ItemKind, Label, Menu, MenuNode, Modifiers, Shortcut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -37,19 +36,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ICONINFO, InsertMenuItemW, MENUITEMINFOW, MFS_CHECKED, MFS_DEFAULT, MFS_DISABLED, MFS_HILITE,
     MFT_RADIOCHECK, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
     MIIM_STRING, MIIM_SUBMENU, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXSMICON, SM_MENUDROPALIGNMENT, SetForegroundWindow,
-    SetMenuItemInfoW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
-    TPM_VERTICAL, TPMPARAMS, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_MBUTTONUP, WM_NULL, WM_SETTINGCHANGE,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    RegisterWindowMessageW, SM_CXSMICON, SM_MENUDROPALIGNMENT, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SendMessageTimeoutW, SetForegroundWindow, SetMenuItemInfoW, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_VERTICAL, TPMPARAMS, TrackPopupMenuEx,
+    TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    WM_MBUTTONUP, WM_NULL, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows_sys::core::{BOOL, GUID};
 
-use crate::host::{Backend, Dirty, MenuDirty, Shared};
+use crate::engine::{Backend, Dirty, Key, MenuDirty, Shared};
 use crate::image::{DecodedIcon, Raster};
 use crate::{
-    Anchor, AnchorPrecision, EventSupport, HostState, MenuSupport, Pointer, PrimaryAction, Rect,
-    Support, TrayBackend, TrayCapabilities, TrayError, TrayEvent,
+    Anchor, AnchorPrecision, Event, EventSupport, HostState, MenuSupport, Pointer, PrimaryAction,
+    Rect, Support, TrayBackend, TrayCapabilities, TrayError,
 };
 
 /// Posted by other threads: pending changes to apply.
@@ -83,6 +82,26 @@ impl Backend for Win {
     fn wake(&self) {
         self.post(WM_WAKE);
     }
+
+    /// A removed icon must leave the notification area before the
+    /// process exits, or it stays until the user hovers it: apply the
+    /// pending changes now, waiting at most half a second.
+    fn flush(&self) {
+        let mut result = 0usize;
+        // SAFETY: sending to a window handle is defined for any value (a
+        // destroyed window only fails); `result` outlives the call.
+        let _sent = unsafe {
+            SendMessageTimeoutW(
+                self.hwnd as HWND,
+                WM_WAKE,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                500,
+                &raw mut result,
+            )
+        };
+    }
 }
 
 impl Drop for Win {
@@ -91,7 +110,7 @@ impl Drop for Win {
     }
 }
 
-pub(super) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
+pub(crate) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
     let (tx, rx) = oneshot::channel();
     let weak = Arc::downgrade(shared);
     std::thread::Builder::new()
@@ -221,8 +240,8 @@ struct Ui {
     shared: Weak<Shared>,
     hwnd: HWND,
     taskbar_created: u32,
-    added: HashMap<NativeHandleId, Added>,
-    by_uid: HashMap<u32, NativeHandleId>,
+    added: HashMap<Key, Added>,
+    by_uid: HashMap<u32, Key>,
     icons: IconCache,
     /// Notification area icon size, in pixels.
     size: u32,
@@ -262,7 +281,7 @@ impl Ui {
         self.icons.purge();
     }
 
-    fn apply(&mut self, shared: &Shared, tray: NativeHandleId, dirty: &Dirty) {
+    fn apply(&mut self, shared: &Shared, tray: Key, dirty: &Dirty) {
         if dirty.removed {
             if let Some(added) = self.added.remove(&tray) {
                 self.by_uid.remove(&added.uid);
@@ -344,7 +363,7 @@ impl Ui {
         }
     }
 
-    fn anchor(&self, tray: NativeHandleId) -> Option<Anchor> {
+    fn anchor(&self, tray: Key) -> Option<Anchor> {
         let rect = self.icon_rect(tray)?;
         Some(Anchor {
             rect: Rect {
@@ -360,7 +379,7 @@ impl Ui {
     }
 
     /// The icon's rectangle on screen, in physical pixels.
-    fn icon_rect(&self, tray: NativeHandleId) -> Option<RECT> {
+    fn icon_rect(&self, tray: Key) -> Option<RECT> {
         let added = self.added.get(&tray)?;
         let identifier = NOTIFYICONIDENTIFIER {
             cbSize: u32::try_from(size_of::<NOTIFYICONIDENTIFIER>()).unwrap_or(u32::MAX),
@@ -900,13 +919,13 @@ impl BuiltMenu {
 /// The menu being shown: which tray it belongs to and the window that
 /// owns it.
 struct OpenMenu {
-    tray: NativeHandleId,
+    tray: Key,
     owner: HWND,
     built: BuiltMenu,
 }
 
 /// Applies the model to the tray's menu if it is the one being shown.
-fn sync_open_menu(shared: &Shared, tray: NativeHandleId) {
+fn sync_open_menu(shared: &Shared, tray: Key) {
     OPEN.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return;
@@ -952,13 +971,7 @@ unsafe extern "system" fn repaint_if_menu(hwnd: HWND, _: LPARAM) -> BOOL {
 /// Shows the tray's menu at `at` (avoiding `exclude`, the icon) and
 /// reports the choice. Runs a nested message loop: no `UI` borrow may
 /// be held.
-fn show_menu(
-    shared: &Arc<Shared>,
-    hwnd: HWND,
-    tray: NativeHandleId,
-    at: POINT,
-    exclude: Option<RECT>,
-) {
+fn show_menu(shared: &Arc<Shared>, hwnd: HWND, tray: Key, at: POINT, exclude: Option<RECT>) {
     // A click on another icon while a menu is shown.
     if OPEN.with(|open| open.try_borrow().map_or(true, |open| open.is_some())) {
         return;
@@ -987,7 +1000,7 @@ fn show_menu(
             built,
         });
     });
-    shared.emit(tray, TrayEvent::MenuOpened);
+    shared.emit(tray, &Event::MenuOpened);
     // Without this the menu does not close on a click elsewhere.
     // SAFETY: `hwnd` is this thread's window.
     let _foreground = unsafe { SetForegroundWindow(hwnd) };
@@ -1015,7 +1028,7 @@ fn show_menu(
     let _posted = unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
     let closed = OPEN.with(|open| open.borrow_mut().take());
     drop(closed);
-    shared.emit(tray, TrayEvent::MenuClosed);
+    shared.emit(tray, &Event::MenuClosed);
     if let Some(item) = u32::try_from(chosen).ok().and_then(|id| id.checked_sub(1)) {
         shared.activate_item(tray, ItemId::from(item));
     }
@@ -1028,7 +1041,7 @@ enum Click {
     Menu {
         shared: Arc<Shared>,
         hwnd: HWND,
-        tray: NativeHandleId,
+        tray: Key,
         at: POINT,
         exclude: Option<RECT>,
     },
@@ -1085,7 +1098,7 @@ fn on_tray(ui: &Ui, wparam: WPARAM, lparam: LPARAM) -> Click {
     };
     match event {
         NIN_SELECT | NIN_KEYSELECT if primary == PrimaryAction::Activate => {
-            shared.emit(tray, TrayEvent::Activate(point()));
+            shared.emit(tray, &Event::Click(point()));
             Click::Nothing
         }
         NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => Click::Menu {
@@ -1096,14 +1109,14 @@ fn on_tray(ui: &Ui, wparam: WPARAM, lparam: LPARAM) -> Click {
             exclude: ui.icon_rect(tray),
         },
         WM_LBUTTONDBLCLK => {
-            shared.emit(tray, TrayEvent::DoubleClick(point()));
+            shared.emit(tray, &Event::DoubleClick(point()));
             if let Some(item) = default_item {
                 shared.activate_item(tray, item);
             }
             Click::Nothing
         }
         WM_MBUTTONUP => {
-            shared.emit(tray, TrayEvent::SecondaryActivate(point()));
+            shared.emit(tray, &Event::SecondaryClick(point()));
             Click::Nothing
         }
         _ => Click::Nothing,

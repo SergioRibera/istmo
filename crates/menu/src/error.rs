@@ -1,11 +1,9 @@
 use std::fmt;
 
-use istmo_macros::message;
-
 use crate::{ItemId, RadioGroupId};
 
 /// Why a menu or a patch was refused. Names the node at fault.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MenuError {

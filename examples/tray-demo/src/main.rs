@@ -14,7 +14,7 @@ mod demo;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use istmo_core::{Runtime, RuntimeConfig, RuntimeInit};
-    use istmo_tray::{DesktopTray, TrayClient, TrayHost};
+    use istmo_tray::plugin::{DesktopTray, TrayClient, TrayHost};
 
     let RuntimeInit { runtime, outbound } = Runtime::init(RuntimeConfig::inline())?;
     // Every call is served in this process; nothing is meant for a peer.
@@ -35,7 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 std::process::exit(0);
             })?;
-        istmo_tray::run_event_loop(false)
+        istmo_tray::run_event_loop();
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     demo::run(&tray)

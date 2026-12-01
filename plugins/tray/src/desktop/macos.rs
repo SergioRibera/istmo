@@ -3,7 +3,7 @@
 //! Other threads only post a wake to the main queue (asynchronously, so a
 //! caller never waits for the main thread). The app must run the main
 //! run loop: winit / eframe do, tray-only apps call
-//! [`run_event_loop`].
+//! [`crate::run_event_loop`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,7 +11,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use istmo_core::NativeHandleId;
 use istmo_menu::{CheckState, ItemId, ItemKind, Label, Menu, MenuNode, Modifiers, Shortcut};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -25,13 +24,13 @@ use objc2_app_kit::{
     NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemBadge, NSScreen,
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString};
+use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString};
 
-use crate::host::{Backend, Dirty, MenuDirty, Shared, TrayState};
+use crate::engine::{Backend, Dirty, Hit, Key, MenuDirty, Shared, TrayState};
 use crate::image::DecodedIcon;
 use crate::{
-    Anchor, AnchorPrecision, EventSupport, HostState, MenuSupport, Orientation, Pointer,
-    PrimaryAction, Rect, ScrollDelta, Support, TrayBackend, TrayCapabilities, TrayError, TrayEvent,
+    Anchor, AnchorPrecision, Event, EventSupport, HostState, MenuSupport, Orientation, Pointer,
+    PrimaryAction, Rect, ScrollDelta, Support, TrayBackend, TrayCapabilities, TrayError,
 };
 
 /// Menu bar icon height, in points.
@@ -69,7 +68,7 @@ impl Backend for Mac {
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "has the `StartBackend` signature")]
-pub(super) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
+pub(crate) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
     // The menu bar is always there.
     shared.set_host(HostState::Available);
     Ok(Arc::new(Mac {
@@ -78,29 +77,47 @@ pub(super) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError>
     }))
 }
 
-/// Runs the application's main run loop, for apps whose only UI is the
-/// tray. `dock_icon: false` keeps the app out of the Dock and the app
-/// switcher. Never returns.
+/// Runs the application's main run loop as a menu bar app (no Dock icon,
+/// not in the app switcher) until [`quit`].
 ///
 /// # Panics
 ///
 /// When called off the main thread.
-pub fn run_event_loop(dock_icon: bool) -> ! {
+pub(crate) fn run_event_loop() {
     let mtm = MainThreadMarker::new().expect("run_event_loop must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    let policy = if dock_icon {
-        NSApplicationActivationPolicy::Regular
-    } else {
-        NSApplicationActivationPolicy::Accessory
-    };
-    let _changed = app.setActivationPolicy(policy);
+    let _changed = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.run();
-    std::process::exit(0)
+}
+
+/// Makes [`run_event_loop`] return. Callable from any thread.
+pub(crate) fn quit() {
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        app.stop(None);
+        // `stop:` takes effect once the loop handles an event: post one.
+        if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined,
+            NSPoint::ZERO,
+            NSEventModifierFlags(0),
+            0.0,
+            0,
+            None,
+            0,
+            0,
+            0,
+        ) {
+            app.postEvent_atStart(&event, true);
+        }
+    });
 }
 
 thread_local! {
     /// The main thread's status items.
-    static ITEMS: RefCell<HashMap<NativeHandleId, Item>> = RefCell::new(HashMap::new());
+    static ITEMS: RefCell<HashMap<Key, Item>> = RefCell::new(HashMap::new());
     /// `NSImage`s per decoded icon and size in points, so an animation
     /// encodes each frame once. Dropped once the icon is gone.
     static IMAGES: RefCell<HashMap<(usize, u64), CachedImage>> = RefCell::new(HashMap::new());
@@ -146,7 +163,7 @@ fn apply_pending(mtm: MainThreadMarker, shared: &Arc<Shared>) {
     });
 }
 
-fn apply(mtm: MainThreadMarker, shared: &Arc<Shared>, tray: NativeHandleId, dirty: &Dirty) {
+fn apply(mtm: MainThreadMarker, shared: &Arc<Shared>, tray: Key, dirty: &Dirty) {
     if dirty.removed {
         // Dropped outside the map borrow: removing the item may call
         // back into the menu delegate.
@@ -202,7 +219,7 @@ fn apply(mtm: MainThreadMarker, shared: &Arc<Shared>, tray: NativeHandleId, dirt
     });
 }
 
-fn create(mtm: MainThreadMarker, shared: &Arc<Shared>, tray: NativeHandleId) -> Option<Item> {
+fn create(mtm: MainThreadMarker, shared: &Arc<Shared>, tray: Key) -> Option<Item> {
     let state = shared.lock();
     let entry = state.trays.get(&tray)?;
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -258,7 +275,7 @@ fn create(mtm: MainThreadMarker, shared: &Arc<Shared>, tray: NativeHandleId) -> 
     Some(item)
 }
 
-fn rebuild_menu(mtm: MainThreadMarker, tray: NativeHandleId, entry: &TrayState) {
+fn rebuild_menu(mtm: MainThreadMarker, tray: Key, entry: &TrayState) {
     ITEMS.with(|items| {
         let mut items = items.borrow_mut();
         let Some(item) = items.get_mut(&tray) else {
@@ -555,7 +572,7 @@ fn on_scroll(event: &NSEvent) {
         )]
         let delta = (delta * per_unit * sign).round() as i32;
         if delta != 0 {
-            target.emit(TrayEvent::Scroll(ScrollDelta { delta, orientation }));
+            target.emit(&Event::Scroll(ScrollDelta { delta, orientation }));
         }
     }
 }
@@ -628,7 +645,7 @@ fn anchor(mtm: MainThreadMarker, status: &NSStatusItem) -> Option<Anchor> {
 
 struct TargetIvars {
     shared: Weak<Shared>,
-    tray: NativeHandleId,
+    tray: Key,
 }
 
 define_class!(
@@ -662,12 +679,12 @@ define_class!(
     unsafe impl NSMenuDelegate for Target {
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
-            self.emit(TrayEvent::MenuOpened);
+            self.emit(&Event::MenuOpened);
         }
 
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, _menu: &NSMenu) {
-            self.emit(TrayEvent::MenuClosed);
+            self.emit(&Event::MenuClosed);
             let tray = self.ivars().tray;
             // With `Activate` the menu is attached only while a right
             // click shows it.
@@ -684,13 +701,13 @@ define_class!(
 );
 
 impl Target {
-    fn new(mtm: MainThreadMarker, shared: Weak<Shared>, tray: NativeHandleId) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, shared: Weak<Shared>, tray: Key) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TargetIvars { shared, tray });
         // SAFETY: `NSObject`'s `init` on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
 
-    fn emit(&self, event: TrayEvent) {
+    fn emit(&self, event: &Event<Hit>) {
         if let Some(shared) = self.ivars().shared.upgrade() {
             shared.emit(self.ivars().tray, event);
         }
@@ -724,14 +741,14 @@ impl Target {
                     unsafe { button.performClick(None) };
                 }
             }
-            Some(NSEventType::OtherMouseUp) => self.emit(TrayEvent::SecondaryActivate(pointer)),
+            Some(NSEventType::OtherMouseUp) => self.emit(&Event::SecondaryClick(pointer)),
             // The second click of a double click: the first one already
             // sent `Activate`. Activates the default item, as Windows does.
             _ if clicks >= 2 => {
-                self.emit(TrayEvent::DoubleClick(pointer));
+                self.emit(&Event::DoubleClick(pointer));
                 self.activate_default();
             }
-            _ => self.emit(TrayEvent::Activate(pointer)),
+            _ => self.emit(&Event::Click(pointer)),
         }
     }
 

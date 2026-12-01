@@ -144,17 +144,29 @@
   an app generates a plugin's Kotlin / Swift sources, registry entries
   and shared type groups only for the mobile targets it lists. Default:
   every target.
-- `istmo-menu`: menu model shared by menu plugins (shared type group
+- `istmo-menu`: menu model for tray and app menus, with no dependencies
+  (feature `istmo` adds the wire derives and the shared type group
   `IstmoMenu`). Flat node list with parent links, check / radio / header
-  / separator / submenu items, shortcuts, subtitles, badges, icons
-  (SVG / PNG / JPEG / platform names, inline or registered), patches,
+  / separator / submenu items, shortcuts (parsed from text such as
+  `Ctrl+Shift+S` or `CmdOrCtrl+Q`), subtitles, badges, icons (SVG / PNG
+  / JPEG / platform names, inline or by `IconHandle`), patches,
   validation, automatic check toggling and radio exclusivity, and a diff
   that turns a replacement menu into property patches when nothing moved.
-- `istmo-tray` plugin (`istmo.tray`, desktop and web targets): tray items
-  with an `istmo-menu` menu, static or animated SVG / PNG / JPEG icons
-  (decoded once with `register_icon`), title, tooltip, visibility and an
-  event stream (clicks, scroll, menu open / close, item activation,
-  check / radio changes, tray host presence). Changes coalesce per item.
+- `istmo-tray`: tray items for Linux, Windows, macOS and the web, usable
+  from plain Rust. `Tray<A>` is generic over the app's action type: menus
+  are built with `Menu` (typestate builder: `build` needs an icon,
+  modifiers compile only after the entries they fit; `each` / `when` for
+  loops and conditions) or rendered from app state by a `MenuSource`
+  (entries borrow from the source, a GAT), and clicks come back as
+  `Event::Item(A)` / `Check(A, state)` / `Radio(A)`. `set_menu` diffs
+  against the current menu, `edit` changes single items all or none,
+  `events()` iterates / polls / awaits, `on_event` / `on_menu` /
+  `on_click` run handlers on a thread of the tray's own with a
+  non-owning `TrayHandle`. `Icon` decodes once; `Animation` runs on the
+  crate's timer; changes coalesce per item. `run_event_loop` / `quit`
+  for tray-only apps. Feature `istmo` adds `istmo_tray::plugin`: the
+  same engine as the `istmo.tray` plugin (desktop and web targets), with
+  `register_icon` for icons swapped by handle and the bus event stream.
   Linux backend: `StatusNotifierItem` + `com.canonical.dbusmenu` over
   zbus, one bus connection per item, re-registration when the watcher
   comes back. Windows backend: `Shell_NotifyIconW` (version 4) on a hidden
@@ -163,16 +175,21 @@
   mixed checks drawn as a dash, default item, shortcut text), property
   changes shown while a menu is open, icon size following the primary
   monitor's DPI, icons added again on `TaskbarCreated` (and retried after
-  a stale GUID), optional `windows_guid`.
+  a stale GUID), optional `windows_guid`, removal applied before the
+  drop returns.
   macOS backend: `NSStatusItem` + `NSMenu` driven from the main queue
   (callers never wait for the main thread), radio items with a dot
   image, section headers / subtitles / badges where macOS 14 has them,
   template images, SF Symbol names, scroll events, double click and the
   default item with `PrimaryAction::Activate`, images cached per icon
-  and size, and `run_event_loop` for tray-only apps.
-  Web backend (`WebTray`): the favicon, one item per document, images
-  passed to the browser as Blob URLs, animations on `setTimeout`.
-  `UnavailableTray` for Android / iOS.
+  and size.
+  Web backend: the favicon, one item per document, images passed to the
+  browser as Blob URLs, animations on `setTimeout`.
+  Other targets: building a tray fails with `TrayError::Unsupported`
+  (`plugin::UnavailableTray` for istmo apps on Android / iOS).
+- `istmo-build`: the contract extractor finds a `#[plugin]` trait in a
+  module file, and reads `#[cfg_attr(feature = "...", message(...))]` as
+  a message type, for crates whose istmo derives sit behind a feature.
 - `istmo-screen-capture` plugin (`istmo.screen_capture`): screenshots
   (frames into a sink, or raw pixels with `screenshot_pixels`, never
   encoded; multi-monitor CPU composite) and live sessions into frame

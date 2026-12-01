@@ -6,13 +6,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use istmo_core::NativeHandleId;
-use istmo_core::sync::lock;
 use istmo_menu::{IconImage, ImageData};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
-use crate::host::{Backend, Dirty, Host, Shared, delegate_tray};
+use crate::engine::{Backend, Dirty, Key, Shared, lock};
 use crate::{
     HostState, ImageError, ImageFailure, LimitKind, Repeat, TrayBackend, TrayCapabilities,
     TrayError,
@@ -34,7 +32,7 @@ pub(crate) struct DecodedIcon {
 }
 
 impl DecodedIcon {
-    pub(crate) fn decode(image: &IconImage, frame: u32, _names: bool) -> Result<Self, TrayError> {
+    pub(crate) fn decode(image: &IconImage, frame: u32) -> Result<Self, TrayError> {
         for (at, data) in image.reps.iter().enumerate() {
             let (mime, bytes) = match data {
                 ImageData::Svg(bytes) => ("image/svg+xml", bytes),
@@ -64,6 +62,21 @@ impl DecodedIcon {
             rep: 0,
             reason: ImageFailure::NothingUsable,
         }))
+    }
+
+    /// Templates exist only on macOS: the same image.
+    pub(crate) fn with_template(&self, _template: bool) -> Self {
+        Self {
+            mime: self.mime,
+            bytes: self.bytes.clone(),
+            url: OnceLock::new(),
+        }
+    }
+
+    /// Decoding kept only what the browser shows.
+    #[expect(clippy::unused_self, reason = "same signature as the native icon")]
+    pub(crate) const fn usable(&self, _names: bool) -> bool {
+        true
     }
 
     /// A Blob URL for the image, made on first use.
@@ -102,7 +115,7 @@ struct Favicon {
     /// until the tray first shows an icon.
     original: Option<Original>,
     /// Bumped on every icon change: older timers stop.
-    generation: HashMap<NativeHandleId, u64>,
+    generation: HashMap<Key, u64>,
 }
 
 struct Web {
@@ -131,7 +144,7 @@ impl Backend for Web {
 }
 
 #[expect(clippy::unnecessary_wraps, reason = "has the `StartBackend` signature")]
-fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
+pub(crate) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
     shared.set_host(HostState::Available);
     Ok(Arc::new(Web {
         shared: Arc::downgrade(shared),
@@ -158,12 +171,7 @@ fn show(icon: &DecodedIcon) {
     let _set = link.set_attribute("href", url);
 }
 
-fn apply(
-    shared: &Weak<Shared>,
-    favicon: &Arc<Mutex<Favicon>>,
-    tray: NativeHandleId,
-    dirty: &Dirty,
-) {
+fn apply(shared: &Weak<Shared>, favicon: &Arc<Mutex<Favicon>>, tray: Key, dirty: &Dirty) {
     if dirty.removed {
         let original = {
             let mut state = lock(favicon);
@@ -202,7 +210,7 @@ fn apply(
 fn step(
     shared: Weak<Shared>,
     favicon: Arc<Mutex<Favicon>>,
-    tray: NativeHandleId,
+    tray: Key,
     generation: u64,
     frame: usize,
     runs: u32,
@@ -249,21 +257,3 @@ fn step(
     let _timer = window
         .set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), millis);
 }
-
-/// The tray host for the web: the tab's favicon. Menus, titles, tooltips
-/// and visibility are accepted and ignored, so code written for the
-/// desktop runs unchanged; `capabilities()` reports them unsupported.
-#[derive(Debug)]
-pub struct WebTray {
-    host: Host,
-}
-
-impl Default for WebTray {
-    fn default() -> Self {
-        Self {
-            host: Host::new(start),
-        }
-    }
-}
-
-delegate_tray!(WebTray);

@@ -1,15 +1,15 @@
 [package]
 name = "istmo-tray"
 version = "0.1.1-alpha.7"
-description = "Desktop tray icons for the istmo framework: status items with menus and static or animated icons on Linux (StatusNotifierItem), Windows and macOS, and the favicon on the web."
+description = "Tray icons with typed menus for Linux (StatusNotifierItem), Windows and macOS, and the favicon on the web: animated icons, live menu updates, no GTK."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-include = ["/src", "/build.rs", "/istmo.toml", "/README.md", "/LICENSE*"]
-keywords = ["istmo", "tray", "systray", "status-icon", "menu"]
+include = ["/src", "/examples", "/build.rs", "/istmo.toml", "/README.md", "/LICENSE*"]
+keywords = ["tray", "systray", "status-icon", "menu", "appindicator"]
 categories = ["gui", "os"]
 links = "istmo_tray"
 
@@ -19,10 +19,17 @@ default = ["svg", "jpeg"]
 svg = ["dep:resvg"]
 # JPEG icons.
 jpeg = ["dep:zune-jpeg"]
+# The `plugin` module: the tray as an istmo plugin.
+istmo = [
+    "dep:istmo-core",
+    "dep:istmo-macros",
+    "dep:istmo-build",
+    "istmo-menu/istmo",
+]
 
 [dependencies]
-istmo-core = { workspace = true }
-istmo-macros = { workspace = true }
+istmo-core = { workspace = true, optional = true }
+istmo-macros = { workspace = true, optional = true }
 istmo-menu = { workspace = true }
 flume = { workspace = true }
 oneshot = { workspace = true }
@@ -75,6 +82,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSControl",
     "NSEvent",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
     "NSMenu",
     "NSMenuItem",
@@ -102,9 +110,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [build-dependencies]
-istmo-build = { workspace = true }
+istmo-build = { workspace = true, optional = true }
 
 [dev-dependencies]
+istmo-core = { workspace = true }
 pollster = { workspace = true }
 png = "0.18"
 flume = { workspace = true }
@@ -132,3 +141,11 @@ unused_async_trait_impl = "allow"
 # Every unsafe block states the invariants it relies on.
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
+
+[package.metadata.docs.rs]
+# Document the `plugin` module too.
+features = ["istmo"]
+
+[[test]]
+name = "linux_sni"
+required-features = ["istmo"]

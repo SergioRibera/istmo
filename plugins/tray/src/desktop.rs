@@ -1,6 +1,5 @@
-//! Desktop hosts: one platform backend behind the generic [`Host`].
-
-use crate::host::{Host, delegate_tray};
+//! Desktop backends, one per platform, and the run loop for apps whose
+//! only UI is the tray.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -18,30 +17,55 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "linux")]
-use linux::start;
+pub(crate) use linux::start;
 #[cfg(target_os = "macos")]
-pub use macos::run_event_loop;
-#[cfg(target_os = "macos")]
-use macos::start;
+pub(crate) use macos::start;
 #[cfg(target_os = "windows")]
-use windows::start;
+pub(crate) use windows::start;
 
-/// The tray host for Linux, Windows and macOS. Register it with the
-/// runtime (`hosts: [TrayClient => DesktopTray::default()]`).
+/// Runs the tray until [`quit`] is called, for apps whose only UI is the
+/// tray. Apps with their own event loop (winit, eframe, GTK) do not call
+/// it: the tray runs beside that loop.
 ///
-/// The platform connection (D-Bus, the notification window, the status
-/// bar) is opened on first use, not at registration.
-#[derive(Debug)]
-pub struct DesktopTray {
-    host: Host,
-}
-
-impl Default for DesktopTray {
-    fn default() -> Self {
-        Self {
-            host: Host::new(start),
+/// On macOS it runs the application's main run loop as a menu bar app
+/// (no Dock icon); it must be called on the main thread. On Linux and
+/// Windows the tray has threads of its own and this only waits.
+///
+/// # Panics
+///
+/// On macOS, when called off the main thread.
+pub fn run_event_loop() {
+    #[cfg(target_os = "macos")]
+    macos::run_event_loop();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut stopped = crate::engine::lock(&waiter::STOP.0);
+        while !*stopped {
+            stopped = waiter::STOP
+                .1
+                .wait(stopped)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        *stopped = false;
     }
 }
 
-delegate_tray!(DesktopTray);
+/// Makes [`run_event_loop`] return. Callable from any thread, also from
+/// an event handler.
+pub fn quit() {
+    #[cfg(target_os = "macos")]
+    macos::quit();
+    #[cfg(not(target_os = "macos"))]
+    {
+        *crate::engine::lock(&waiter::STOP.0) = true;
+        waiter::STOP.1.notify_all();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod waiter {
+    use std::sync::{Condvar, Mutex};
+
+    /// Set by `quit`, cleared by the `run_event_loop` it wakes.
+    pub(super) static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+}

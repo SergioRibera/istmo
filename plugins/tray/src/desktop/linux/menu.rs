@@ -7,14 +7,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
-use istmo_core::NativeHandleId;
 use istmo_menu::{CheckState, ItemChange, ItemId, ItemKind, ItemPatch, Label, MenuNode, Modifiers};
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::TrayEvent;
-use crate::host::{Shared, TrayState};
+use crate::Event;
+use crate::engine::{Key, Shared, TrayState};
 
 /// Item icon size sent to the host.
 const ICON_SIZE: u32 = 24;
@@ -155,7 +154,7 @@ fn root_properties() -> Properties {
 /// whose icon was removed.
 pub(super) fn properties_update(
     shared: &Arc<Shared>,
-    tray: NativeHandleId,
+    tray: Key,
     patches: &[ItemPatch],
 ) -> (Vec<UpdatedProperties>, Vec<RemovedProperties>) {
     let mut ids: Vec<ItemId> = patches.iter().map(|p| p.id).collect();
@@ -194,16 +193,12 @@ pub(super) fn properties_update(
 
 pub(super) struct DbusMenu {
     shared: Weak<Shared>,
-    tray: NativeHandleId,
+    tray: Key,
     revision: Arc<AtomicU32>,
 }
 
 impl DbusMenu {
-    pub(super) const fn new(
-        shared: Weak<Shared>,
-        tray: NativeHandleId,
-        revision: Arc<AtomicU32>,
-    ) -> Self {
+    pub(super) const fn new(shared: Weak<Shared>, tray: Key, revision: Arc<AtomicU32>) -> Self {
         Self {
             shared,
             tray,
@@ -228,8 +223,8 @@ impl DbusMenu {
                     shared.activate_item(self.tray, item);
                 }
             }
-            ("opened", 0) => shared.emit(self.tray, TrayEvent::MenuOpened),
-            ("closed", 0) => shared.emit(self.tray, TrayEvent::MenuClosed),
+            ("opened", 0) => shared.emit(self.tray, &Event::MenuOpened),
+            ("closed", 0) => shared.emit(self.tray, &Event::MenuClosed),
             _ => {}
         }
     }

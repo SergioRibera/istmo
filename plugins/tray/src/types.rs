@@ -1,174 +1,73 @@
-//! Wire types of the tray contract.
+//! Plain data shared by the typed API and the istmo plugin. With the
+//! `istmo` feature these types also travel on the bus.
 
 use std::fmt;
 
-use istmo_core::NativeHandleId;
-use istmo_macros::message;
-use istmo_menu::{CheckState, IconRef, ItemId, MenuError, MenuNode, RadioGroupId};
+use istmo_menu::MenuError;
 
-/// Phantom tag of a tray item handle.
-#[derive(Debug, Clone, Copy)]
-pub struct TrayTag(std::convert::Infallible);
-
-/// Phantom tag of a registered icon handle.
-#[derive(Debug, Clone, Copy)]
-pub struct IconTag(std::convert::Infallible);
-
-/// The answer to `create`. `create_owned` wraps `tray` in a handle that
-/// removes the item on drop.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TrayItem {
-    #[handle(TrayTag)]
-    pub tray: NativeHandleId,
-}
-
-/// The answer to `register_icon`. `register_icon_owned` wraps `icon` in
-/// a handle that frees the decoded icon on drop.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RegisteredIcon {
-    #[handle(IconTag)]
-    pub icon: NativeHandleId,
-}
-
-/// The icon a tray item shows.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum TrayIcon {
-    Static(IconRef),
-    Animated(Animation),
-}
-
-impl From<IconRef> for TrayIcon {
-    fn from(icon: IconRef) -> Self {
-        Self::Static(icon)
-    }
-}
-
-impl From<istmo_menu::IconImage> for TrayIcon {
-    fn from(image: istmo_menu::IconImage) -> Self {
-        Self::Static(IconRef::Inline(image))
-    }
-}
-
-/// Frames the plugin cycles through on its own timer.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Animation {
-    pub frames: Vec<AnimationFrame>,
-    pub repeat: Repeat,
-}
-
-/// One frame of an [`Animation`].
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct AnimationFrame {
-    pub icon: IconRef,
-    /// Raised to the backend's `min_frame_ms`.
-    pub duration_ms: u32,
-}
-
-/// How often an [`Animation`] runs.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// How often an animation runs.
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum Repeat {
+    #[default]
     Forever,
     /// Runs this many times, then keeps showing the last frame.
     Times(u32),
 }
 
 /// What a left click on the icon does.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum PrimaryAction {
     /// Opens the menu.
     #[default]
     ShowMenu,
-    /// Emits [`TrayEvent::Activate`]; a right click opens the menu.
+    /// Reports a click ([`Event::Click`](crate::Event::Click)); a right
+    /// click opens the menu.
     Activate,
 }
 
 /// Text shown when hovering the icon.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tooltip {
     pub title: String,
+    /// A second paragraph, where the platform shows one.
     pub body: Option<String>,
+}
+
+impl Tooltip {
+    #[must_use]
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            body: None,
+        }
+    }
+
+    #[must_use]
+    pub fn body(mut self, body: impl Into<String>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
 }
 
 impl From<&str> for Tooltip {
     fn from(title: &str) -> Self {
-        Self {
-            title: title.to_owned(),
-            body: None,
-        }
+        Self::new(title)
     }
 }
 
-/// Everything a tray item starts with.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraySpec {
-    /// Stable per app: the `StatusNotifierItem` `Id`, the macOS autosave
-    /// name that keeps the user's placement across runs.
-    pub id: String,
-    pub icon: TrayIcon,
-    pub title: Option<String>,
-    pub tooltip: Option<Tooltip>,
-    pub menu: Vec<MenuNode>,
-    pub primary: PrimaryAction,
-    /// Windows: identify the icon by this GUID
-    /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) so Windows remembers the
-    /// user's visibility choice across runs. Binds the registration to
-    /// the executable's path: a moved executable cannot add the icon.
-    pub windows_guid: Option<String>,
-}
-
-impl TraySpec {
-    /// A visible item with an icon, no menu, no title or tooltip.
-    pub fn new(id: impl Into<String>, icon: impl Into<TrayIcon>) -> Self {
-        Self {
-            id: id.into(),
-            icon: icon.into(),
-            title: None,
-            tooltip: None,
-            menu: Vec::new(),
-            primary: PrimaryAction::default(),
-            windows_guid: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_menu(mut self, menu: Vec<MenuNode>) -> Self {
-        self.menu = menu;
-        self
-    }
-
-    #[must_use]
-    pub fn with_title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    #[must_use]
-    pub fn with_tooltip(mut self, tooltip: impl Into<Tooltip>) -> Self {
-        self.tooltip = Some(tooltip.into());
-        self
-    }
-
-    #[must_use]
-    pub const fn with_primary(mut self, primary: PrimaryAction) -> Self {
-        self.primary = primary;
-        self
+impl From<String> for Tooltip {
+    fn from(title: String) -> Self {
+        Self::new(title)
     }
 }
 
 /// A rectangle in screen coordinates, physical pixels.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {
     pub x: i32,
@@ -178,7 +77,7 @@ pub struct Rect {
 }
 
 /// Where the icon is on screen, as far as the platform tells.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Anchor {
     pub rect: Rect,
@@ -188,7 +87,7 @@ pub struct Anchor {
 }
 
 /// How much an [`Anchor`] can be trusted.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AnchorPrecision {
@@ -202,47 +101,33 @@ pub enum AnchorPrecision {
 }
 
 /// A click on the icon.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pointer {
+    /// Where the icon is, to place a window next to it.
     pub anchor: Option<Anchor>,
 }
 
 /// A scroll over the icon.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScrollDelta {
-    /// Steps as the host reports them; positive is down / right.
+    /// Steps as the host reports them (120 per wheel notch on most);
+    /// positive is down / right.
     pub delta: i32,
     pub orientation: Orientation,
 }
 
 /// Axis of a [`ScrollDelta`].
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Orientation {
     Vertical,
     Horizontal,
 }
 
-/// A check item's new state after it was activated.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CheckChange {
-    pub item: ItemId,
-    pub state: CheckState,
-}
-
-/// A radio item became the selected one of its group.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RadioChange {
-    pub group: RadioGroupId,
-    pub item: ItemId,
-}
-
 /// Whether something shows tray items right now.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HostState {
@@ -255,29 +140,8 @@ pub enum HostState {
     Restarted,
 }
 
-/// Something that happened to a tray item.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum TrayEvent {
-    /// Left click with [`PrimaryAction::Activate`].
-    Activate(Pointer),
-    /// Middle click.
-    SecondaryActivate(Pointer),
-    DoubleClick(Pointer),
-    Scroll(ScrollDelta),
-    MenuOpened,
-    MenuClosed,
-    /// An item was activated (checks and radios after their automatic
-    /// state change).
-    ItemActivated(ItemId),
-    CheckChanged(CheckChange),
-    RadioSelected(RadioChange),
-    Host(HostState),
-}
-
 /// The platform service a backend talks to.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TrayBackend {
@@ -294,12 +158,12 @@ pub enum TrayBackend {
 }
 
 /// How a backend provides a feature.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Support {
     Native,
-    /// Built by the plugin from other platform features.
+    /// Built by the crate from other platform features.
     Emulated,
     /// Sent to the tray host, which may or may not show it.
     HostDependent,
@@ -308,7 +172,7 @@ pub enum Support {
 }
 
 /// Menu features per backend.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MenuSupport {
     pub check: Support,
@@ -325,8 +189,25 @@ pub struct MenuSupport {
     pub live_while_open: Support,
 }
 
+impl MenuSupport {
+    /// No menu at all.
+    pub const NONE: Self = Self {
+        check: Support::Unsupported,
+        mixed: Support::Unsupported,
+        radio: Support::Unsupported,
+        item_icons: Support::Unsupported,
+        shortcuts: Support::Unsupported,
+        header: Support::Unsupported,
+        subtitle: Support::Unsupported,
+        badge: Support::Unsupported,
+        default_item: Support::Unsupported,
+        mnemonics: Support::Unsupported,
+        live_while_open: Support::Unsupported,
+    };
+}
+
 /// Events per backend.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EventSupport {
     pub activate: Support,
@@ -336,8 +217,19 @@ pub struct EventSupport {
     pub menu_open_close: Support,
 }
 
+impl EventSupport {
+    /// No events at all.
+    pub const NONE: Self = Self {
+        activate: Support::Unsupported,
+        secondary: Support::Unsupported,
+        double_click: Support::Unsupported,
+        scroll: Support::Unsupported,
+        menu_open_close: Support::Unsupported,
+    };
+}
+
 /// What the running backend does natively, emulates or ignores.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayCapabilities {
     pub backend: TrayBackend,
@@ -355,8 +247,28 @@ pub struct TrayCapabilities {
     pub anchor: Option<AnchorPrecision>,
 }
 
+impl TrayCapabilities {
+    /// A report where nothing is supported.
+    #[must_use]
+    pub const fn none(backend: TrayBackend) -> Self {
+        Self {
+            backend,
+            host: HostState::Missing,
+            max_items: Some(0),
+            min_frame_ms: 0,
+            image_names: Support::Unsupported,
+            template_images: Support::Unsupported,
+            title: Support::Unsupported,
+            tooltip_body: Support::Unsupported,
+            menu: MenuSupport::NONE,
+            events: EventSupport::NONE,
+            anchor: None,
+        }
+    }
+}
+
 /// A call or part of a spec the backend cannot honour at all.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Feature {
@@ -369,24 +281,24 @@ pub enum Feature {
 }
 
 /// A bound a call went past.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LimitKind {
     /// More tray items than the backend shows.
     Items,
-    /// An image file larger than the plugin decodes.
+    /// An image file larger than the crate decodes.
     ImageBytes,
-    /// A decoded image larger than the plugin keeps.
+    /// A decoded image larger than the crate keeps.
     ImageSize,
-    /// More animation frames than the plugin keeps.
+    /// More animation frames than the crate keeps.
     Frames,
-    /// A text longer than the plugin accepts.
+    /// A text longer than the crate accepts.
     Text,
 }
 
 /// Why an image was refused.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImageError {
     /// The animation frame, `0` for a static icon.
@@ -397,7 +309,7 @@ pub struct ImageError {
 }
 
 /// What was wrong with an image.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageFailure {
@@ -412,11 +324,12 @@ pub enum ImageFailure {
 }
 
 /// Why a tray call failed.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TrayError {
     Unsupported(Feature),
+    /// The tray item was removed.
     UnknownTray,
     UnknownIcon,
     InvalidMenu(MenuError),
@@ -428,13 +341,19 @@ pub enum TrayError {
     /// The runtime answered with an error of its own; the text is for
     /// logs.
     Bus(String),
+    /// An action the menu does not have.
+    UnknownAction,
+    /// Two items of a menu share an action.
+    DuplicateAction,
+    /// A shortcut that does not parse; the text says why.
+    InvalidShortcut(String),
 }
 
 impl fmt::Display for TrayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported(feature) => write!(f, "tray: {feature:?} is not supported here"),
-            Self::UnknownTray => f.write_str("tray: no such tray item"),
+            Self::UnknownTray => f.write_str("tray: the tray item was removed"),
             Self::UnknownIcon => f.write_str("tray: no such registered icon"),
             Self::InvalidMenu(err) => write!(f, "tray: invalid menu: {err}"),
             Self::Image(err) => write!(
@@ -446,6 +365,9 @@ impl fmt::Display for TrayError {
             Self::Platform(msg) => write!(f, "tray: platform error: {msg}"),
             Self::ShutDown => f.write_str("tray: the backend has shut down"),
             Self::Bus(msg) => write!(f, "tray: {msg}"),
+            Self::UnknownAction => f.write_str("tray: the menu has no item with that action"),
+            Self::DuplicateAction => f.write_str("tray: two menu items share an action"),
+            Self::InvalidShortcut(msg) => write!(f, "tray: invalid shortcut: {msg}"),
         }
     }
 }
@@ -461,24 +383,17 @@ impl fmt::Display for ImageFailure {
     }
 }
 
-impl std::error::Error for TrayError {}
+impl std::error::Error for TrayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidMenu(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 impl From<MenuError> for TrayError {
     fn from(err: MenuError) -> Self {
         Self::InvalidMenu(err)
-    }
-}
-
-impl From<istmo_core::IstmoError> for TrayError {
-    fn from(err: istmo_core::IstmoError) -> Self {
-        match err {
-            istmo_core::IstmoError::PluginError { bytes } => {
-                istmo_core::codec::decode::<Self>(&bytes).map_or_else(
-                    |e| Self::Bus(format!("decode plugin error payload: {e}")),
-                    |(err, _)| err,
-                )
-            }
-            other => Self::Bus(other.to_string()),
-        }
     }
 }

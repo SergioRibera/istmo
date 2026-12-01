@@ -13,11 +13,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
-use istmo_core::NativeHandleId;
 use zbus::blocking::Connection;
 use zbus::fdo::RequestNameFlags;
 
-use crate::host::{Backend, Dirty, MenuDirty, Shared};
+use crate::engine::{Backend, Dirty, Key, MenuDirty, Shared};
 use crate::{
     AnchorPrecision, EventSupport, HostState, MenuSupport, Support, TrayBackend, TrayCapabilities,
     TrayError,
@@ -55,7 +54,7 @@ impl Backend for Sni {
     }
 }
 
-pub(super) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
+pub(crate) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
     let bus = Connection::session().map_err(platform)?;
     shared.set_host(host_state(&bus));
     let (tx, rx) = flume::unbounded();
@@ -143,7 +142,7 @@ struct ItemBus {
 
 /// The bus thread: mirrors pending changes onto the items' objects.
 fn run(shared: &Weak<Shared>, wake: &flume::Receiver<Wake>) {
-    let mut items: HashMap<NativeHandleId, ItemBus> = HashMap::new();
+    let mut items: HashMap<Key, ItemBus> = HashMap::new();
     while let Ok(reason) = wake.recv() {
         let Some(shared) = shared.upgrade() else {
             return;
@@ -162,12 +161,7 @@ fn run(shared: &Weak<Shared>, wake: &flume::Receiver<Wake>) {
     }
 }
 
-fn apply(
-    shared: &Arc<Shared>,
-    items: &mut HashMap<NativeHandleId, ItemBus>,
-    tray: NativeHandleId,
-    dirty: &Dirty,
-) {
+fn apply(shared: &Arc<Shared>, items: &mut HashMap<Key, ItemBus>, tray: Key, dirty: &Dirty) {
     if dirty.removed {
         // Closing the connection unregisters the item.
         items.remove(&tray);
@@ -194,7 +188,7 @@ fn apply(
     }
 }
 
-fn open_item(shared: &Arc<Shared>, tray: NativeHandleId) -> zbus::Result<Option<ItemBus>> {
+fn open_item(shared: &Arc<Shared>, tray: Key) -> zbus::Result<Option<ItemBus>> {
     let Some(serial) = shared.lock().trays.get(&tray).map(|t| t.serial) else {
         return Ok(None);
     };
@@ -234,12 +228,7 @@ fn register(bus: &ItemBus) {
     }
 }
 
-fn emit_changes(
-    shared: &Arc<Shared>,
-    bus: &ItemBus,
-    tray: NativeHandleId,
-    dirty: &Dirty,
-) -> zbus::Result<()> {
+fn emit_changes(shared: &Arc<Shared>, bus: &ItemBus, tray: Key, dirty: &Dirty) -> zbus::Result<()> {
     let objects = bus.conn.object_server();
     if dirty.icon || dirty.title || dirty.tooltip || dirty.visible {
         let item = objects.interface::<_, Item>(ITEM_PATH)?;

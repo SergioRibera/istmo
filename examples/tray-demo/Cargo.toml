@@ -11,7 +11,7 @@ repository.workspace = true
 
 [dependencies]
 istmo-core = { workspace = true }
-istmo-tray = { workspace = true }
+istmo-tray = { workspace = true, features = ["istmo"] }
 pollster = { workspace = true }
 
 [lints]

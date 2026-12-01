@@ -1,18 +1,64 @@
 # istmo-tray
 
-Tray icons for the [istmo](https://github.com/SergioRibera/istmo)
-framework: a status item with a menu and a static or animated icon that
-the app swaps at run time.
+Tray icons for Linux, Windows and macOS, with menus named by your own
+types.
 
-| Platform | Backend |
+```rust
+use istmo_tray::{Icon, Menu, Tray};
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Action {
+    Sync,
+    Pause,
+    Quit,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let tray = Tray::builder()
+        .icon(Icon::svg(include_bytes!("icon.svg"))?.template())
+        .tooltip("Uploader")
+        .menu(
+            Menu::new()
+                .item(Action::Sync, "Sync now")
+                .check(Action::Pause, "Pause uploads", false)
+                .separator()
+                .item(Action::Quit, "&Quit")
+                .shortcut("CmdOrCtrl+Q"),
+        )
+        .on_menu(|action, tray| match action {
+            Action::Sync => {
+                let _ = tray.edit(|e| {
+                    e.label(&Action::Sync, "Syncing...").enabled(&Action::Sync, false);
+                });
+            }
+            Action::Pause => println!("paused: {:?}", tray.check_state(&Action::Pause)),
+            Action::Quit => istmo_tray::quit(),
+        })
+        .build()?;
+
+    istmo_tray::run_event_loop();
+    drop(tray);
+    Ok(())
+}
+```
+
+The menu hands back `Action::Sync`, not an id you have to look up. The
+compiler checks the menu as you build it: `build` exists once there is
+an icon, and a shortcut on a separator does not compile.
+
+## Platforms
+
+| | Backend |
 | --- | --- |
-| Linux | `StatusNotifierItem` + `com.canonical.dbusmenu` over D-Bus (KDE Plasma, waybar, xfce4-panel, GNOME with the AppIndicator extension) |
-| Windows | The notification area (`Shell_NotifyIconW`, `NOTIFYICON_VERSION_4`); menus built when they open; icons added again when explorer.exe restarts |
-| macOS | The menu bar (`NSStatusItem` + `NSMenu`) on the main thread; radio items drawn with a dot, section headers, subtitles and badges on macOS 14 |
-| Web | `WebTray`: the tab's favicon (Blob URLs, animations on `setTimeout`); menus, titles, tooltips and visibility are accepted and ignored |
-| Android / iOS | `UnavailableTray`: every call answers `TrayError::Unsupported` |
+| Linux | `StatusNotifierItem` and `com.canonical.dbusmenu` over D-Bus. KDE Plasma, waybar, xfce4-panel, GNOME with the AppIndicator extension. No GTK, no libappindicator. |
+| Windows | The notification area (`Shell_NotifyIconW`, version 4), per-monitor DPI. |
+| macOS | The menu bar (`NSStatusItem`, `NSMenu`). |
+| Web | The tab's favicon, so the same code builds for wasm. |
 
-Everything runs in Rust; the plugin generates no Kotlin or Swift.
+Item kinds a platform lacks are emulated (radio items on macOS, mixed
+checks on Windows). Properties it cannot show are ignored rather than
+refused, so one menu works everywhere; `istmo_tray::capabilities()`
+says which is which.
 
 ## Install
 
@@ -21,69 +67,94 @@ Everything runs in Rust; the plugin generates no Kotlin or Swift.
 istmo-tray = "0.1.1-alpha.7"
 ```
 
-Features: `svg` (default) rasterises SVG icons at the size each tray
-host asks for; `jpeg` (default) decodes JPEG icons. PNG is always
-supported.
+| Feature | Default | |
+| --- | --- | --- |
+| `svg` | yes | SVG icons, rasterised at the size each tray host asks for |
+| `jpeg` | yes | JPEG icons. PNG is always supported. |
+| `istmo` | no | The same tray as a plugin of the [istmo](https://github.com/SergioRibera/istmo) bus |
 
-## Usage
+## Menus
 
-```rust,ignore
-use istmo_tray::istmo_menu::{CheckState, IconImage, ImageData, MenuBuilder};
-use istmo_tray::{TrayClient, TrayEvent, TraySpec};
+Set the whole menu whenever your state changes. Items that kept their
+place go to the platform as property changes, and a menu that is open
+updates in place where the platform allows it.
 
-let tray = TrayClient::from_runtime(&runtime)?;
-let menu = MenuBuilder::default()
-    .action(1, "&Open")
-    .check(2, "Start at login", CheckState::Off)
-    .separator(3)
-    .action(4, "&Quit")
-    .into_nodes();
-let item = tray
-    .create_owned(
-        TraySpec::new("my-app", IconImage::new(ImageData::Svg(ICON.to_vec())))
-            .with_tooltip("My app")
-            .with_menu(menu),
-    )
-    .await?;
+```rust
+tray.set_menu(
+    Menu::new()
+        .each(&recent, |m, file| m.item(Action::Open(file.id), &file.name))
+        .when(!recent.is_empty(), |m| m.separator())
+        .submenu("Theme", |m| {
+            m.radio(Action::Light, "Light", theme == Theme::Light)
+                .radio(Action::Dark, "Dark", theme == Theme::Dark)
+        }),
+)?;
+```
 
-let events = tray.events(item.tray.id())?;
-while let Ok(istmo::StreamItem::Event(event)) = events.recv_async().await {
-    if event == TrayEvent::ItemActivated(4.into()) {
-        break;
+Or change single items, all at once or not at all:
+
+```rust
+tray.edit(|e| {
+    e.label(&Action::Sync, "Synced").badge(&Action::Sync, "3");
+})?;
+```
+
+Checks toggle and radio items select themselves before the click reaches
+you; `.manual()` leaves the state to you. To render a menu straight from
+your own state without building one first, implement `MenuSource`: its
+entries borrow from your data.
+
+## Icons and animations
+
+```rust
+let idle = Icon::png(std::fs::read("idle.png")?)?;
+let spinner = Animation::uniform(frames, Duration::from_millis(80));
+
+tray.set_icon(&idle)?;
+tray.set_icon(spinner)?;
+```
+
+An `Icon` is decoded when you make it. Swapping icons later costs a
+pointer copy, and animations run on the crate's own timer. Changes
+faster than the platform can draw collapse to the latest one.
+
+## Events
+
+Handlers on the builder (`on_menu`, `on_click`, `on_event`) run on a
+thread of the tray's own. If you prefer a loop:
+
+```rust
+for event in tray.events() {
+    match event {
+        Event::Item(Action::Quit) => break,
+        Event::Check(Action::Pause, state) => pause(state == CheckState::On),
+        Event::Click(pointer) => show_window_near(pointer.anchor),
+        _ => {}
     }
 }
 ```
 
-Register the host for the platform: `TrayHost::new(DesktopTray::default())`
-on desktop, `TrayHost::new(WebTray::default())` on the web,
-`TrayHost::new(UnavailableTray)` on mobile. On macOS the app must
-run the main run loop (winit and eframe do); an app whose only UI is
-the tray calls `istmo_tray::run_event_loop(false)` from `main`, which
-also keeps it out of the Dock.
+`events()` also has `try_recv` and `recv_async`, which works on any
+executor.
 
-## Icons
+## Running
 
-Icons are SVG, PNG or JPEG files (or platform icon names) supplied by
-the app; the plugin never draws. An icon can list several
-representations (an SVG, PNGs of several sizes, a theme name with a
-raster fallback) and the plugin picks per size.
+An app whose only UI is the tray calls `istmo_tray::run_event_loop()`
+from `main` and `istmo_tray::quit()` to leave. On macOS this runs the
+application's main loop (call it on the main thread); on Linux and
+Windows it only waits. Apps with their own event loop (winit, eframe,
+GTK) skip it.
 
-* `register_icon` decodes an icon once; swapping to it by handle is a
-  lookup.
-* `TrayIcon::Animated` is one call: the plugin's timer flips frames.
-* Changes made faster than the platform applies them collapse to the
-  latest.
+`cargo run -p istmo-tray --example demo` shows a live clock in the
+menu, the clock as the title, and static, animated and swapped icons.
 
-## Menus
+## With istmo
 
-Menus are `istmo_menu` node lists: actions, checks, radio groups,
-submenus, separators, headers, shortcuts, item icons. Checks toggle and
-radio items select themselves before the app hears about the click
-(`MenuBuilder::manual` turns that off). `set_menu` with the same items
-in the same places is sent as property changes; `update_items` changes
-single items.
+With the `istmo` feature, `istmo_tray::plugin` exposes the tray as the
+`istmo.tray` plugin for apps that call it through an istmo runtime.
+Both sides share one tray engine per process. See the
+[guide](https://sergioribera.rs/istmo/plugins/tray/).
 
-`capabilities()` tells per feature whether the backend shows it
-natively, emulates it, leaves it to the tray host or ignores it.
-Unsupported properties are ignored, never refused, so one menu works
-everywhere.
+## License
+
+MIT or Apache-2.0, at your option.

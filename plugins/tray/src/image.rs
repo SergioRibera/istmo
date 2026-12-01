@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
-use istmo_core::sync::lock;
+use crate::engine::lock;
 use istmo_menu::{IconImage, ImageData};
 
 use crate::{ImageError, ImageFailure, TrayError};
@@ -168,15 +168,17 @@ impl std::fmt::Debug for Rep {
 /// A decoded [`IconImage`]: checked once, rasterised per size on demand.
 #[derive(Debug)]
 pub(crate) struct DecodedIcon {
-    reps: Vec<Rep>,
+    /// Shared between an icon and its template twin.
+    reps: Arc<[Rep]>,
     template: bool,
     cache: Mutex<HashMap<u32, Arc<Raster>>>,
 }
 
 impl DecodedIcon {
-    /// Decodes every representation of `image`. `names` tells whether
-    /// the backend shows platform icon names; `frame` goes into errors.
-    pub(crate) fn decode(image: &IconImage, frame: u32, names: bool) -> Result<Self, TrayError> {
+    /// Decodes every representation of `image`; `frame` goes into
+    /// errors. Platform names are kept: whether a backend can show the
+    /// icon is [`usable`](Self::usable)'s question.
+    pub(crate) fn decode(image: &IconImage, frame: u32) -> Result<Self, TrayError> {
         let mut reps = Vec::with_capacity(image.reps.len());
         for (at, data) in image.reps.iter().enumerate() {
             let fail = |reason| {
@@ -187,12 +189,11 @@ impl DecodedIcon {
                 })
             };
             let rep = match data {
-                ImageData::PlatformName(name) if names => Rep::Name(name.clone()),
+                ImageData::PlatformName(name) => Rep::Name(name.clone()),
                 ImageData::Svg(bytes) => decode_svg(bytes).map_err(fail)?,
                 ImageData::Png(bytes) => Rep::Raster(decode_png(bytes).map_err(fail)?),
                 ImageData::Jpeg(bytes) => Rep::Raster(decode_jpeg(bytes).map_err(fail)?),
-                // Names where the backend has none, and formats added to
-                // the model later.
+                // Formats added to the model later.
                 _ => continue,
             };
             reps.push(rep);
@@ -205,14 +206,31 @@ impl DecodedIcon {
             }));
         }
         Ok(Self {
-            reps,
+            reps: reps.into(),
             template: image.template,
             cache: Mutex::new(HashMap::new()),
         })
     }
 
+    /// The same pictures with the template flag set to `template`.
+    pub(crate) fn with_template(&self, template: bool) -> Self {
+        Self {
+            reps: Arc::clone(&self.reps),
+            template,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether a backend can show the icon: it has a picture, or a
+    /// platform name and the backend shows `names`.
+    pub(crate) fn usable(&self, names: bool) -> bool {
+        self.reps
+            .iter()
+            .any(|rep| !matches!(rep, Rep::Name(_)) || names)
+    }
+
     #[cfg_attr(
-        not(target_os = "macos"),
+        all(not(target_os = "macos"), not(test)),
         expect(dead_code, reason = "template images exist only on macOS")
     )]
     pub(crate) const fn is_template(&self) -> bool {
@@ -481,36 +499,64 @@ mod tests {
             ],
             template: false,
         };
-        let icon = DecodedIcon::decode(&image, 0, false).unwrap();
+        let icon = DecodedIcon::decode(&image, 0).unwrap();
         assert_eq!(&icon.raster(24).unwrap().rgba[0..4], &[3, 3, 3, 255]);
         assert_eq!(&icon.raster(128).unwrap().rgba[0..4], &[2, 2, 2, 255]);
     }
 
     #[test]
-    fn names_are_skipped_where_unsupported() {
+    fn a_name_alone_is_usable_only_where_names_are() {
         let image = IconImage {
             reps: vec![ImageData::PlatformName("bell".to_owned())],
             template: false,
         };
-        let err = DecodedIcon::decode(&image, 2, false).unwrap_err();
+        let named = DecodedIcon::decode(&image, 0).unwrap();
+        assert_eq!(named.name(), Some("bell"));
+        assert!(named.raster(16).is_none());
+        assert!(named.usable(true));
+        assert!(!named.usable(false));
+
+        let fallback = IconImage::new(ImageData::PlatformName("bell".to_owned()))
+            .or(ImageData::Png(solid(2, 2, [1, 1, 1, 255]).to_png()));
+        assert!(DecodedIcon::decode(&fallback, 0).unwrap().usable(false));
+    }
+
+    #[test]
+    fn an_icon_without_a_known_format_is_refused() {
+        let err = DecodedIcon::decode(
+            &IconImage {
+                reps: Vec::new(),
+                template: false,
+            },
+            2,
+        );
         assert_eq!(
-            err,
+            err.unwrap_err(),
             TrayError::Image(ImageError {
                 frame: 2,
                 rep: 0,
                 reason: ImageFailure::NothingUsable,
             })
         );
-        let named = DecodedIcon::decode(&image, 0, true).unwrap();
-        assert_eq!(named.name(), Some("bell"));
-        assert!(named.raster(16).is_none());
+    }
+
+    #[test]
+    fn the_template_twin_shares_the_pictures() {
+        let icon = DecodedIcon::decode(
+            &IconImage::new(ImageData::Png(solid(2, 2, [9, 9, 9, 255]).to_png())),
+            0,
+        )
+        .unwrap();
+        let twin = icon.with_template(true);
+        assert!(twin.is_template() && !icon.is_template());
+        assert!(Arc::ptr_eq(&icon.reps, &twin.reps));
     }
 
     #[test]
     fn garbage_is_a_decode_error() {
         let image = IconImage::new(ImageData::Png(vec![1, 2, 3]));
         assert!(matches!(
-            DecodedIcon::decode(&image, 0, false),
+            DecodedIcon::decode(&image, 0),
             Err(TrayError::Image(ImageError {
                 reason: ImageFailure::Decode(_),
                 ..
@@ -522,8 +568,7 @@ mod tests {
     #[test]
     fn svg_renders_at_the_asked_size() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
-        let icon =
-            DecodedIcon::decode(&IconImage::new(ImageData::Svg(svg.to_vec())), 0, false).unwrap();
+        let icon = DecodedIcon::decode(&IconImage::new(ImageData::Svg(svg.to_vec())), 0).unwrap();
         let raster = icon.raster(22).unwrap();
         assert_eq!((raster.width, raster.height), (22, 22));
         assert_eq!(&raster.rgba[0..4], &[255, 0, 0, 255]);

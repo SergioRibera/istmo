@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use istmo_core::Runtime;
+use istmo_tray::PrimaryAction;
 use istmo_tray::istmo_menu::{CheckState, IconImage, ImageData, MenuBuilder, RadioGroupId};
-use istmo_tray::{
-    CheckChange, DesktopTray, PrimaryAction, RadioChange, TrayClient, TrayEvent, TrayHost, TraySpec,
+use istmo_tray::plugin::{
+    CheckChange, DesktopTray, RadioChange, TrayClient, TrayEvent, TrayHost, TraySpec,
 };
 use zbus::blocking::Connection;
 use zbus::interface;

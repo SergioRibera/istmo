@@ -2,12 +2,13 @@ use std::error::Error;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use istmo_core::{NativeHandle, StreamItem};
+use istmo_tray::Repeat;
 use istmo_tray::istmo_menu::{
     CheckState, IconImage, IconRef, ImageData, ItemChange, ItemId, ItemPatch, MenuBuilder,
     MenuNode, Modifiers, RadioGroupId, Shortcut,
 };
-use istmo_tray::{
-    Animation, AnimationFrame, IconTag, Repeat, TrayClient, TrayEvent, TrayIcon, TraySpec,
+use istmo_tray::plugin::{
+    Animation, AnimationFrame, IconTag, TrayClient, TrayEvent, TrayIcon, TraySpec,
 };
 
 const CLOCK: u32 = 2;
@@ -154,7 +155,7 @@ pub(crate) fn run(tray: &TrayClient) -> Result<(), Box<dyn Error>> {
                     let icon = match mode {
                         Mode::Static => static_icon().into(),
                         Mode::Animated => spin.clone(),
-                        Mode::Swapped => TrayIcon::Static(IconRef::Registered(batteries[0].id())),
+                        Mode::Swapped => TrayIcon::Static(IconRef::from(batteries[0].id())),
                     };
                     pollster::block_on(tray.set_icon(id, icon))?;
                 }
@@ -176,9 +177,7 @@ pub(crate) fn run(tray: &TrayClient) -> Result<(), Box<dyn Error>> {
         if mode == Mode::Swapped {
             tick += 1;
             let icon = &batteries[tick % batteries.len()];
-            pollster::block_on(
-                tray.set_icon(id, TrayIcon::Static(IconRef::Registered(icon.id()))),
-            )?;
+            pollster::block_on(tray.set_icon(id, TrayIcon::Static(IconRef::from(icon.id()))))?;
         }
         std::thread::sleep(Duration::from_secs(1));
     }

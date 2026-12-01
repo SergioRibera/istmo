@@ -1,63 +1,99 @@
-//! Tray icons for [`istmo`](https://docs.rs/istmo): a status item with a
-//! menu and a static or animated icon.
+//! Tray icons with menus for Linux, Windows and macOS (and the favicon on
+//! the web), from plain Rust.
 //!
-//! * Linux — `StatusNotifierItem` + `com.canonical.dbusmenu` over D-Bus
-//!   (KDE Plasma, waybar, xfce4-panel, GNOME with the `AppIndicator`
-//!   extension, …).
-//! * Windows — the notification area (`Shell_NotifyIconW`).
-//! * macOS — the menu bar (`NSStatusItem`).
-//! * Web — the tab's favicon; only the icon is supported.
-//! * Android / iOS — [`UnavailableTray`] answers
-//!   [`TrayError::Unsupported`].
+//! ```no_run
+//! use istmo_tray::{Event, Icon, Menu, Tray};
 //!
-//! The plugin never draws: icons are SVG, PNG or JPEG files (or platform
-//! icon names) supplied by the app, and swapped by the app at run time.
-//! Icons used often are decoded once with
-//! [`register_icon`](Tray::register_icon); an [`Animation`] is one call
-//! and runs on the plugin's timer.
+//! #[derive(Clone, PartialEq, Eq, Hash)]
+//! enum Act {
+//!     Pause,
+//!     Quit,
+//! }
 //!
-//! Menus are [`istmo_menu`] node lists. Item kinds a platform lacks are
-//! emulated (radio items on macOS, mixed checks on Windows), and
-//! [`capabilities`](Tray::capabilities) tells which features are native,
-//! emulated, left to the tray host or ignored. Unsupported properties in
-//! a menu or spec are ignored rather than refused, so one menu works on
-//! every platform.
+//! let tray = Tray::builder()
+//!     .icon(Icon::png(std::fs::read("icon.png")?)?)
+//!     .tooltip("Uploader")
+//!     .menu(
+//!         Menu::new()
+//!             .check(Act::Pause, "Pause uploads", false)
+//!             .separator()
+//!             .item(Act::Quit, "&Quit")
+//!             .shortcut("CmdOrCtrl+Q"),
+//!     )
+//!     .on_menu(|action, _tray| {
+//!         if *action == Act::Quit {
+//!             istmo_tray::quit();
+//!         }
+//!     })
+//!     .build()?;
 //!
-//! The app registers the host for its platform: [`DesktopTray`] on
-//! Linux, Windows and macOS, `WebTray` on the web, [`UnavailableTray`]
-//! elsewhere. On macOS the main run loop must run; a tray-only app
-//! calls `run_event_loop` from `main`.
+//! istmo_tray::run_event_loop();
+//! # drop(tray);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! * Menu items are named by the app's own action type; clicks come
+//!   back as [`Event`]s carrying it.
+//! * A [`Menu`] can be set again whole: items that kept their place are
+//!   sent as property changes, and menus that are open update in place
+//!   where the platform allows. [`edit`](TrayHandle::edit) changes
+//!   single items; a [`MenuSource`] renders the menu straight from app
+//!   state.
+//! * Icons are decoded once ([`Icon`]); [`Animation`]s run on the
+//!   crate's own timer.
+//! * Item kinds a platform lacks are emulated (radio items on macOS,
+//!   mixed checks on Windows), and properties it cannot show are
+//!   ignored rather than refused, so one menu works everywhere.
+//!   [`capabilities`] tells which is which.
+//!
+//! | Platform | Backend |
+//! | --- | --- |
+//! | Linux | `StatusNotifierItem` + `com.canonical.dbusmenu` over D-Bus (KDE Plasma, waybar, xfce4-panel, GNOME with the `AppIndicator` extension) |
+//! | Windows | The notification area (`Shell_NotifyIconW`) |
+//! | macOS | The menu bar (`NSStatusItem`) |
+//! | Web | The tab's favicon: only the icon |
+//! | Others | Building a tray fails with [`TrayError::Unsupported`] |
+//!
+//! A tray-only app calls [`run_event_loop`] from `main`; on macOS that
+//! runs the application's main loop. An app with its own event loop
+//! (winit, eframe, GTK) does not need it.
+//!
+//! The `istmo` feature adds the `plugin` module: the same tray as an
+//! [istmo](https://github.com/SergioRibera/istmo) plugin.
 
 #![doc(html_root_url = "https://docs.rs/istmo-tray")]
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "`pub(crate)` marks crate-internal items; plain `pub` in private modules trips `unreachable_pub`"
+)]
 mod desktop;
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    target_os = "macos",
-    target_arch = "wasm32"
-))]
 #[cfg_attr(
     target_arch = "wasm32",
     allow(
         dead_code,
-        reason = "the favicon backend uses only the icon half of the host"
+        reason = "the favicon backend uses only the icon half of the engine"
     )
 )]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "`pub(crate)` marks crate-internal items; plain `pub` in private modules trips `unreachable_pub`"
 )]
-mod host;
+mod engine;
+mod event;
+mod icon;
 #[cfg(not(target_arch = "wasm32"))]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "`pub(crate)` marks crate-internal items; plain `pub` in private modules trips `unreachable_pub`"
 )]
 mod image;
+pub mod menu;
+#[cfg(feature = "istmo")]
+pub mod plugin;
+mod tray;
 mod types;
-mod unavailable;
 #[cfg(target_arch = "wasm32")]
 #[expect(
     clippy::redundant_pub_crate,
@@ -65,78 +101,36 @@ mod unavailable;
 )]
 mod web;
 
-use istmo_core::{HostCtx, NativeHandleId};
-use istmo_macros::{owned, plugin, stream};
-use istmo_menu::{IconImage, ItemPatch, MenuNode};
-
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-pub use desktop::DesktopTray;
-#[cfg(target_os = "macos")]
-pub use desktop::run_event_loop;
-pub use istmo_menu;
+pub use desktop::{quit, run_event_loop};
+pub use event::{Event, Events};
+pub use icon::{Animation, Icon, TrayIcon};
+pub use istmo_menu::{self, CheckState, Modifiers, Shortcut};
+pub use menu::{Action, Entry, EntryKind, Menu, MenuSource};
+pub use tray::{Edit, NoIcon, Tray, TrayBuilder, TrayHandle, capabilities};
 pub use types::*;
-pub use unavailable::UnavailableTray;
-#[cfg(target_arch = "wasm32")]
-pub use web::WebTray;
 
-/// Wire identifier of the plugin.
-pub const TRAY_PLUGIN_ID: &str = "istmo.tray";
+/// The backend for the target.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "`pub(crate)` marks crate-internal items; plain `pub` in private modules trips `unreachable_pub`"
+)]
+mod platform {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    pub(super) use crate::desktop::start;
+    #[cfg(target_arch = "wasm32")]
+    pub(super) use crate::web::start;
 
-/// The tray contract.
-///
-/// A tray item is created once and changed in place; every change
-/// returns once it is accepted (validated, decoded and queued), not once
-/// the tray host has drawn it. Changes made faster than the platform
-/// thread applies them collapse to the latest.
-#[plugin(name = "istmo.tray", remote = false, crate = "::istmo_core")]
-pub trait Tray {
-    /// What this backend does natively, emulates or ignores, and
-    /// whether a tray host is present right now.
-    async fn capabilities(&self) -> TrayCapabilities;
-
-    /// Decodes an icon once, for cheap swaps by handle.
-    #[owned]
-    async fn register_icon(
-        &self,
-        ctx: HostCtx,
-        image: IconImage,
-    ) -> Result<RegisteredIcon, TrayError>;
-
-    /// Adds a tray item. Dropping the owned handle removes it.
-    #[owned]
-    async fn create(&self, ctx: HostCtx, spec: TraySpec) -> Result<TrayItem, TrayError>;
-
-    /// Replaces the icon (stops a running animation).
-    async fn set_icon(&self, tray: NativeHandleId, icon: TrayIcon) -> Result<(), TrayError>;
-
-    /// Text next to the icon, where the platform shows one.
-    async fn set_title(&self, tray: NativeHandleId, title: Option<String>)
-    -> Result<(), TrayError>;
-
-    async fn set_tooltip(
-        &self,
-        tray: NativeHandleId,
-        tooltip: Option<Tooltip>,
-    ) -> Result<(), TrayError>;
-
-    async fn set_visible(&self, tray: NativeHandleId, visible: bool) -> Result<(), TrayError>;
-
-    /// Replaces the menu. A menu with the same items in the same places
-    /// is applied as property changes.
-    async fn set_menu(&self, tray: NativeHandleId, menu: Vec<MenuNode>) -> Result<(), TrayError>;
-
-    /// Changes single items without resending the menu. All or none.
-    async fn update_items(
-        &self,
-        tray: NativeHandleId,
-        patches: Vec<ItemPatch>,
-    ) -> Result<(), TrayError>;
-
-    /// Removes the item now (dropping the owned handle does the same).
-    async fn destroy(&self, tray: NativeHandleId) -> Result<(), TrayError>;
-
-    /// The item's events. Events emitted while nobody listens are kept
-    /// (the last 64) and replayed to the first subscriber.
-    #[stream]
-    fn events(&self, tray: NativeHandleId) -> Result<TrayEvent, TrayError>;
+    /// No tray on this target.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_arch = "wasm32"
+    )))]
+    pub(super) fn start(
+        _shared: &std::sync::Arc<crate::engine::Shared>,
+    ) -> Result<std::sync::Arc<dyn crate::engine::Backend>, crate::TrayError> {
+        Err(crate::TrayError::Unsupported(crate::Feature::Tray))
+    }
 }

@@ -46,33 +46,6 @@ One frame of an [`Animation`].
 | `icon` | `icon` | `IconRef` | — |
 | `duration_ms` | `durationMs` | `u32` | Raised to the backend's `min_frame_ms`. |
 
-### `Repeat`
-
-How often an [`Animation`] runs.
-
-| Variant | Payload | Description |
-| ------- | ------- | ----------- |
-| `Forever` | — | — |
-| `Times` | `u32` | Runs this many times, then keeps showing the last frame. |
-
-### `PrimaryAction`
-
-What a left click on the icon does.
-
-| Variant | Payload | Description |
-| ------- | ------- | ----------- |
-| `ShowMenu` | — | Opens the menu. |
-| `Activate` | — | Emits [`TrayEvent::Activate`]; a right click opens the menu. |
-
-### `Tooltip`
-
-Text shown when hovering the icon.
-
-| Field | Wire | Type | Description |
-| ----- | ---- | ---- | ----------- |
-| `title` | `title` | `String` | — |
-| `body` | `body` | `Option<String>` | — |
-
 ### `TraySpec`
 
 Everything a tray item starts with.
@@ -86,6 +59,68 @@ Everything a tray item starts with.
 | `menu` | `menu` | `Vec<MenuNode>` | — |
 | `primary` | `primary` | `PrimaryAction` | — |
 | `windows_guid` | `windowsGuid` | `Option<String>` | Windows: identify the icon by this GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) so Windows remembers the user's visibility choice across runs. Binds the registration to the executable's path: a moved executable cannot add the icon. |
+
+### `CheckChange`
+
+A check item's new state after it was activated.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `item` | `item` | `ItemId` | — |
+| `state` | `state` | `CheckState` | — |
+
+### `RadioChange`
+
+A radio item became the selected one of its group.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `group` | `group` | `RadioGroupId` | — |
+| `item` | `item` | `ItemId` | — |
+
+### `TrayEvent`
+
+Something that happened to a tray item.
+
+| Variant | Payload | Description |
+| ------- | ------- | ----------- |
+| `Activate` | `crate::Pointer` | Left click with [`PrimaryAction::Activate`]. |
+| `SecondaryActivate` | `crate::Pointer` | Middle click. |
+| `DoubleClick` | `crate::Pointer` | — |
+| `Scroll` | `crate::ScrollDelta` | — |
+| `MenuOpened` | — | — |
+| `MenuClosed` | — | — |
+| `ItemActivated` | `ItemId` | An item was activated (checks and radios after their automatic state change). |
+| `CheckChanged` | `CheckChange` | — |
+| `RadioSelected` | `RadioChange` | — |
+| `Host` | `HostState` | — |
+
+### `Repeat`
+
+How often an animation runs.
+
+| Variant | Payload | Description |
+| ------- | ------- | ----------- |
+| `Forever` | — | — |
+| `Times` | `u32` | Runs this many times, then keeps showing the last frame. |
+
+### `PrimaryAction`
+
+What a left click on the icon does.
+
+| Variant | Payload | Description |
+| ------- | ------- | ----------- |
+| `ShowMenu` | — | Opens the menu. |
+| `Activate` | — | Reports a click ([`Event::Click`](crate::Event::Click)); a right click opens the menu. |
+
+### `Tooltip`
+
+Text shown when hovering the icon.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `title` | `title` | `String` | — |
+| `body` | `body` | `Option<String>` | A second paragraph, where the platform shows one. |
 
 ### `Rect`
 
@@ -124,7 +159,7 @@ A click on the icon.
 
 | Field | Wire | Type | Description |
 | ----- | ---- | ---- | ----------- |
-| `anchor` | `anchor` | `Option<Anchor>` | — |
+| `anchor` | `anchor` | `Option<Anchor>` | Where the icon is, to place a window next to it. |
 
 ### `ScrollDelta`
 
@@ -132,7 +167,7 @@ A scroll over the icon.
 
 | Field | Wire | Type | Description |
 | ----- | ---- | ---- | ----------- |
-| `delta` | `delta` | `i32` | Steps as the host reports them; positive is down / right. |
+| `delta` | `delta` | `i32` | Steps as the host reports them (120 per wheel notch on most); positive is down / right. |
 | `orientation` | `orientation` | `Orientation` | — |
 
 ### `Orientation`
@@ -144,24 +179,6 @@ Axis of a [`ScrollDelta`].
 | `Vertical` | — | — |
 | `Horizontal` | — | — |
 
-### `CheckChange`
-
-A check item's new state after it was activated.
-
-| Field | Wire | Type | Description |
-| ----- | ---- | ---- | ----------- |
-| `item` | `item` | `ItemId` | — |
-| `state` | `state` | `CheckState` | — |
-
-### `RadioChange`
-
-A radio item became the selected one of its group.
-
-| Field | Wire | Type | Description |
-| ----- | ---- | ---- | ----------- |
-| `group` | `group` | `RadioGroupId` | — |
-| `item` | `item` | `ItemId` | — |
-
 ### `HostState`
 
 Whether something shows tray items right now.
@@ -171,23 +188,6 @@ Whether something shows tray items right now.
 | `Available` | — | — |
 | `Missing` | — | Nothing shows tray items (GNOME without the `AppIndicator` extension). Items appear when a host does. |
 | `Restarted` | — | The tray host restarted (explorer.exe, the panel); items were added again. |
-
-### `TrayEvent`
-
-Something that happened to a tray item.
-
-| Variant | Payload | Description |
-| ------- | ------- | ----------- |
-| `Activate` | `Pointer` | Left click with [`PrimaryAction::Activate`]. |
-| `SecondaryActivate` | `Pointer` | Middle click. |
-| `DoubleClick` | `Pointer` | — |
-| `Scroll` | `ScrollDelta` | — |
-| `MenuOpened` | — | — |
-| `MenuClosed` | — | — |
-| `ItemActivated` | `ItemId` | An item was activated (checks and radios after their automatic state change). |
-| `CheckChanged` | `CheckChange` | — |
-| `RadioSelected` | `RadioChange` | — |
-| `Host` | `HostState` | — |
 
 ### `TrayBackend`
 
@@ -208,7 +208,7 @@ How a backend provides a feature.
 | Variant | Payload | Description |
 | ------- | ------- | ----------- |
 | `Native` | — | — |
-| `Emulated` | — | Built by the plugin from other platform features. |
+| `Emulated` | — | Built by the crate from other platform features. |
 | `HostDependent` | — | Sent to the tray host, which may or may not show it. |
 | `Unsupported` | — | Ignored. |
 
@@ -280,10 +280,10 @@ A bound a call went past.
 | Variant | Payload | Description |
 | ------- | ------- | ----------- |
 | `Items` | — | More tray items than the backend shows. |
-| `ImageBytes` | — | An image file larger than the plugin decodes. |
-| `ImageSize` | — | A decoded image larger than the plugin keeps. |
-| `Frames` | — | More animation frames than the plugin keeps. |
-| `Text` | — | A text longer than the plugin accepts. |
+| `ImageBytes` | — | An image file larger than the crate decodes. |
+| `ImageSize` | — | A decoded image larger than the crate keeps. |
+| `Frames` | — | More animation frames than the crate keeps. |
+| `Text` | — | A text longer than the crate accepts. |
 
 ### `ImageError`
 
@@ -313,7 +313,7 @@ Why a tray call failed.
 | Variant | Payload | Description |
 | ------- | ------- | ----------- |
 | `Unsupported` | `Feature` | — |
-| `UnknownTray` | — | — |
+| `UnknownTray` | — | The tray item was removed. |
 | `UnknownIcon` | — | — |
 | `InvalidMenu` | `MenuError` | — |
 | `Image` | `ImageError` | — |
@@ -321,3 +321,6 @@ Why a tray call failed.
 | `Platform` | `String` | An OS call failed; the text is for logs. |
 | `ShutDown` | — | — |
 | `Bus` | `String` | The runtime answered with an error of its own; the text is for logs. |
+| `UnknownAction` | — | An action the menu does not have. |
+| `DuplicateAction` | — | Two items of a menu share an action. |
+| `InvalidShortcut` | `String` | A shortcut that does not parse; the text says why. |

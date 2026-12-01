@@ -11,7 +11,7 @@ pub const MAX_DEPTH: usize = 16;
 /// Longest label, subtitle or badge, in bytes.
 pub const MAX_LABEL_BYTES: usize = 1024;
 
-const KEY_NAMES: &[&str] = &[
+pub(crate) const KEY_NAMES: &[&str] = &[
     "Enter",
     "Escape",
     "Tab",
@@ -106,7 +106,7 @@ fn check_texts(node: &MenuNode) -> Result<(), MenuError> {
     Ok(())
 }
 
-fn is_valid_key(shortcut: &Shortcut) -> bool {
+pub(crate) fn is_valid_key(shortcut: &Shortcut) -> bool {
     let key = shortcut.key.as_str();
     let mut chars = key.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {

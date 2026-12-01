@@ -1,44 +1,103 @@
-//! The platform-independent half of every tray host: item and icon
-//! tables, validation, decoding, change coalescing, menu activation,
-//! event delivery and the animation timer. A [`Backend`] only mirrors
-//! [`State`] onto the platform and reports what the user did.
+//! The platform-independent half of the tray: the item table,
+//! validation, change coalescing, menu activation, event delivery and
+//! the animation timer. A [`Backend`] only mirrors [`State`] onto the
+//! platform and reports what the user did.
+//!
+//! The engine knows nothing about actions or the istmo bus: items are
+//! numbered [`Key`]s, menu items are [`ItemId`]s and icons arrive
+//! decoded. The typed API and the istmo plugin are both thin layers on
+//! top of it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
-use istmo_core::sync::lock;
-use istmo_core::{HostCtx, NativeHandleId, Runtime};
-use istmo_menu::{
-    ActivationEffect, IconImage, IconRef, ItemChange, ItemId, ItemPatch, Menu, MenuDiff, MenuNode,
-};
+use istmo_menu::{ActivationEffect, ItemId, ItemPatch, Menu, MenuDiff, RadioGroupId};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::image::{DecodedIcon, MAX_FRAMES};
+pub(crate) use crate::image::{DecodedIcon, MAX_FRAMES};
 #[cfg(target_arch = "wasm32")]
-use crate::web::{DecodedIcon, MAX_FRAMES};
+pub(crate) use crate::web::{DecodedIcon, MAX_FRAMES};
 use crate::{
-    CheckChange, HostState, LimitKind, PrimaryAction, RadioChange, RegisteredIcon, Repeat, Support,
-    Tooltip, TrayCapabilities, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Event, HostState, ImageError, ImageFailure, LimitKind, PrimaryAction, Repeat, Support, Tooltip,
+    TrayCapabilities, TrayError,
 };
 
 /// Longest title / tooltip text accepted, in bytes.
 const MAX_TEXT_BYTES: usize = 4096;
 /// Events kept for a tray nobody listens to yet.
 const BACKLOG: usize = 64;
-/// Events a subscriber may fall behind before newer ones are dropped.
-const SUBSCRIBER_DEPTH: usize = 1024;
 
-/// The platform half of a host.
+/// Locks `mutex`, recovering from poisoning: every locked section is a
+/// short table update with no panic-prone code, so the data is whole.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One tray item, as numbered by the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Key(u64);
+
+/// A menu item the user activated, as the engine reports it: the item
+/// and, for a radio item, its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Hit {
+    pub(crate) id: ItemId,
+    pub(crate) group: Option<RadioGroupId>,
+}
+
+/// Takes the events of one tray. Returns `false` once the receiving
+/// side is gone, which unsubscribes it.
+pub(crate) type Sink = Box<dyn FnMut(&Event<Hit>) -> bool + Send>;
+
+/// The platform half of the tray.
 pub(crate) trait Backend: Send + Sync + 'static {
     fn capabilities(&self) -> TrayCapabilities;
 
     /// [`State`] has pending changes ([`Shared::take_pending`]).
     fn wake(&self);
+
+    /// Waits (bounded) until the pending changes are on screen. For
+    /// removals the platform must see before the process exits.
+    fn flush(&self) {}
 }
 
 /// Starts a backend over the shared state.
 pub(crate) type StartBackend = fn(&Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError>;
+
+/// An icon, static (one frame) or animated, ready for the engine.
+#[derive(Debug, Clone)]
+pub(crate) struct IconFrames {
+    pub(crate) frames: Vec<(Arc<DecodedIcon>, Duration)>,
+    pub(crate) repeat: Repeat,
+}
+
+impl IconFrames {
+    pub(crate) fn single(icon: Arc<DecodedIcon>) -> Self {
+        Self {
+            frames: vec![(icon, Duration::ZERO)],
+            repeat: Repeat::Times(0),
+        }
+    }
+}
+
+/// Menu item icons by item.
+pub(crate) type ItemIcons = HashMap<ItemId, Arc<DecodedIcon>>;
+
+/// Everything a tray item starts with.
+#[derive(Debug)]
+pub(crate) struct NewTray {
+    pub(crate) id: String,
+    pub(crate) icon: IconFrames,
+    pub(crate) title: Option<String>,
+    pub(crate) tooltip: Option<Tooltip>,
+    pub(crate) menu: Menu,
+    pub(crate) item_icons: ItemIcons,
+    pub(crate) primary: PrimaryAction,
+    pub(crate) windows_guid: Option<String>,
+}
 
 /// An icon with its animation state.
 #[derive(Debug, Clone)]
@@ -47,22 +106,29 @@ pub(crate) struct IconState {
     pub(crate) repeat: Repeat,
     pub(crate) current: usize,
     /// Runs finished so far, for [`Repeat::Times`].
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "the browser runs animations")
+    )]
     runs: u32,
+    #[cfg(not(target_arch = "wasm32"))]
     next_at: Option<Instant>,
 }
 
 impl IconState {
-    fn new(frames: Vec<(Arc<DecodedIcon>, Duration)>, repeat: Repeat) -> Self {
-        let animated = frames.len() > 1 && repeat != Repeat::Times(0);
+    fn new(icon: IconFrames) -> Self {
+        let IconFrames { frames, repeat } = icon;
         // On the web the browser runs animations (`Instant::now` panics
         // on wasm32-unknown-unknown).
+        #[cfg(not(target_arch = "wasm32"))]
         let next_at =
-            (animated && !cfg!(target_arch = "wasm32")).then(|| Instant::now() + frames[0].1);
+            (frames.len() > 1 && repeat != Repeat::Times(0)).then(|| Instant::now() + frames[0].1);
         Self {
             frames,
             repeat,
             current: 0,
             runs: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             next_at,
         }
     }
@@ -72,8 +138,20 @@ impl IconState {
         &self.frames[self.current].0
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    const fn is_animated(&self) -> bool {
+        self.next_at.is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[expect(clippy::unused_self, reason = "the browser runs animations")]
+    const fn is_animated(&self) -> bool {
+        false
+    }
+
     /// Moves to the next frame when its time has come. Returns whether
     /// the frame changed.
+    #[cfg(not(target_arch = "wasm32"))]
     fn advance(&mut self, now: Instant) -> bool {
         let Some(due) = self.next_at else {
             return false;
@@ -103,7 +181,7 @@ impl IconState {
     }
 }
 
-/// One tray item as the host knows it.
+/// One tray item as the engine knows it.
 #[derive(Debug)]
 pub(crate) struct TrayState {
     /// Creation order, for backends that need a small number.
@@ -127,7 +205,7 @@ pub(crate) struct TrayState {
     )]
     pub(crate) windows_guid: Option<String>,
     pub(crate) menu: Menu,
-    pub(crate) item_icons: HashMap<ItemId, Arc<DecodedIcon>>,
+    pub(crate) item_icons: ItemIcons,
     events: EventHub,
 }
 
@@ -171,27 +249,28 @@ impl MenuDirty {
     }
 }
 
-/// Everything a host owns, behind one lock.
+/// Everything the engine owns, behind one lock.
 #[derive(Debug, Default)]
 pub(crate) struct State {
-    pub(crate) trays: BTreeMap<NativeHandleId, TrayState>,
-    icons: HashMap<NativeHandleId, Arc<DecodedIcon>>,
-    pending: BTreeMap<NativeHandleId, Dirty>,
+    pub(crate) trays: BTreeMap<Key, TrayState>,
+    pending: BTreeMap<Key, Dirty>,
     pub(crate) host: Option<HostState>,
+    next_key: u64,
     next_serial: u32,
 }
 
 impl State {
-    fn dirty(&mut self, tray: NativeHandleId) -> &mut Dirty {
+    fn dirty(&mut self, tray: Key) -> &mut Dirty {
         self.pending.entry(tray).or_default()
     }
 }
 
-/// State shared by the host, its backend and the animation timer.
+/// State shared by the engine, its backend and the animation timer.
 #[derive(Default)]
 pub(crate) struct Shared {
     state: Mutex<State>,
     backend: OnceLock<Weak<dyn Backend>>,
+    #[cfg(not(target_arch = "wasm32"))]
     timer: OnceLock<flume::Sender<()>>,
 }
 
@@ -208,22 +287,26 @@ impl Shared {
 
     /// The changes since the last call, per tray in creation order. A
     /// tray added and removed in between is left out.
-    pub(crate) fn take_pending(&self) -> Vec<(NativeHandleId, Dirty)> {
+    pub(crate) fn take_pending(&self) -> Vec<(Key, Dirty)> {
         std::mem::take(&mut self.lock().pending)
             .into_iter()
             .filter(|(_, dirty)| !(dirty.added && dirty.removed))
             .collect()
     }
 
+    fn backend(&self) -> Option<Arc<dyn Backend>> {
+        self.backend.get().and_then(Weak::upgrade)
+    }
+
     fn wake_backend(&self) {
-        if let Some(backend) = self.backend.get().and_then(Weak::upgrade) {
+        if let Some(backend) = self.backend() {
             backend.wake();
         }
     }
 
     /// Reports a click on an item: runs its automatic state change and
-    /// emits the events.
-    pub(crate) fn activate_item(&self, tray: NativeHandleId, item: ItemId) {
+    /// emits the event.
+    pub(crate) fn activate_item(&self, tray: Key, item: ItemId) {
         let mut state = self.lock();
         let Some(entry) = state.trays.get_mut(&tray) else {
             return;
@@ -231,21 +314,14 @@ impl Shared {
         let Some(activation) = entry.menu.activate(item) else {
             return;
         };
-        entry.events.emit(TrayEvent::ItemActivated(item));
-        match activation.effect {
-            ActivationEffect::Checked(state) => {
-                entry
-                    .events
-                    .emit(TrayEvent::CheckChanged(CheckChange { item, state }));
-            }
-            ActivationEffect::Selected(group) => {
-                entry
-                    .events
-                    .emit(TrayEvent::RadioSelected(RadioChange { group, item }));
-            }
+        let hit = |group| Hit { id: item, group };
+        let event = match activation.effect {
+            ActivationEffect::Checked(check) => Event::Check(hit(None), check),
+            ActivationEffect::Selected(group) => Event::Radio(hit(Some(group))),
             // `None`, and effects added to the model later.
-            _ => {}
-        }
+            _ => Event::Item(hit(None)),
+        };
+        entry.events.emit(&event);
         if activation.patches.is_empty() {
             return;
         }
@@ -254,7 +330,7 @@ impl Shared {
         self.wake_backend();
     }
 
-    pub(crate) fn emit(&self, tray: NativeHandleId, event: TrayEvent) {
+    pub(crate) fn emit(&self, tray: Key, event: &Event<Hit>) {
         if let Some(entry) = self.lock().trays.get_mut(&tray) {
             entry.events.emit(event);
         }
@@ -273,7 +349,7 @@ impl Shared {
             return;
         }
         for entry in state.trays.values_mut() {
-            entry.events.emit(TrayEvent::Host(host));
+            entry.events.emit(&Event::Host(host));
         }
     }
 
@@ -284,9 +360,9 @@ impl Shared {
     )]
     pub(crate) fn readd_all(&self) {
         let mut state = self.lock();
-        let ids: Vec<_> = state.trays.keys().copied().collect();
-        for id in ids {
-            let dirty = state.dirty(id);
+        let keys: Vec<_> = state.trays.keys().copied().collect();
+        for key in keys {
+            let dirty = state.dirty(key);
             dirty.added = true;
             dirty.removed = false;
         }
@@ -296,21 +372,22 @@ impl Shared {
 
     /// Advances every animation that is due; returns when the next one
     /// is due.
+    #[cfg(not(target_arch = "wasm32"))]
     fn tick(&self, now: Instant) -> Option<Instant> {
         let mut state = self.lock();
         let mut next: Option<Instant> = None;
         let mut changed = Vec::new();
-        for (&id, entry) in &mut state.trays {
+        for (&key, entry) in &mut state.trays {
             if entry.icon.advance(now) {
-                changed.push(id);
+                changed.push(key);
             }
             if let Some(due) = entry.icon.next_at {
                 next = Some(next.map_or(due, |n| n.min(due)));
             }
         }
         let any = !changed.is_empty();
-        for id in changed {
-            state.dirty(id).icon = true;
+        for key in changed {
+            state.dirty(key).icon = true;
         }
         drop(state);
         if any {
@@ -319,6 +396,7 @@ impl Shared {
         next
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_timer(self: &Arc<Self>) {
         let sender = self.timer.get_or_init(|| {
             let (tx, rx) = flume::unbounded::<()>();
@@ -333,10 +411,16 @@ impl Shared {
         });
         let _woken = sender.send(());
     }
+
+    /// The browser runs animations: nothing to start.
+    #[cfg(target_arch = "wasm32")]
+    #[expect(clippy::unused_self, reason = "same signature as the native timer")]
+    const fn start_timer(self: &Arc<Self>) {}
 }
 
 /// The animation loop: sleeps until the next frame is due or a new
-/// animation starts; ends when the host is gone.
+/// animation starts; ends when the engine is gone.
+#[cfg(not(target_arch = "wasm32"))]
 fn animate(shared: &Weak<Shared>, wake: &flume::Receiver<()>) {
     loop {
         let Some(shared) = shared.upgrade() else {
@@ -359,68 +443,81 @@ fn animate(shared: &Weak<Shared>, wake: &flume::Receiver<()>) {
 
 /// Subscribers of one tray's events, with a backlog until the first
 /// one arrives.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct EventHub {
-    backlog: VecDeque<TrayEvent>,
-    subscribers: Vec<flume::Sender<Result<TrayEvent, TrayError>>>,
+    backlog: VecDeque<Event<Hit>>,
+    sinks: Vec<Sink>,
     subscribed: bool,
 }
 
+impl std::fmt::Debug for EventHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventHub")
+            .field("backlog", &self.backlog.len())
+            .field("sinks", &self.sinks.len())
+            .field("subscribed", &self.subscribed)
+            .finish()
+    }
+}
+
 impl EventHub {
-    fn emit(&mut self, event: TrayEvent) {
+    fn emit(&mut self, event: &Event<Hit>) {
         if !self.subscribed {
             if self.backlog.len() == BACKLOG {
                 self.backlog.pop_front();
             }
-            self.backlog.push_back(event);
+            self.backlog.push_back(event.clone());
             return;
         }
-        self.subscribers
-            .retain(|tx| match tx.try_send(Ok(event.clone())) {
-                Ok(()) => true,
-                Err(flume::TrySendError::Full(_)) => {
-                    tracing::warn!("tray: an event subscriber is not reading; event dropped");
-                    true
-                }
-                Err(flume::TrySendError::Disconnected(_)) => false,
-            });
+        self.sinks.retain_mut(|sink| sink(event));
     }
 
-    fn subscribe(&mut self) -> flume::Receiver<Result<TrayEvent, TrayError>> {
-        let (tx, rx) = flume::bounded(SUBSCRIBER_DEPTH);
+    fn subscribe(&mut self, mut sink: Sink) {
         if !self.subscribed {
             self.subscribed = true;
-            for event in self.backlog.drain(..) {
-                let _queued = tx.try_send(Ok(event));
+            let backlog = std::mem::take(&mut self.backlog);
+            if !backlog.iter().all(&mut sink) {
+                return;
             }
         }
-        self.subscribers.push(tx);
-        rx
+        self.sinks.push(sink);
     }
 }
 
-/// The generic host every platform host wraps.
-pub(crate) struct Host {
+/// The tray engine. One per process ([`engine`]); tests build their
+/// own over a fake backend.
+pub(crate) struct Engine {
     shared: Arc<Shared>,
     start: StartBackend,
     backend: OnceLock<Result<Arc<dyn Backend>, TrayError>>,
-    hook: OnceLock<()>,
 }
 
-impl std::fmt::Debug for Host {
+impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Host").finish_non_exhaustive()
+        f.debug_struct("Engine").finish_non_exhaustive()
     }
 }
 
-impl Host {
+/// The process's engine. The platform connection (D-Bus, the
+/// notification window, the status bar) opens on first use.
+pub(crate) fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| Engine::new(crate::platform::start))
+}
+
+impl Engine {
     pub(crate) fn new(start: StartBackend) -> Self {
         Self {
             shared: Arc::default(),
             start,
             backend: OnceLock::new(),
-            hook: OnceLock::new(),
         }
+    }
+
+    /// The state the backend reads, for tests that play the backend.
+    #[cfg(test)]
+    pub(crate) const fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     /// The backend, started on first use.
@@ -436,6 +533,8 @@ impl Host {
             .map_err(Clone::clone)
     }
 
+    /// The backend's report, or an all-unsupported one when it cannot
+    /// start.
     pub(crate) fn capabilities(&self) -> TrayCapabilities {
         match self.backend() {
             Ok(backend) => {
@@ -447,61 +546,46 @@ impl Host {
                 caps
             }
             Err(err) => {
-                tracing::warn!(%err, "tray: backend unavailable");
+                tracing::debug!(%err, "tray: backend unavailable");
                 TrayCapabilities::none(crate::TrayBackend::Unavailable)
             }
         }
     }
 
-    fn install_release_hook(&self, ctx: &HostCtx) -> Result<Arc<Runtime>, TrayError> {
-        let runtime = ctx.runtime().map_err(|_| TrayError::ShutDown)?;
-        self.hook.get_or_init(|| {
-            let shared = Arc::downgrade(&self.shared);
-            runtime.install_native_handle_release_hook(Arc::new(move |id| {
-                // Every release in the runtime reaches every hook; ids
-                // this host never handed out are in neither table.
-                if let Some(shared) = shared.upgrade() {
-                    remove_tray(&shared, id);
-                    shared.lock().icons.remove(&id);
-                }
-            }));
-        });
-        Ok(runtime)
+    /// Fails when the backend could not show `icon` at all (an icon
+    /// that is only a platform name, where there are none).
+    pub(crate) fn check_icon(&self, icon: &DecodedIcon, frame: u32) -> Result<(), TrayError> {
+        let names = self.backend()?.capabilities().image_names != Support::Unsupported;
+        if icon.usable(names) {
+            Ok(())
+        } else {
+            Err(TrayError::Image(ImageError {
+                frame,
+                rep: 0,
+                reason: ImageFailure::NothingUsable,
+            }))
+        }
     }
 
-    pub(crate) fn register_icon(
-        &self,
-        ctx: &HostCtx,
-        image: &IconImage,
-    ) -> Result<RegisteredIcon, TrayError> {
-        let caps = self.backend()?.capabilities();
-        let decoded = Arc::new(DecodedIcon::decode(image, 0, names(&caps))?);
-        let runtime = self.install_release_hook(ctx)?;
-        let id = runtime.alloc_native_handle_id();
-        self.shared.lock().icons.insert(id, decoded);
-        Ok(RegisteredIcon { icon: id })
-    }
-
-    pub(crate) fn create(&self, ctx: &HostCtx, spec: TraySpec) -> Result<TrayItem, TrayError> {
+    pub(crate) fn create(&self, spec: NewTray) -> Result<Key, TrayError> {
         let caps = self.backend()?.capabilities();
         check_text(spec.title.as_deref())?;
         check_tooltip(spec.tooltip.as_ref())?;
-        let icon = self.icon_state(&spec.icon, &caps)?;
-        let menu = Menu::try_from(spec.menu)?;
-        let item_icons = self.item_icons(menu.nodes(), &caps)?;
-        let runtime = self.install_release_hook(ctx)?;
+        let icon = self.icon_state(spec.icon, &caps)?;
+        let item_icons = self.item_icons(spec.item_icons, &caps)?;
         let mut state = self.shared.lock();
         if let Some(max) = caps.max_items
             && state.trays.len() >= max as usize
         {
             return Err(TrayError::Limit(LimitKind::Items));
         }
-        let id = runtime.alloc_native_handle_id();
+        state.next_key += 1;
+        let key = Key(state.next_key);
         let serial = state.next_serial;
         state.next_serial = serial.wrapping_add(1);
-        let animated = icon.next_at.is_some();
+        let animated = icon.is_animated();
         state.trays.insert(
-            id,
+            key,
             TrayState {
                 serial,
                 id: spec.id,
@@ -511,24 +595,24 @@ impl Host {
                 visible: true,
                 primary: spec.primary,
                 windows_guid: spec.windows_guid,
-                menu,
+                menu: spec.menu,
                 item_icons,
                 events: EventHub::default(),
             },
         );
-        state.dirty(id).added = true;
+        state.dirty(key).added = true;
         drop(state);
         if animated {
             self.shared.start_timer();
         }
         self.shared.wake_backend();
-        Ok(TrayItem { tray: id })
+        Ok(key)
     }
 
-    pub(crate) fn set_icon(&self, tray: NativeHandleId, icon: &TrayIcon) -> Result<(), TrayError> {
+    pub(crate) fn set_icon(&self, tray: Key, icon: IconFrames) -> Result<(), TrayError> {
         let caps = self.backend()?.capabilities();
         let icon = self.icon_state(icon, &caps)?;
-        let animated = icon.next_at.is_some();
+        let animated = icon.is_animated();
         self.update(tray, |entry, dirty| {
             entry.icon = icon;
             dirty.icon = true;
@@ -539,11 +623,7 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) fn set_title(
-        &self,
-        tray: NativeHandleId,
-        title: Option<String>,
-    ) -> Result<(), TrayError> {
+    pub(crate) fn set_title(&self, tray: Key, title: Option<String>) -> Result<(), TrayError> {
         check_text(title.as_deref())?;
         self.update(tray, |entry, dirty| {
             dirty.title |= entry.title != title;
@@ -551,11 +631,7 @@ impl Host {
         })
     }
 
-    pub(crate) fn set_tooltip(
-        &self,
-        tray: NativeHandleId,
-        tooltip: Option<Tooltip>,
-    ) -> Result<(), TrayError> {
+    pub(crate) fn set_tooltip(&self, tray: Key, tooltip: Option<Tooltip>) -> Result<(), TrayError> {
         check_tooltip(tooltip.as_ref())?;
         self.update(tray, |entry, dirty| {
             dirty.tooltip |= entry.tooltip != tooltip;
@@ -563,21 +639,23 @@ impl Host {
         })
     }
 
-    pub(crate) fn set_visible(&self, tray: NativeHandleId, visible: bool) -> Result<(), TrayError> {
+    pub(crate) fn set_visible(&self, tray: Key, visible: bool) -> Result<(), TrayError> {
         self.update(tray, |entry, dirty| {
             dirty.visible |= entry.visible != visible;
             entry.visible = visible;
         })
     }
 
+    /// Replaces the menu. A menu with the same items in the same places
+    /// reaches the backend as property changes.
     pub(crate) fn set_menu(
         &self,
-        tray: NativeHandleId,
-        nodes: Vec<MenuNode>,
+        tray: Key,
+        menu: Menu,
+        item_icons: ItemIcons,
     ) -> Result<(), TrayError> {
         let caps = self.backend()?.capabilities();
-        let menu = Menu::try_from(nodes)?;
-        let item_icons = self.item_icons(menu.nodes(), &caps)?;
+        let item_icons = self.item_icons(item_icons, &caps)?;
         self.update(tray, |entry, dirty| {
             match entry.menu.diff(&menu) {
                 MenuDiff::Same => {}
@@ -590,25 +668,21 @@ impl Host {
         })
     }
 
+    /// Applies `patches`, all or none. `icons` are the item icons the
+    /// patches set.
     pub(crate) fn update_items(
         &self,
-        tray: NativeHandleId,
+        tray: Key,
         patches: &[ItemPatch],
+        icons: ItemIcons,
     ) -> Result<(), TrayError> {
         let caps = self.backend()?.capabilities();
-        // Decode new item icons before touching the menu, so a bad icon
-        // leaves it as it was.
-        let mut icons = Vec::new();
-        for patch in patches {
-            if let ItemChange::Icon(Some(icon)) = &patch.change {
-                icons.push((patch.id, self.resolve(icon, 0, &caps)?));
-            }
-        }
+        let icons = self.item_icons(icons, &caps)?;
         let mut result = Ok(());
         self.update(tray, |entry, dirty| match entry.menu.apply(patches) {
             Ok(applied) => {
                 for patch in patches {
-                    if patch.change == ItemChange::Icon(None) {
+                    if patch.change == istmo_menu::ItemChange::Icon(None) {
                         entry.item_icons.remove(&patch.id);
                     }
                 }
@@ -620,36 +694,49 @@ impl Host {
         result
     }
 
-    pub(crate) fn destroy(&self, tray: NativeHandleId) -> Result<(), TrayError> {
-        if remove_tray(&self.shared, tray) {
-            Ok(())
-        } else {
-            Err(TrayError::UnknownTray)
+    /// Removes the item; its event streams end. Returns whether it
+    /// existed.
+    pub(crate) fn remove(&self, tray: Key) -> bool {
+        let mut state = self.shared.lock();
+        let Some(entry) = state.trays.remove(&tray) else {
+            return false;
+        };
+        state.dirty(tray).removed = true;
+        drop(state);
+        // Dropping the sinks ends the streams; outside the lock.
+        drop(entry);
+        if let Some(backend) = self.shared.backend() {
+            backend.wake();
+            backend.flush();
         }
+        true
     }
 
-    pub(crate) fn events(
-        &self,
-        tray: NativeHandleId,
-    ) -> flume::Receiver<Result<TrayEvent, TrayError>> {
-        let subscribed = self
-            .shared
+    /// Adds a subscriber. Events emitted before the first subscriber
+    /// are replayed to it. Returns `false` when the tray is gone.
+    pub(crate) fn subscribe(&self, tray: Key, sink: Sink) -> bool {
+        let mut state = self.shared.lock();
+        let Some(entry) = state.trays.get_mut(&tray) else {
+            return false;
+        };
+        entry.events.subscribe(sink);
+        drop(state);
+        true
+    }
+
+    /// Runs `read` on the tray's current menu.
+    pub(crate) fn with_menu<R>(&self, tray: Key, read: impl FnOnce(&Menu) -> R) -> Option<R> {
+        self.shared
             .lock()
             .trays
-            .get_mut(&tray)
-            .map(|entry| entry.events.subscribe());
-        if let Some(rx) = subscribed {
-            return rx;
-        }
-        let (tx, rx) = flume::bounded(1);
-        let _queued = tx.try_send(Err(TrayError::UnknownTray));
-        rx
+            .get(&tray)
+            .map(|entry| read(&entry.menu))
     }
 
     /// Runs `change` on the tray and wakes the backend.
     fn update(
         &self,
-        tray: NativeHandleId,
+        tray: Key,
         change: impl FnOnce(&mut TrayState, &mut Dirty),
     ) -> Result<(), TrayError> {
         let mut state = self.shared.lock();
@@ -666,91 +753,54 @@ impl Host {
         Ok(())
     }
 
-    fn icon_state(&self, icon: &TrayIcon, caps: &TrayCapabilities) -> Result<IconState, TrayError> {
-        match icon {
-            TrayIcon::Static(icon) => Ok(IconState::new(
-                vec![(self.resolve(icon, 0, caps)?, Duration::ZERO)],
-                Repeat::Times(0),
-            )),
-            TrayIcon::Animated(animation) => {
-                if animation.frames.is_empty() {
-                    return Err(TrayError::Image(crate::ImageError {
-                        frame: 0,
-                        rep: 0,
-                        reason: crate::ImageFailure::Empty,
-                    }));
-                }
-                if animation.frames.len() > MAX_FRAMES {
-                    return Err(TrayError::Limit(LimitKind::Frames));
-                }
-                let min = Duration::from_millis(u64::from(caps.min_frame_ms.max(1)));
-                let frames = animation
-                    .frames
-                    .iter()
-                    .zip(0u32..)
-                    .map(|(frame, at)| {
-                        let icon = self.resolve(&frame.icon, at, caps)?;
-                        let duration = Duration::from_millis(u64::from(frame.duration_ms)).max(min);
-                        Ok((icon, duration))
-                    })
-                    .collect::<Result<Vec<_>, TrayError>>()?;
-                Ok(IconState::new(frames, animation.repeat))
-            }
+    fn icon_state(
+        &self,
+        icon: IconFrames,
+        caps: &TrayCapabilities,
+    ) -> Result<IconState, TrayError> {
+        if icon.frames.is_empty() {
+            return Err(TrayError::Image(ImageError {
+                frame: 0,
+                rep: 0,
+                reason: ImageFailure::Empty,
+            }));
         }
+        if icon.frames.len() > MAX_FRAMES {
+            return Err(TrayError::Limit(LimitKind::Frames));
+        }
+        let min = Duration::from_millis(u64::from(caps.min_frame_ms.max(1)));
+        let animated = icon.frames.len() > 1;
+        let mut frames = Vec::with_capacity(icon.frames.len());
+        for ((decoded, duration), at) in icon.frames.into_iter().zip(0u32..) {
+            self.check_icon(&decoded, at)?;
+            frames.push((
+                decoded,
+                if animated {
+                    duration.max(min)
+                } else {
+                    duration
+                },
+            ));
+        }
+        Ok(IconState::new(IconFrames {
+            frames,
+            repeat: icon.repeat,
+        }))
     }
 
     fn item_icons(
         &self,
-        nodes: &[MenuNode],
+        icons: ItemIcons,
         caps: &TrayCapabilities,
-    ) -> Result<HashMap<ItemId, Arc<DecodedIcon>>, TrayError> {
+    ) -> Result<ItemIcons, TrayError> {
         if caps.menu.item_icons == Support::Unsupported {
-            return Ok(HashMap::new());
+            return Ok(ItemIcons::new());
         }
-        nodes
-            .iter()
-            .filter_map(|node| node.icon.as_ref().map(|icon| (node.id, icon)))
-            .map(|(id, icon)| Ok((id, self.resolve(icon, 0, caps)?)))
-            .collect()
-    }
-
-    fn resolve(
-        &self,
-        icon: &IconRef,
-        frame: u32,
-        caps: &TrayCapabilities,
-    ) -> Result<Arc<DecodedIcon>, TrayError> {
-        match icon {
-            IconRef::Inline(image) => Ok(Arc::new(DecodedIcon::decode(image, frame, names(caps))?)),
-            IconRef::Registered(id) => self
-                .shared
-                .lock()
-                .icons
-                .get(id)
-                .cloned()
-                .ok_or(TrayError::UnknownIcon),
-            // A future reference kind this host does not know.
-            _ => Err(TrayError::UnknownIcon),
+        for icon in icons.values() {
+            self.check_icon(icon, 0)?;
         }
+        Ok(icons)
     }
-}
-
-/// Removes a tray, ending its event streams. Returns whether it existed.
-fn remove_tray(shared: &Shared, tray: NativeHandleId) -> bool {
-    let mut state = shared.lock();
-    let Some(entry) = state.trays.remove(&tray) else {
-        return false;
-    };
-    state.dirty(tray).removed = true;
-    drop(state);
-    // Dropping the senders ends the streams; outside the lock.
-    drop(entry);
-    shared.wake_backend();
-    true
-}
-
-fn names(caps: &TrayCapabilities) -> bool {
-    caps.image_names != Support::Unsupported
 }
 
 fn check_text(text: Option<&str>) -> Result<(), TrayError> {
@@ -768,106 +818,18 @@ fn check_tooltip(tooltip: Option<&Tooltip>) -> Result<(), TrayError> {
     check_text(tooltip.body.as_deref())
 }
 
-/// Implements [`Tray`](crate::Tray) for a wrapper with a `host: Host`
-/// field.
-macro_rules! delegate_tray {
-    ($ty:ty) => {
-        impl $crate::Tray for $ty {
-            async fn capabilities(&self) -> $crate::TrayCapabilities {
-                self.host.capabilities()
-            }
-
-            async fn register_icon(
-                &self,
-                ctx: ::istmo_core::HostCtx,
-                image: ::istmo_menu::IconImage,
-            ) -> Result<$crate::RegisteredIcon, $crate::TrayError> {
-                self.host.register_icon(&ctx, &image)
-            }
-
-            async fn create(
-                &self,
-                ctx: ::istmo_core::HostCtx,
-                spec: $crate::TraySpec,
-            ) -> Result<$crate::TrayItem, $crate::TrayError> {
-                self.host.create(&ctx, spec)
-            }
-
-            async fn set_icon(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-                icon: $crate::TrayIcon,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.set_icon(tray, &icon)
-            }
-
-            async fn set_title(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-                title: Option<String>,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.set_title(tray, title)
-            }
-
-            async fn set_tooltip(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-                tooltip: Option<$crate::Tooltip>,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.set_tooltip(tray, tooltip)
-            }
-
-            async fn set_visible(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-                visible: bool,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.set_visible(tray, visible)
-            }
-
-            async fn set_menu(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-                menu: Vec<::istmo_menu::MenuNode>,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.set_menu(tray, menu)
-            }
-
-            async fn update_items(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-                patches: Vec<::istmo_menu::ItemPatch>,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.update_items(tray, &patches)
-            }
-
-            async fn destroy(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-            ) -> Result<(), $crate::TrayError> {
-                self.host.destroy(tray)
-            }
-
-            fn events(
-                &self,
-                tray: ::istmo_core::NativeHandleId,
-            ) -> ::flume::Receiver<Result<$crate::TrayEvent, $crate::TrayError>> {
-                self.host.events(tray)
-            }
-        }
-    };
-}
-pub(crate) use delegate_tray;
-
+/// A backend that only counts wakes, and small icons, for tests.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod testing {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use istmo_core::CallOrigin;
-    use istmo_menu::{CheckState, ImageData, MenuBuilder};
+    use istmo_menu::{IconImage, ImageData};
 
-    use super::*;
-    use crate::{Animation, AnimationFrame, EventSupport, MenuSupport, TrayBackend};
+    use super::{Backend, DecodedIcon, Shared};
+    use crate::{
+        EventSupport, HostState, MenuSupport, Support, TrayBackend, TrayCapabilities, TrayError,
+    };
 
     struct FakeBackend {
         wakes: AtomicUsize,
@@ -899,109 +861,124 @@ mod tests {
     }
 
     #[expect(clippy::unnecessary_wraps, reason = "has the `StartBackend` signature")]
-    fn fake(_shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
+    pub(crate) fn fake(_shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
         Ok(Arc::new(FakeBackend {
             wakes: AtomicUsize::new(0),
         }))
     }
 
-    fn png(value: u8) -> IconImage {
+    pub(crate) fn icon(value: u8) -> Arc<DecodedIcon> {
         let raster = crate::image::Raster {
             width: 2,
             height: 2,
             rgba: [value, value, value, 255].repeat(4),
         };
-        IconImage::new(ImageData::Png(raster.to_png()))
+        let image = IconImage::new(ImageData::Png(raster.to_png()));
+        Arc::new(DecodedIcon::decode(&image, 0).unwrap())
     }
+}
 
-    fn setup() -> (Host, HostCtx, Arc<Runtime>) {
-        let runtime = Runtime::mock().finish().runtime;
-        let ctx = HostCtx::new(&runtime, CallOrigin::Local);
-        (Host::new(fake), ctx, runtime)
-    }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use istmo_menu::{CheckState, ItemChange, MenuBuilder};
 
-    fn spec() -> TraySpec {
-        TraySpec::new("test", png(1)).with_menu(
-            MenuBuilder::default()
+    use super::testing::{fake, icon};
+    use super::*;
+
+    fn spec() -> NewTray {
+        NewTray {
+            id: "test".to_owned(),
+            icon: IconFrames::single(icon(1)),
+            title: None,
+            tooltip: None,
+            menu: MenuBuilder::default()
                 .action(1, "a")
                 .check(2, "c", CheckState::Off)
-                .into_nodes(),
-        )
+                .build()
+                .unwrap(),
+            item_icons: ItemIcons::new(),
+            primary: PrimaryAction::default(),
+            windows_guid: None,
+        }
+    }
+
+    fn events(engine: &Engine, tray: Key) -> flume::Receiver<Event<Hit>> {
+        let (tx, rx) = flume::unbounded();
+        assert!(engine.subscribe(tray, Box::new(move |event| tx.send(event.clone()).is_ok())));
+        rx
     }
 
     #[test]
     fn changes_coalesce_per_tray() {
-        let (host, ctx, _rt) = setup();
-        let tray = host.create(&ctx, spec()).unwrap().tray;
+        let engine = Engine::new(fake);
+        let tray = engine.create(spec()).unwrap();
         for title in ["a", "b", "c"] {
-            host.set_title(tray, Some(title.to_owned())).unwrap();
+            engine.set_title(tray, Some(title.to_owned())).unwrap();
         }
-        let pending = host.shared.take_pending();
+        let pending = engine.shared.take_pending();
         assert_eq!(pending.len(), 1);
         let dirty = &pending[0].1;
         assert!(dirty.added && dirty.title);
-        assert_eq!(host.shared.lock().trays[&tray].title.as_deref(), Some("c"));
+        assert_eq!(
+            engine.shared.lock().trays[&tray].title.as_deref(),
+            Some("c")
+        );
 
         // Setting the same value again is no change.
-        host.set_title(tray, Some("c".to_owned())).unwrap();
-        assert_eq!(host.shared.take_pending(), Vec::new());
+        engine.set_title(tray, Some("c".to_owned())).unwrap();
+        assert_eq!(engine.shared.take_pending(), Vec::new());
     }
 
     #[test]
     fn a_tray_added_and_removed_unseen_is_skipped() {
-        let (host, ctx, _rt) = setup();
-        let tray = host.create(&ctx, spec()).unwrap().tray;
-        host.destroy(tray).unwrap();
-        assert_eq!(host.shared.take_pending(), Vec::new());
-        assert_eq!(host.destroy(tray), Err(TrayError::UnknownTray));
+        let engine = Engine::new(fake);
+        let tray = engine.create(spec()).unwrap();
+        assert!(engine.remove(tray));
+        assert_eq!(engine.shared.take_pending(), Vec::new());
+        assert!(!engine.remove(tray));
+        assert_eq!(engine.set_visible(tray, false), Err(TrayError::UnknownTray));
     }
 
     #[test]
     fn item_limit_is_enforced() {
-        let (host, ctx, _rt) = setup();
-        host.create(&ctx, spec()).unwrap();
-        host.create(&ctx, spec()).unwrap();
+        let engine = Engine::new(fake);
+        engine.create(spec()).unwrap();
+        engine.create(spec()).unwrap();
         assert_eq!(
-            host.create(&ctx, spec()),
+            engine.create(spec()),
             Err(TrayError::Limit(LimitKind::Items))
         );
     }
 
     #[test]
     fn events_before_the_first_subscriber_are_replayed() {
-        let (host, ctx, _rt) = setup();
-        let tray = host.create(&ctx, spec()).unwrap().tray;
-        host.shared.activate_item(tray, ItemId::from(2));
-        let events = host.events(tray);
-        let got: Vec<_> = events.try_iter().map(Result::unwrap).collect();
-        assert_eq!(
-            got,
-            [
-                TrayEvent::ItemActivated(ItemId::from(2)),
-                TrayEvent::CheckChanged(CheckChange {
-                    item: ItemId::from(2),
-                    state: CheckState::On
-                }),
-            ]
-        );
-        let pending = host.shared.take_pending();
+        let engine = Engine::new(fake);
+        let tray = engine.create(spec()).unwrap();
+        engine.shared.activate_item(tray, ItemId::from(2));
+        let got: Vec<_> = events(&engine, tray).try_iter().collect();
+        let hit = Hit {
+            id: ItemId::from(2),
+            group: None,
+        };
+        assert_eq!(got, [Event::Check(hit, CheckState::On)]);
+        let pending = engine.shared.take_pending();
         assert!(matches!(pending[0].1.menu, MenuDirty::Patches(_)));
     }
 
     #[test]
-    fn destroying_a_tray_ends_its_streams() {
-        let (host, ctx, _rt) = setup();
-        let tray = host.create(&ctx, spec()).unwrap().tray;
-        let events = host.events(tray);
-        host.destroy(tray).unwrap();
+    fn removing_a_tray_ends_its_streams() {
+        let engine = Engine::new(fake);
+        let tray = engine.create(spec()).unwrap();
+        let events = events(&engine, tray);
+        engine.remove(tray);
         assert!(events.recv().is_err());
     }
 
     #[test]
     fn bad_patches_leave_the_menu_alone() {
-        let (host, ctx, _rt) = setup();
-        let tray = host.create(&ctx, spec()).unwrap().tray;
-        host.shared.take_pending();
+        let engine = Engine::new(fake);
+        let tray = engine.create(spec()).unwrap();
+        engine.shared.take_pending();
         let patches = [
             ItemPatch {
                 id: ItemId::from(1),
@@ -1012,45 +989,32 @@ mod tests {
                 change: ItemChange::Enabled(false),
             },
         ];
-        assert!(host.update_items(tray, &patches).is_err());
-        assert_eq!(
-            host.shared.lock().trays[&tray]
-                .menu
-                .get(ItemId::from(1))
-                .unwrap()
-                .label,
-            "a"
+        assert!(
+            engine
+                .update_items(tray, &patches, ItemIcons::new())
+                .is_err()
         );
-        assert_eq!(host.shared.take_pending(), Vec::new());
-    }
-
-    #[test]
-    fn registered_icons_resolve_and_unknown_ones_fail() {
-        let (host, ctx, _rt) = setup();
-        let icon = host.register_icon(&ctx, &png(7)).unwrap().icon;
-        let tray = host.create(&ctx, spec()).unwrap().tray;
-        host.set_icon(tray, &TrayIcon::Static(IconRef::Registered(icon)))
+        let label = engine
+            .with_menu(tray, |menu| {
+                menu.get(ItemId::from(1)).unwrap().label.clone()
+            })
             .unwrap();
-        let missing = NativeHandleId::from(12_345);
-        assert_eq!(
-            host.set_icon(tray, &TrayIcon::Static(IconRef::Registered(missing))),
-            Err(TrayError::UnknownIcon)
-        );
+        assert_eq!(label, "a");
+        assert_eq!(engine.shared.take_pending(), Vec::new());
     }
 
     #[test]
     fn animations_loop_and_stop_after_their_runs() {
-        let (host, _ctx, _rt) = setup();
-        let caps = host.backend().unwrap().capabilities();
-        let frame = |value| AnimationFrame {
-            icon: IconRef::Inline(png(value)),
-            duration_ms: 1,
-        };
-        let animation = TrayIcon::Animated(Animation {
-            frames: vec![frame(1), frame(2)],
+        let engine = Engine::new(fake);
+        let caps = engine.capabilities();
+        let frames = IconFrames {
+            frames: vec![
+                (icon(1), Duration::from_millis(1)),
+                (icon(2), Duration::from_millis(1)),
+            ],
             repeat: Repeat::Times(1),
-        });
-        let mut state = host.icon_state(&animation, &caps).unwrap();
+        };
+        let mut state = engine.icon_state(frames, &caps).unwrap();
         // Durations are raised to the backend's minimum.
         assert_eq!(state.frames[0].1, Duration::from_millis(10));
         let start = Instant::now();
@@ -1065,14 +1029,14 @@ mod tests {
 
     #[test]
     fn host_changes_reach_every_tray() {
-        let (host, ctx, _rt) = setup();
-        let tray = host.create(&ctx, spec()).unwrap().tray;
-        let events = host.events(tray);
-        host.shared.set_host(HostState::Available);
-        host.shared.set_host(HostState::Missing);
-        host.shared.set_host(HostState::Missing);
-        let got: Vec<_> = events.try_iter().map(Result::unwrap).collect();
-        assert_eq!(got, [TrayEvent::Host(HostState::Missing)]);
-        assert_eq!(host.capabilities().host, HostState::Missing);
+        let engine = Engine::new(fake);
+        let tray = engine.create(spec()).unwrap();
+        let events = events(&engine, tray);
+        engine.shared.set_host(HostState::Available);
+        engine.shared.set_host(HostState::Missing);
+        engine.shared.set_host(HostState::Missing);
+        let got: Vec<_> = events.try_iter().collect();
+        assert_eq!(got, [Event::Host(HostState::Missing)]);
+        assert_eq!(engine.capabilities().host, HostState::Missing);
     }
 }

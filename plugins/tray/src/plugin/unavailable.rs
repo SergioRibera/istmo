@@ -1,63 +1,13 @@
 use istmo_core::{HostCtx, NativeHandleId};
 use istmo_menu::{IconImage, ItemPatch, MenuNode};
 
-use crate::{
-    EventSupport, Feature, HostState, MenuSupport, RegisteredIcon, Support, Tooltip, Tray,
-    TrayBackend, TrayCapabilities, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-};
+use super::{RegisteredIcon, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use crate::{Feature, Tooltip, TrayBackend, TrayCapabilities, TrayError};
 
 /// Host for platforms without a tray (Android, iOS): every call answers
 /// [`TrayError::Unsupported`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableTray;
-
-impl TrayCapabilities {
-    /// A report where nothing is supported.
-    #[must_use]
-    pub const fn none(backend: TrayBackend) -> Self {
-        Self {
-            backend,
-            host: HostState::Missing,
-            max_items: Some(0),
-            min_frame_ms: 0,
-            image_names: Support::Unsupported,
-            template_images: Support::Unsupported,
-            title: Support::Unsupported,
-            tooltip_body: Support::Unsupported,
-            menu: MenuSupport::NONE,
-            events: EventSupport::NONE,
-            anchor: None,
-        }
-    }
-}
-
-impl MenuSupport {
-    /// No menu at all.
-    pub const NONE: Self = Self {
-        check: Support::Unsupported,
-        mixed: Support::Unsupported,
-        radio: Support::Unsupported,
-        item_icons: Support::Unsupported,
-        shortcuts: Support::Unsupported,
-        header: Support::Unsupported,
-        subtitle: Support::Unsupported,
-        badge: Support::Unsupported,
-        default_item: Support::Unsupported,
-        mnemonics: Support::Unsupported,
-        live_while_open: Support::Unsupported,
-    };
-}
-
-impl EventSupport {
-    /// No events at all.
-    pub const NONE: Self = Self {
-        activate: Support::Unsupported,
-        secondary: Support::Unsupported,
-        double_click: Support::Unsupported,
-        scroll: Support::Unsupported,
-        menu_open_close: Support::Unsupported,
-    };
-}
 
 const UNSUPPORTED: TrayError = TrayError::Unsupported(Feature::Tray);
 

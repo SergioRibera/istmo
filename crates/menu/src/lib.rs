@@ -1,25 +1,24 @@
-//! Menu model shared by the istmo menu plugins (`istmo-tray`).
+//! A menu model for tray and app menus (used by `istmo-tray`).
 //!
-//! A menu travels as a flat list of [`MenuNode`]s in display order. A
-//! node whose `parent` is set belongs to that submenu, which comes
-//! earlier in the list. [`Menu`] is the validated form a host keeps: it
-//! applies [`ItemPatch`]es, runs the automatic check / radio toggling
-//! when an item is activated, and diffs itself against a replacement.
+//! A menu is a flat list of [`MenuNode`]s in display order. A node
+//! whose `parent` is set belongs to that submenu, which comes earlier in
+//! the list. [`Menu`] is the validated form a host keeps: it applies
+//! [`ItemPatch`]es, runs the automatic check / radio toggling when an
+//! item is activated, and diffs itself against a replacement.
 //!
-//! `istmo-build` generates these types once per app (Kotlin package
-//! `dev.istmo.menu`, Swift namespace `IstmoMenu`) for every plugin
-//! that uses them.
+//! The crate has no dependencies. The `istmo` feature adds the wire
+//! derives the istmo bus needs; `istmo-build` then generates these
+//! types once per app (Kotlin package `dev.istmo.menu`, Swift namespace
+//! `IstmoMenu`) for every plugin that uses them.
 
 #![doc(html_root_url = "https://docs.rs/istmo-menu")]
-
-use istmo_core::NativeHandleId;
-use istmo_macros::message;
 
 mod builder;
 mod diff;
 mod error;
 mod label;
 mod menu;
+mod shortcut;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "`pub(crate)` marks crate-internal items; plain `pub` in private modules trips `unreachable_pub`"
@@ -31,10 +30,11 @@ pub use diff::MenuDiff;
 pub use error::MenuError;
 pub use label::Label;
 pub use menu::{Activation, ActivationEffect, Menu};
+pub use shortcut::ShortcutParseError;
 pub use validate::{MAX_DEPTH, MAX_LABEL_BYTES, MAX_NODES};
 
 /// Identifier of a menu item, chosen by the app. Unique within a menu.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemId {
     pub value: u32,
@@ -48,7 +48,7 @@ impl From<u32> for ItemId {
 
 /// Identifier of a group of radio items: selecting one clears the
 /// others of the same group.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RadioGroupId {
     pub value: u32,
@@ -61,7 +61,7 @@ impl From<u32> for RadioGroupId {
 }
 
 /// One entry of a menu.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuNode {
     pub id: ItemId,
@@ -86,7 +86,7 @@ pub struct MenuNode {
 }
 
 /// What a [`MenuNode`] is.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ItemKind {
@@ -102,7 +102,7 @@ pub enum ItemKind {
 }
 
 /// A check item's state and behaviour.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckItem {
     pub state: CheckState,
@@ -112,7 +112,7 @@ pub struct CheckItem {
 }
 
 /// State of a check item.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CheckState {
@@ -120,6 +120,12 @@ pub enum CheckState {
     On,
     /// Neither: some of what the item stands for is on.
     Mixed,
+}
+
+impl From<bool> for CheckState {
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
 }
 
 impl CheckState {
@@ -135,7 +141,7 @@ impl CheckState {
 }
 
 /// A radio item's group and state.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RadioItem {
     pub group: RadioGroupId,
@@ -146,7 +152,7 @@ pub struct RadioItem {
 }
 
 /// A key combination shown next to an item.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Shortcut {
     pub modifiers: Modifiers,
@@ -157,7 +163,7 @@ pub struct Shortcut {
 }
 
 /// Modifier keys of a [`Shortcut`], as bits.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
     pub bits: u8,
@@ -193,7 +199,7 @@ impl std::ops::BitOr for Modifiers {
 }
 
 /// One change to one item.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemPatch {
     pub id: ItemId,
@@ -201,7 +207,7 @@ pub struct ItemPatch {
 }
 
 /// A property of an item that can change without rebuilding the menu.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ItemChange {
@@ -220,7 +226,7 @@ pub enum ItemChange {
 }
 
 /// One encoding of a picture.
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImageData {
@@ -247,7 +253,7 @@ impl std::fmt::Debug for ImageData {
 
 /// A picture in one or more representations (an SVG, PNGs of several
 /// sizes, a platform name with a raster fallback).
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IconImage {
     pub reps: Vec<ImageData>,
@@ -283,16 +289,57 @@ impl IconImage {
 
 /// An icon, given inline or by the handle of an icon registered with
 /// the plugin (decoded once, cheap to reuse).
-#[message(crate = "::istmo_core")]
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IconRef {
     Inline(IconImage),
-    Registered(NativeHandleId),
+    Registered(IconHandle),
 }
 
 impl From<IconImage> for IconRef {
     fn from(image: IconImage) -> Self {
         Self::Inline(image)
+    }
+}
+
+impl From<IconHandle> for IconRef {
+    fn from(handle: IconHandle) -> Self {
+        Self::Registered(handle)
+    }
+}
+
+/// The handle of an icon registered with a plugin. On the istmo bus it
+/// is the plugin's native handle id; it encodes the same way.
+#[cfg_attr(feature = "istmo", istmo_macros::message(crate = "::istmo_core"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IconHandle {
+    pub value: u64,
+}
+
+impl From<u64> for IconHandle {
+    fn from(value: u64) -> Self {
+        Self { value }
+    }
+}
+
+#[cfg(feature = "istmo")]
+impl From<istmo_core::NativeHandleId> for IconHandle {
+    fn from(id: istmo_core::NativeHandleId) -> Self {
+        Self { value: id.get() }
+    }
+}
+
+#[cfg(feature = "istmo")]
+impl From<IconHandle> for istmo_core::NativeHandleId {
+    fn from(handle: IconHandle) -> Self {
+        Self::new(handle.value)
+    }
+}
+
+#[cfg(feature = "istmo")]
+impl From<istmo_core::NativeHandleId> for IconRef {
+    fn from(id: istmo_core::NativeHandleId) -> Self {
+        Self::Registered(id.into())
     }
 }

@@ -124,7 +124,7 @@ fn manual_items_leave_the_state_to_the_app() {
         .unwrap();
     let activation = menu.activate(id(1)).unwrap();
     assert_eq!(activation.effect, ActivationEffect::None);
-    assert!(activation.patches.is_empty());
+    assert_eq!(activation.patches, Vec::new());
 }
 
 #[test]

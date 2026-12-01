@@ -2,13 +2,12 @@
 
 use std::sync::Weak;
 
-use istmo_core::NativeHandleId;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::host::{Shared, TrayState};
-use crate::{Anchor, Orientation, Pointer, PrimaryAction, Rect, ScrollDelta, TrayEvent};
+use crate::engine::{Hit, Key, Shared, TrayState};
+use crate::{Anchor, Event, Orientation, Pointer, PrimaryAction, Rect, ScrollDelta};
 
 /// Pixmap sizes offered: the panel picks the one that fits.
 const SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
@@ -18,11 +17,11 @@ type Pixmap = (i32, i32, Vec<u8>);
 
 pub(super) struct Item {
     shared: Weak<Shared>,
-    tray: NativeHandleId,
+    tray: Key,
 }
 
 impl Item {
-    pub(super) const fn new(shared: Weak<Shared>, tray: NativeHandleId) -> Self {
+    pub(super) const fn new(shared: Weak<Shared>, tray: Key) -> Self {
         Self { shared, tray }
     }
 
@@ -33,7 +32,7 @@ impl Item {
             .unwrap_or_default()
     }
 
-    fn emit(&self, event: TrayEvent) {
+    fn emit(&self, event: &Event<Hit>) {
         if let Some(shared) = self.shared.upgrade() {
             shared.emit(self.tray, event);
         }
@@ -206,12 +205,12 @@ impl Item {
         // With `ShowMenu` the host opens the menu; an `Activate` from a
         // host that ignores `ItemIsMenu` is not the app's business.
         if primary == PrimaryAction::Activate {
-            self.emit(TrayEvent::Activate(Self::pointer(x, y)));
+            self.emit(&Event::Click(Self::pointer(x, y)));
         }
     }
 
     fn secondary_activate(&self, x: i32, y: i32) {
-        self.emit(TrayEvent::SecondaryActivate(Self::pointer(x, y)));
+        self.emit(&Event::SecondaryClick(Self::pointer(x, y)));
     }
 
     // The host shows the exported menu itself.
@@ -224,7 +223,7 @@ impl Item {
         } else {
             Orientation::Vertical
         };
-        self.emit(TrayEvent::Scroll(ScrollDelta { delta, orientation }));
+        self.emit(&Event::Scroll(ScrollDelta { delta, orientation }));
     }
 
     #[zbus(signal)]
