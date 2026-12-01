@@ -27,7 +27,7 @@ public enum LiveTimer {
             func encode() throws -> Data {
                 let codecs = DemoCodecsImpl()
                 var out = Data()
-                codecs.writeTimerState(&out, TimerState(elapsed_seconds: elapsedSeconds, label: label))
+                codecs.writeTimerState(&out, Demo.TimerState(elapsed_seconds: elapsedSeconds, label: label))
                 return out
             }
         }
@@ -50,7 +50,7 @@ public enum LiveTimer {
         func encode() throws -> Data {
             let codecs = DemoCodecsImpl()
             var out = Data()
-            codecs.writeTimerAttributes(&out, TimerAttributes(title: title, target_seconds: targetSeconds))
+            codecs.writeTimerAttributes(&out, Demo.TimerAttributes(title: title, target_seconds: targetSeconds))
             return out
         }
     }
