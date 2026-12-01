@@ -171,6 +171,16 @@ impl Attachment {
         windows.retain(|(known, _)| *known != id);
         !windows.is_empty()
     }
+
+    /// Let go without touching the display: stop the pump and leak the
+    /// connection, its queue and the pump thread. For a display that may
+    /// already be gone (the app closes it when its event loop ends, before
+    /// the publisher drops); a sync, a flush or even dropping the queue
+    /// would touch freed memory then. The process is ending anyway.
+    pub(super) fn abandon(self) {
+        self.stop.store(true, Ordering::Release);
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for Attachment {

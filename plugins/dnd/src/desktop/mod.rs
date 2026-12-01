@@ -168,9 +168,23 @@ pub struct DndPublisher {
     windows: Mutex<HashMap<u64, NativeWindow>>,
 }
 
+impl Drop for DndPublisher {
+    fn drop(&mut self) {
+        // Still attached here means nobody detached the window before the
+        // app ended; its display is likely closed already (winit closes it
+        // with the event loop), so the attachments go without a word.
+        #[cfg(target_os = "linux")]
+        for (_, attachment) in lock(&self.wayland).drain() {
+            attachment.abandon();
+        }
+    }
+}
+
 impl DndPublisher {
     /// Register the desktop host on `runtime` and return the publisher.
-    /// Keep the `Arc`: dropping it detaches every window.
+    /// Keep the `Arc`: dropping it abandons every window still attached
+    /// (see [`Self::detach`]): detach windows while their display is alive
+    /// to release them cleanly.
     #[must_use]
     pub fn install(runtime: &Arc<Runtime>) -> Arc<Self> {
         let host = crate::DesktopDragAndDrop::default();
@@ -229,7 +243,10 @@ impl DndPublisher {
     }
 
     /// Detach one window; the last window of a display closes its
-    /// connection.
+    /// connection. Call it while the display is still open (on unregister
+    /// or window close): the publisher cannot tell a closed display from
+    /// an open one, so windows left attached when it drops are abandoned.
+    /// Wayland only needs it; other platforms just forget the window.
     pub fn detach(&self, id: WindowId) {
         #[cfg(target_os = "linux")]
         lock(&self.wayland).retain(|_, attachment| attachment.remove_window(id.0));

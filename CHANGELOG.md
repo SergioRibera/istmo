@@ -303,6 +303,14 @@
   CPU screenshots) accepts it and `DxgiMandatory` next to
   `ShmTransport`.
 
+### Fixed
+
+- `istmo-dnd`: a `DndPublisher` dropped while Wayland windows are still
+  attached no longer crashes the app on exit. Those windows are
+  abandoned without touching their display, which the app has usually
+  closed by then (winit closes it with the event loop); detaching a
+  window on unregister still releases it cleanly.
+
 ### Changed (breaking)
 
 - The `istmo:plugins` blocks of `Info.plist` and the entitlements are
