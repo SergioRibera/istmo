@@ -13,8 +13,10 @@ use crate::engine::ItemIcons;
 
 /// First id of the entries no action names (separators, headers,
 /// submenus): numbered by position, so a menu rebuilt with the same
-/// shape keeps their ids and diffs to property changes.
-const UNKEYED: u32 = 1 << 31;
+/// shape keeps their ids and diffs to property changes. Every id stays
+/// below `i32::MAX`: dbusmenu ids are `i32` (the app's id + 1), and an id
+/// that does not fit is left out of the exported menu.
+const UNKEYED: u32 = 1 << 30;
 
 /// The item ids of one tray's actions. An action keeps its id while it
 /// stays in the menu.
@@ -238,6 +240,12 @@ mod tests {
         assert_ne!(group(4), group(7));
         assert_eq!(ids.action(nodes[1].id), Some(&Act::Open));
         assert_eq!(lowered.used.len(), 7);
+        // Every id survives the trip to a dbusmenu `i32` id (+1 for the root).
+        assert!(
+            nodes
+                .iter()
+                .all(|node| i32::try_from(node.id.value).is_ok_and(|id| id < i32::MAX))
+        );
     }
 
     #[test]
