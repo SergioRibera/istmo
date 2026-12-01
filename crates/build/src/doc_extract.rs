@@ -208,21 +208,9 @@ fn lower_enum(e: &ItemEnum) -> Result<PluginTypeDoc, ExtractError> {
 }
 
 fn has_message_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(is_message_attr)
-}
-
-fn is_message_attr(attr: &Attribute) -> bool {
-    let segs: Vec<String> = attr
-        .path()
-        .segments
+    attrs
         .iter()
-        .map(|s| s.ident.to_string())
-        .collect();
-    match segs.as_slice() {
-        [only] => only == "message",
-        [ns, name] => (ns == "istmo" || ns == "istmo_macros") && name == "message",
-        _ => false,
-    }
+        .any(|attr| crate::extract::is_istmo_attr(attr, "message"))
 }
 
 fn collect_docs(attrs: &[Attribute]) -> String {

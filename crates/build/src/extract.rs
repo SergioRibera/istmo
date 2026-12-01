@@ -189,7 +189,10 @@ fn lower_contract(
     trait_name: &str,
     dirs: &ModuleDirs,
 ) -> Result<Contract, ExtractError> {
-    let (trait_def, attr_args) = find_plugin_trait(&file.items, trait_name)?
+    // The trait may sit in a module of its own (`istmo-tray`'s `plugin`).
+    let mut items = Vec::new();
+    flatten(file.items.clone(), dirs, &mut items)?;
+    let (trait_def, attr_args) = find_plugin_trait(&items, trait_name)?
         .ok_or_else(|| ExtractError::TraitNotFound(trait_name.to_owned()))?;
     let plugin_id = attr_args.plugin_id.ok_or_else(|| {
         ExtractError::Unsupported("plugin attribute missing `name = \"…\"`".into())
@@ -552,29 +555,28 @@ fn module_file(m: &ItemMod, dirs: &ModuleDirs) -> Option<(PathBuf, ModuleDirs)> 
 /// # Errors
 /// [`ExtractError`] when a file cannot be read or parsed.
 pub(crate) fn crate_items(path: &Path) -> Result<Vec<Item>, ExtractError> {
-    fn flatten(
-        items: Vec<Item>,
-        dirs: &ModuleDirs,
-        out: &mut Vec<Item>,
-    ) -> Result<(), ExtractError> {
-        for item in items {
-            let Item::Mod(m) = item else {
-                out.push(item);
-                continue;
-            };
-            if let Some((_, inner)) = m.content {
-                flatten(inner, &dirs.inline(&ident(&m.ident)), out)?;
-            } else if let Some((file_path, child)) = module_file(&m, dirs) {
-                let file = syn::parse_file(&fs::read_to_string(&file_path)?)?;
-                flatten(file.items, &child, out)?;
-            }
-        }
-        Ok(())
-    }
     let file = syn::parse_file(&fs::read_to_string(path)?)?;
     let mut out = Vec::new();
     flatten(file.items, &ModuleDirs::of_file(path, false), &mut out)?;
     Ok(out)
+}
+
+/// `items` and the items of the modules they declare (inline or in
+/// their own files), modules flattened away, in source order.
+fn flatten(items: Vec<Item>, dirs: &ModuleDirs, out: &mut Vec<Item>) -> Result<(), ExtractError> {
+    for item in items {
+        let Item::Mod(m) = item else {
+            out.push(item);
+            continue;
+        };
+        if let Some((_, inner)) = m.content {
+            flatten(inner, &dirs.inline(&ident(&m.ident)), out)?;
+        } else if let Some((file_path, child)) = module_file(&m, dirs) {
+            let file = syn::parse_file(&fs::read_to_string(&file_path)?)?;
+            flatten(file.items, &child, out)?;
+        }
+    }
+    Ok(())
 }
 
 fn path_attr(attrs: &[Attribute]) -> Option<String> {
@@ -661,13 +663,26 @@ fn lower_enum(e: &ItemEnum) -> Result<EnumDef, ExtractError> {
     })
 }
 
-fn is_istmo_attr(attr: &Attribute, tail: &str) -> bool {
-    let segs: Vec<String> = attr
-        .path()
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect();
+/// Whether `attr` is `#[<tail>]` / `#[istmo::<tail>]`, directly or as
+/// one of the attributes of a `#[cfg_attr(<predicate>, …)]` (crates that
+/// make the istmo derives optional behind a feature). The predicate is
+/// not evaluated: the contract describes the crate with the feature on.
+pub(crate) fn is_istmo_attr(attr: &Attribute, tail: &str) -> bool {
+    if attr.path().is_ident("cfg_attr") {
+        return attr
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|metas| {
+                metas
+                    .iter()
+                    .skip(1)
+                    .any(|meta| is_istmo_path(meta.path(), tail))
+            });
+    }
+    is_istmo_path(attr.path(), tail)
+}
+
+fn is_istmo_path(path: &syn::Path, tail: &str) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
     match segs.as_slice() {
         [only] => only == tail,
         [ns, name] => (ns == "istmo" || ns == "istmo_macros") && name == tail,
