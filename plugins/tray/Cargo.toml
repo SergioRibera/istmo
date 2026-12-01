@@ -1,6 +1,6 @@
 [package]
 name = "istmo-tray"
-version = "0.1.1-alpha.7"
+version = "0.1.1-alpha.8"
 description = "Tray icons with typed menus for Linux (StatusNotifierItem), Windows and macOS, and the favicon on the web: animated icons, live menu updates, no GTK."
 edition.workspace = true
 rust-version.workspace = true

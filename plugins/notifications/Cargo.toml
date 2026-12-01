@@ -1,6 +1,6 @@
 [package]
 name = "istmo-notifications"
-version = "0.1.1-alpha.7"
+version = "0.1.1-alpha.8"
 description = "Local notifications for the istmo framework on Android, iOS, macOS, Windows, Linux and the web: live progress updates, actions and inline replies, conversations, scheduling, with simulations where a platform lacks a feature."
 edition.workspace = true
 rust-version.workspace = true

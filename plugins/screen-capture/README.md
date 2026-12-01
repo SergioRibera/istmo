@@ -45,7 +45,7 @@ implemented yet; its host answers
 
 ```toml
 [dependencies]
-istmo-screen-capture = "0.1.1-alpha.7"
+istmo-screen-capture = "0.1.1-alpha.8"
 ```
 
 The default features build every Linux backend except KMS, every

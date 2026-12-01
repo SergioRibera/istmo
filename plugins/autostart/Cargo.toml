@@ -1,6 +1,6 @@
 [package]
 name = "istmo-autostart"
-version = "0.1.1-alpha.7"
+version = "0.1.1-alpha.8"
 description = "Start the app at login for the istmo framework: SMAppService / LaunchAgent on macOS, StartupTask / Run key on Windows, XDG autostart and the Background portal on Linux, and whether this launch was a login start."
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "istmo-media"
-version = "0.1.1-alpha.7"
+version = "0.1.1-alpha.8"
 description = "Message types shared by the istmo media plugins (camera, screen capture), generated once per app in Kotlin and Swift."
 edition.workspace = true
 rust-version.workspace = true
