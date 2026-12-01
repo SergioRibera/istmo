@@ -224,7 +224,7 @@ fn compositor_windows_are_listed_on_headless_sway() {
             "{backend}: {listed:?}"
         );
         let err = block(live.client.screenshot_cpu(
-            ScreenshotRequest::of(SourceSelector::Id(listed.id.clone())).backend(fixed(backend)),
+            ScreenshotRequest::of(SourceSelector::Id(listed.id)).backend(fixed(backend)),
             PixelLayout::default(),
         ))
         .expect_err("a listed-only window");
