@@ -149,17 +149,6 @@ encoder.
 | `Rgba8` | — | 32-bit RGBA. |
 | `Jpeg` | `u8` | Encoded JPEG. The payload is the hardware encoder's quality knob (`0..=100`); 70 is a typical sweet spot. Still-only on Android and iOS: opening a stream with it reports [`CameraError::FormatUnsupported`]. |
 
-### `AccessStatus`
-
-Current camera-access authorisation state.
-
-| Variant | Payload | Description |
-| ------- | ------- | ----------- |
-| `Granted` | — | — |
-| `Denied` | — | — |
-| `NotDetermined` | — | User has not been asked yet. Call [`CameraClient::request_access`] to prompt. |
-| `Restricted` | — | Parental controls / MDM / enterprise policy forbids access. A permission prompt will not help. |
-
 ### `SessionConfig`
 
 What the caller wants from a session.
