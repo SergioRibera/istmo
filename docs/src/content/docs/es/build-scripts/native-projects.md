@@ -110,7 +110,7 @@ pluginManagement {
         gradlePluginPortal()
     }
     plugins {
-        id("io.github.sergioribera.istmo") version "0.1.1-alpha.8" // la misma que los crates de istmo
+        id("io.github.sergioribera.istmo") version "0.1.1-alpha.9" // la misma que los crates de istmo
     }
 }
 ```

@@ -31,7 +31,7 @@ checked by the app's `build.rs`.
 
 ```toml
 [dependencies]
-istmo-camera = "0.1.1-alpha.8"
+istmo-camera = "0.1.1-alpha.9"
 ```
 
 Add the plugin to your runtime:
@@ -206,7 +206,7 @@ Pure-Rust host behind the `desktop` feature:
 
 ```toml
 [dependencies]
-istmo-camera = { version = "0.1.1-alpha.8", features = ["desktop"] }
+istmo-camera = { version = "0.1.1-alpha.9", features = ["desktop"] }
 ```
 
 Backed by [`nokhwa`](https://docs.rs/nokhwa) — V4L2 on Linux,
@@ -236,7 +236,7 @@ return `CameraError::FormatUnsupported`.
 
 ```toml
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-istmo-camera = { version = "0.1.1-alpha.8", features = ["web"] }
+istmo-camera = { version = "0.1.1-alpha.9", features = ["web"] }
 ```
 
 ## Native layer

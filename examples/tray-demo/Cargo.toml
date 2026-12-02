@@ -1,6 +1,6 @@
 [package]
 name = "tray-demo"
-version = "0.1.1-alpha.8"
+version = "0.1.1-alpha.9"
 description = "istmo tray demo: a tray-only desktop app with a live menu, an animated icon and icons swapped at run time."
 publish = false
 edition.workspace = true
