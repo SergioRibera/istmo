@@ -34,7 +34,7 @@ use windows::Foundation::{TypedEventHandler, Uri};
 use windows::Storage::Streams::RandomAccessStreamReference;
 use windows::Storage::{IStorageItem, NameCollisionOption, StorageFile, StorageFolder};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, IDataTransferManagerInterop, RemoveWindowSubclass, SetWindowSubclass,
 };
@@ -281,10 +281,19 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// `WinRT` calls need the MTA. `RoInitialize` would make the calling
+/// thread (the UI thread) an MTA thread, and a later `OleInitialize` on it
+/// (winit's drag and drop) fails with `RPC_E_CHANGED_MODE`; the process's
+/// implicit MTA serves threads without an apartment and leaves it alone.
 fn ensure_winrt() {
-    // SAFETY: RoInitialize is idempotent per thread; RPC_E_CHANGED_MODE
-    // (thread already initialised as STA) is fine — WinRT still works.
-    drop(unsafe { RoInitialize(RO_INIT_MULTITHREADED) });
+    static MTA: std::sync::Once = std::sync::Once::new();
+    MTA.call_once(|| {
+        // SAFETY: takes no pointers; the cookie is never released, so the
+        // implicit MTA lives as long as the process.
+        if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+            tracing::debug!(%err, "no implicit MTA");
+        }
+    });
 }
 
 // By value so it plugs straight into `map_err`.
