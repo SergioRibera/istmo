@@ -38,7 +38,7 @@ windows = { version = "0.62", features = [
     "ApplicationModel",
     "ApplicationModel_Activation",
     "Foundation",
-    "Win32_System_WinRT",
+    "Win32_System_Com",
 ] }
 # Unpackaged: the `Run` and `StartupApproved\Run` values, without unsafe.
 windows-registry = "0.6"

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ::windows::ApplicationModel::Activation::ActivationKind;
 use ::windows::ApplicationModel::{AppInstance, Package, StartupTask, StartupTaskState};
-use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use ::windows::Win32::System::Com::CoIncrementMTAUsage;
 use ::windows::core::{HRESULT, HSTRING};
 use istmo_core::Runtime;
 use windows_registry::{CURRENT_USER, Key};
@@ -188,13 +188,24 @@ pub(crate) fn publish_launch(
     crate::launch::publish(runtime, reason);
 }
 
-/// `WinRT` calls need an apartment on the calling thread.
-#[expect(unsafe_code, reason = "RoInitialize is an unsafe extern function")]
+/// `WinRT` calls need the MTA. Joining it with `RoInitialize` would make
+/// the calling thread (the UI thread, before any window exists) an MTA
+/// thread, and the window's `OleInitialize` then fails with
+/// `RPC_E_CHANGED_MODE`. The process's implicit MTA serves every thread
+/// without an apartment and leaves the calling thread's alone.
+#[expect(
+    unsafe_code,
+    reason = "CoIncrementMTAUsage is an unsafe extern function"
+)]
 fn init_winrt() {
-    // SAFETY: RoInitialize takes no pointers and may be called on any
-    // thread any number of times; RPC_E_CHANGED_MODE (the thread is
-    // already an STA) leaves the existing apartment, which works too.
-    drop(unsafe { RoInitialize(RO_INIT_MULTITHREADED) });
+    static MTA: std::sync::Once = std::sync::Once::new();
+    MTA.call_once(|| {
+        // SAFETY: takes no pointers; the cookie is never released, so the
+        // implicit MTA lives as long as the process.
+        if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+            tracing::debug!(target: "istmo.autostart", %err, "no implicit MTA");
+        }
+    });
 }
 
 fn startup_task(config: &AutostartConfig) -> Result<StartupTask, AutostartError> {
