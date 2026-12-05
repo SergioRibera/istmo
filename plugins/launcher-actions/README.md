@@ -25,7 +25,7 @@ Anything a platform does not do answers `LauncherError::Unsupported`;
 
 ```toml
 [dependencies]
-istmo-launcher-actions = "0.1.1-alpha.9"
+istmo-launcher-actions = "0.1.1-alpha.10"
 ```
 
 ## Usage

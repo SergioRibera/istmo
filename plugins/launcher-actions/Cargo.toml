@@ -1,6 +1,6 @@
 [package]
 name = "istmo-launcher-actions"
-version = "0.1.1-alpha.9"
+version = "0.1.1-alpha.10"
 description = "The app icon for the istmo framework: launcher shortcuts and quick actions, Jump List tasks, the Dock menu, badges, progress, attention and recent documents. Actions come back as deep links."
 edition.workspace = true
 rust-version.workspace = true

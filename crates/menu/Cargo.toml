@@ -1,6 +1,6 @@
 [package]
 name = "istmo-menu"
-version = "0.1.1-alpha.9"
+version = "0.1.1-alpha.10"
 description = "Menu model for tray and app menus: items, check and radio state, patches, validation and diffing. Standalone; istmo bus support behind a feature."
 edition.workspace = true
 rust-version.workspace = true

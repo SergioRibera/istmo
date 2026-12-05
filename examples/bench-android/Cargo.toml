@@ -1,6 +1,6 @@
 [package]
 name = "bench-android"
-version = "0.1.1-alpha.9"
+version = "0.1.1-alpha.10"
 description = "On-device istmo latency benchmark: Rust <-> Kotlin crossings, streams, frame sinks and thread hand-offs."
 publish = false
 edition.workspace = true

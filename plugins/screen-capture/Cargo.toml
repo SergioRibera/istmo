@@ -1,6 +1,6 @@
 [package]
 name = "istmo-screen-capture"
-version = "0.1.1-alpha.9"
+version = "0.1.1-alpha.10"
 description = "Cross-platform screen capture plugin for the istmo framework: screenshots and live streams of monitors, windows and regions with an honest capability report and zero-copy frame sinks."
 edition.workspace = true
 rust-version.workspace = true

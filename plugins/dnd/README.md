@@ -21,7 +21,7 @@ landed. While a drag hovers, a `DragState` tells you so you can show it.
 ```toml
 # Cargo.toml
 [dependencies]
-istmo-dnd = "0.1.1-alpha.9"
+istmo-dnd = "0.1.1-alpha.10"
 ```
 
 ```rust

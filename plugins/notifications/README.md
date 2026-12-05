@@ -89,7 +89,7 @@ notification taps for free.
 
 ```toml
 [dependencies]
-istmo-notifications = "0.1.1-alpha.9"
+istmo-notifications = "0.1.1-alpha.10"
 ```
 
 Register the host for the platform: `NotificationsHost::new(DesktopNotifications::default())`
