@@ -204,13 +204,26 @@ pub fn emit_shared_types(group: &str, kotlin_package: &str) {
 /// otherwise lose types its contract needs.
 #[must_use]
 pub fn collect_dep_shared_types() -> Vec<SharedTypes> {
-    collect_env_payloads(SHARED_TYPES_KEY)
-        .into_iter()
-        .map(|(var, payload)| {
-            deserialize_shared_types(&payload)
-                .unwrap_or_else(|err| panic!("istmo: cannot read {var}: {err}"))
-        })
-        .collect()
+    shared_types_from(collect_env_payloads(SHARED_TYPES_KEY))
+}
+
+/// Decodes `(variable, payload)` pairs into groups. A group equal to one
+/// already read is the same crate seen under a second name (Nix's
+/// `buildRustCrate` also exports `DEP_<LINKS>_<VERSION>_<KEY>`), so it is
+/// kept once.
+fn shared_types_from<I>(vars: I) -> Vec<SharedTypes>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut groups: Vec<SharedTypes> = Vec::new();
+    for (var, payload) in vars {
+        let group = deserialize_shared_types(&payload)
+            .unwrap_or_else(|err| panic!("istmo: cannot read {var}: {err}"));
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 /// Hands `contracts` over to dependent build scripts as
@@ -562,5 +575,28 @@ mod tests {
         let lower = "48454c4c4f";
         assert_eq!(hex_decode(upper).unwrap(), b"HELLO");
         assert_eq!(hex_decode(lower).unwrap(), b"HELLO");
+    }
+
+    #[test]
+    fn shared_types_under_a_second_name_are_read_once() {
+        let media = SharedTypes {
+            group: "IstmoMedia".to_owned(),
+            kotlin_package: "dev.istmo.media".to_owned(),
+            types: vec![],
+        };
+        let other = SharedTypes {
+            group: "IstmoMenu".to_owned(),
+            ..media.clone()
+        };
+        let hex = |group: &SharedTypes| serialize_shared_types(group).expect("serialize");
+        let groups = shared_types_from([
+            ("DEP_ISTMO_MEDIA_ISTMO_SHARED_TYPES".to_owned(), hex(&media)),
+            (
+                "DEP_ISTMO_MEDIA_0_1_1_ALPHA_9_ISTMO_SHARED_TYPES".to_owned(),
+                hex(&media),
+            ),
+            ("DEP_ISTMO_MENU_ISTMO_SHARED_TYPES".to_owned(), hex(&other)),
+        ]);
+        assert_eq!(groups, [media, other]);
     }
 }
