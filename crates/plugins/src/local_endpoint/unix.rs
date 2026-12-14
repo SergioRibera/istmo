@@ -27,7 +27,7 @@ mod dir;
 
 use self::dir::EndpointDir;
 use super::client::CONNECT_BACKOFF;
-use super::server::{Account, Core, POLL};
+use super::server::{Applicant, Core, POLL};
 use super::wire::{self, Connection, Readiness};
 use super::{AccessPolicy, EndpointError, EndpointName, GroupId, PeerCredentials, UserId};
 /// How often the loop checks that its files are still on disk.
@@ -863,7 +863,7 @@ fn admit(stream: UnixStream, core: &Arc<Core>) {
             return;
         }
     };
-    let Ok(ticket) = core.admit(Account::User(UserId::from_uid(uid))) else {
+    let Ok(ticket) = core.admit(&Applicant::Verified(UserId::from_uid(uid))) else {
         if core.warn.allow() {
             tracing::warn!(target: "istmo.endpoint", uid, "at capacity; turned a connection away");
         }
@@ -1490,6 +1490,41 @@ mod tests {
         }
         assert_eq!(client::request(&location, &limits, b"ok").unwrap(), b"ok");
         drop(server);
+    }
+
+    #[test]
+    fn silent_connections_give_their_slot_back_after_the_header_budget() {
+        let dir = ScratchDir::new("silent", 0o700);
+        let location = dir.location(&AccessPolicy::AnyUser);
+        let Claim::Owner(endpoint) = claim(location.clone()).unwrap() else {
+            panic!("first claim must win");
+        };
+        let limits = Limits {
+            max_clients: 2,
+            reserved_clients: 0,
+            header_budget: Duration::from_millis(100),
+            ..Limits::default()
+        };
+        let core = echo_core(limits, euid_user());
+        let _server = Server::spawn(endpoint, Arc::clone(&core)).unwrap();
+        // Take every slot and say nothing.
+        let silent: Vec<_> = (0..2)
+            .map(|_| connect_path(location.socket_path(), client::connect_window()).unwrap())
+            .collect();
+        let started = Instant::now();
+        assert_eq!(client::request(&location, &limits, b"hi").unwrap(), b"hi");
+        assert!(
+            started.elapsed() < limits.request_budget,
+            "waited {:?} for a slot",
+            started.elapsed()
+        );
+        for mut stream in silent {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut buf = [0_u8; 1];
+            assert_eq!(stream.read(&mut buf).unwrap(), 0, "closed by the server");
+        }
     }
 
     #[test]

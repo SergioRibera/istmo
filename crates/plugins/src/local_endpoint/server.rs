@@ -88,13 +88,29 @@ where
     }
 }
 
-/// Whom a connection is charged to before its full credentials are
-/// known.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Account {
-    User(UserId),
-    /// The OS could not say (Windows: the client process could not be
-    /// opened). All such connections share one budget.
+/// Who a new connection is, as far as the accept thread can tell before
+/// anything is read from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Applicant {
+    /// The kernel's account of the connection (Unix `SO_PEERCRED` /
+    /// `getpeereid`), which the client cannot change afterwards.
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "Windows reads the client process first")
+    )]
+    Verified(UserId),
+    /// The user of the client process and whether its token is an
+    /// administrator's (Windows, read through the client's pid). Only a
+    /// claim until the client's own token confirms it: it never exempts
+    /// the connection from the per-user cap, and a reserved slot it got
+    /// is given back (or the connection refused) if the token disagrees.
+    #[cfg_attr(
+        all(unix, not(test)),
+        expect(dead_code, reason = "Unix always knows the peer's uid")
+    )]
+    Claimed { user: UserId, admin: bool },
+    /// Nobody could be named (Windows: the client process could not be
+    /// opened). All such connections share one per-user budget.
     #[cfg_attr(
         all(unix, not(test)),
         expect(dead_code, reason = "Unix always knows the peer's uid")
@@ -102,19 +118,68 @@ pub(super) enum Account {
     Unknown,
 }
 
+/// The per-user budget a connection is charged to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Account {
+    User(UserId),
+    Unknown,
+}
+
+/// What a connection may use of the server's budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    /// May take the slots reserved for the system account,
+    /// administrators and the server's own user.
+    privileged: bool,
+    /// Not bounded by the per-user cap: only a verified privileged
+    /// account.
+    exempt: bool,
+}
+
 /// The connection budgets of one server.
 struct Caps {
     limits: Limits,
-    /// The server's own user: bounded by the global caps only.
+    /// The server's own user: privileged, like the system account.
     server: UserId,
     state: Mutex<CapsState>,
 }
 
 #[derive(Default)]
 struct CapsState {
-    handlers: usize,
-    subscribers: usize,
+    handlers: Pool,
+    subscribers: Pool,
     per_account: HashMap<Account, usize>,
+}
+
+/// Slots of one kind (handlers or subscribers) in use.
+#[derive(Default)]
+struct Pool {
+    held: usize,
+    /// Of those, held by connections that are not privileged.
+    ordinary: usize,
+}
+
+impl Pool {
+    /// Whether a connection of `privileged` standing fits in a pool of
+    /// `max` slots of which `reserved` are kept for privileged ones.
+    const fn has_room(&self, max: usize, reserved: usize, privileged: bool) -> bool {
+        let ordinary_max = max.saturating_sub(reserved);
+        self.held < max && (privileged || self.ordinary < ordinary_max)
+    }
+
+    const fn take(&mut self, privileged: bool) {
+        self.held += 1;
+        if !privileged {
+            self.ordinary += 1;
+        }
+    }
+
+    const fn give_back(&mut self, privileged: bool) {
+        self.held -= 1;
+        if !privileged {
+            self.ordinary -= 1;
+        }
+    }
 }
 
 impl CapsState {
@@ -129,14 +194,60 @@ impl CapsState {
 }
 
 impl Caps {
-    /// Accounts the per-user cap does not apply to: the system account
-    /// and the server's own user, who could stop the server anyway.
-    fn is_exempt(&self, account: &Account) -> bool {
-        matches!(account, Account::User(user) if user.is_system() || *user == self.server)
+    fn is_privileged(&self, user: &UserId) -> bool {
+        user.is_system() || *user == self.server
     }
 
-    fn charge(&self, state: &mut CapsState, account: &Account) -> bool {
-        if self.is_exempt(account) {
+    /// Budget key and standing of an applicant.
+    fn assess(&self, applicant: &Applicant) -> (Account, Standing) {
+        match applicant {
+            Applicant::Verified(user) => {
+                let privileged = self.is_privileged(user);
+                (
+                    Account::User(user.clone()),
+                    Standing {
+                        privileged,
+                        exempt: privileged,
+                    },
+                )
+            }
+            Applicant::Claimed { user, admin } => (
+                Account::User(user.clone()),
+                Standing {
+                    privileged: *admin || self.is_privileged(user),
+                    exempt: false,
+                },
+            ),
+            Applicant::Unknown => (
+                Account::Unknown,
+                Standing {
+                    privileged: false,
+                    exempt: false,
+                },
+            ),
+        }
+    }
+
+    /// Slots of a pool kept for privileged connections: at most all but
+    /// one, so an ordinary user can always get in when nobody else is.
+    fn reserved(&self, max: usize) -> usize {
+        self.limits.reserved_clients.min(max.saturating_sub(1))
+    }
+
+    fn pool_room(&self, state: &CapsState, role: Role, privileged: bool) -> bool {
+        let (pool, max) = state.pool_of(role, &self.limits);
+        pool.has_room(max, self.reserved(max), privileged)
+    }
+
+    /// Whether a connection already holding a privileged slot of `role`
+    /// can keep it as an ordinary one.
+    fn ordinary_room(&self, state: &CapsState, role: Role) -> bool {
+        let (pool, max) = state.pool_of(role, &self.limits);
+        pool.ordinary < max.saturating_sub(self.reserved(max))
+    }
+
+    fn charge(&self, state: &mut CapsState, account: &Account, standing: Standing) -> bool {
+        if standing.exempt {
             return true;
         }
         let count = state.per_account.entry(account.clone()).or_default();
@@ -145,6 +256,22 @@ impl Caps {
         }
         *count += 1;
         true
+    }
+}
+
+impl CapsState {
+    const fn pool_of(&self, role: Role, limits: &Limits) -> (&Pool, usize) {
+        match role {
+            Role::Handler => (&self.handlers, limits.max_clients),
+            Role::Subscriber => (&self.subscribers, limits.max_subscribers),
+        }
+    }
+
+    const fn pool(&mut self, role: Role) -> &mut Pool {
+        match role {
+            Role::Handler => &mut self.handlers,
+            Role::Subscriber => &mut self.subscribers,
+        }
     }
 }
 
@@ -160,43 +287,57 @@ enum Role {
 pub(super) struct Ticket {
     caps: Arc<Caps>,
     account: Account,
-    /// Whether `account` was charged (it is not exempt).
-    charged: bool,
+    standing: Standing,
     role: Role,
 }
 
 impl Ticket {
-    /// Charge the connection to the user its credentials name, when that
-    /// is not the account it was admitted under (Windows reads the
-    /// client process before the client's own token). `false`: that
-    /// user is at its cap.
-    fn settle(&mut self, user: &UserId) -> bool {
-        let actual = Account::User(user.clone());
-        if actual == self.account {
+    /// Move the connection to the budgets of the credentials its client
+    /// presented. `false`: they leave no room for it (that user is at
+    /// its cap, or a connection admitted as privileged turned out not to
+    /// be and the ordinary slots are full).
+    fn settle(&mut self, peer: &PeerCredentials) -> bool {
+        let privileged = peer.is_admin() || self.caps.is_privileged(peer.user());
+        let standing = Standing {
+            privileged,
+            exempt: privileged,
+        };
+        let account = Account::User(peer.user().clone());
+        if account == self.account && standing == self.standing {
             return true;
         }
         let mut state = lock(&self.caps.state);
-        if !self.caps.charge(&mut state, &actual) {
+        if self.standing.privileged && !privileged && !self.caps.ordinary_room(&state, self.role) {
             return false;
         }
-        if self.charged {
-            state.release_account(&self.account);
+        let recharge = account != self.account || standing.exempt != self.standing.exempt;
+        if recharge {
+            if !self.caps.charge(&mut state, &account, standing) {
+                return false;
+            }
+            if !self.standing.exempt {
+                state.release_account(&self.account);
+            }
         }
+        let pool = state.pool(self.role);
+        pool.give_back(self.standing.privileged);
+        pool.take(privileged);
         drop(state);
-        self.charged = !self.caps.is_exempt(&actual);
-        self.account = actual;
+        self.account = account;
+        self.standing = standing;
         true
     }
 
-    /// Trade the handler slot for a subscriber slot. `false`: every
-    /// subscriber slot is taken.
+    /// Trade the handler slot for a subscriber slot. `false`: no
+    /// subscriber slot is left for this connection.
     fn become_subscriber(&mut self) -> bool {
         let mut state = lock(&self.caps.state);
-        if state.subscribers >= self.caps.limits.max_subscribers {
+        let privileged = self.standing.privileged;
+        if !self.caps.pool_room(&state, Role::Subscriber, privileged) {
             return false;
         }
-        state.handlers -= 1;
-        state.subscribers += 1;
+        state.handlers.give_back(privileged);
+        state.subscribers.take(privileged);
         drop(state);
         self.role = Role::Subscriber;
         true
@@ -206,11 +347,8 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = lock(&self.caps.state);
-        match self.role {
-            Role::Handler => state.handlers -= 1,
-            Role::Subscriber => state.subscribers -= 1,
-        }
-        if self.charged {
+        state.pool(self.role).give_back(self.standing.privileged);
+        if !self.standing.exempt {
             state.release_account(&self.account);
         }
     }
@@ -597,23 +735,29 @@ impl Core {
         }
     }
 
-    /// Admit a new connection of `account` if the budgets allow: a
-    /// handler slot (global) and a connection of the account (per user).
-    /// Runs on the accept thread: cheap, never blocks.
-    pub(super) fn admit(&self, account: Account) -> Result<Ticket, AtCapacity> {
+    /// Admit a new connection if the budgets allow: a handler slot
+    /// (global, with `reserved_clients` of them kept for the
+    /// system account, administrators and the server's own user) and a
+    /// connection of the applicant's account (per user). Runs on the
+    /// accept thread: cheap, never blocks.
+    pub(super) fn admit(&self, applicant: &Applicant) -> Result<Ticket, AtCapacity> {
+        let (account, standing) = self.caps.assess(applicant);
         let mut state = lock(&self.caps.state);
-        if state.handlers >= self.limits.max_clients {
+        if !self
+            .caps
+            .pool_room(&state, Role::Handler, standing.privileged)
+        {
             return Err(AtCapacity);
         }
-        if !self.caps.charge(&mut state, &account) {
+        if !self.caps.charge(&mut state, &account, standing) {
             return Err(AtCapacity);
         }
-        state.handlers += 1;
+        state.handlers.take(standing.privileged);
         drop(state);
         Ok(Ticket {
             caps: Arc::clone(&self.caps),
-            charged: !self.caps.is_exempt(&account),
             account,
+            standing,
             role: Role::Handler,
         })
     }
@@ -660,11 +804,15 @@ impl Core {
         }
         let budget = self.limits.request_budget;
         let max = self.limits.max_message_len;
-        // One deadline for the whole request, header and body.
+        // One deadline for the whole request, header and body; the header
+        // (sent in the same write as the body by every requester) must
+        // come much sooner, so connections that say nothing give their
+        // slot back quickly.
         let deadline = wire::deadline_after(budget);
-        let header = wire::read_header(&mut Timed::until(conn, deadline), max)?;
+        let header_deadline = wire::deadline_after(self.limits.header_budget).min(deadline);
+        let header = wire::read_header(&mut Timed::until(conn, header_deadline), max)?;
         let peer = identify(conn).map_err(EndpointError::io("reading who connected"))?;
-        if !ticket.settle(peer.user()) {
+        if !ticket.settle(&peer) {
             self.refuse_busy(conn);
             return Ok(());
         }
@@ -822,28 +970,93 @@ mod tests {
         )
     }
 
+    fn verified(id: u32) -> Applicant {
+        Applicant::Verified(user(id))
+    }
+
     #[test]
     fn per_user_caps_bound_each_user_but_not_the_server_or_the_system() {
         let core = core(Limits {
             max_clients: 5,
+            reserved_clients: 0,
             max_clients_per_user: 2,
             ..Limits::default()
         });
-        let alice = || Account::User(user(1001));
-        let a1 = core.admit(alice()).unwrap();
-        let _a2 = core.admit(alice()).unwrap();
-        assert_eq!(core.admit(alice()).err(), Some(AtCapacity));
-        let _bob = core.admit(Account::User(user(1002))).unwrap();
+        let a1 = core.admit(&verified(1001)).unwrap();
+        let _a2 = core.admit(&verified(1001)).unwrap();
+        assert_eq!(core.admit(&verified(1001)).err(), Some(AtCapacity));
+        let _bob = core.admit(&verified(1002)).unwrap();
         // The server's user and root share only the global cap.
-        let _server = core.admit(Account::User(user(1000))).unwrap();
-        let _root = core.admit(Account::User(user(0))).unwrap();
+        let _server = core.admit(&verified(1000)).unwrap();
+        let _root = core.admit(&verified(0)).unwrap();
         assert_eq!(
-            core.admit(Account::User(user(1000))).err(),
+            core.admit(&verified(1000)).err(),
             Some(AtCapacity),
             "global cap"
         );
         drop(a1);
-        assert!(core.admit(alice()).is_ok(), "a slot came back");
+        assert!(core.admit(&verified(1001)).is_ok(), "a slot came back");
+    }
+
+    #[test]
+    fn many_users_cannot_lock_out_the_system_account_or_the_server() {
+        let core = core(Limits {
+            max_clients: 8,
+            reserved_clients: 2,
+            max_clients_per_user: 2,
+            ..Limits::default()
+        });
+        // Three accounts (or one user's sub-uids) fill every ordinary slot.
+        let mut held = Vec::new();
+        for id in 2001..2010 {
+            while let Ok(ticket) = core.admit(&verified(id)) {
+                held.push(ticket);
+            }
+        }
+        assert_eq!(held.len(), 6, "ordinary slots = max - reserved");
+        assert!(core.admit(&verified(2042)).is_err());
+        assert!(core.admit(&Applicant::Unknown).is_err());
+        let claimed = Applicant::Claimed {
+            user: user(2042),
+            admin: false,
+        };
+        assert!(core.admit(&claimed).is_err());
+        // The reserved slots stay for root and the server's user.
+        let root = core.admit(&verified(0)).unwrap();
+        let _server = core.admit(&verified(1000)).unwrap();
+        assert!(core.admit(&verified(0)).is_err(), "global cap");
+        drop(root);
+        assert!(core.admit(&verified(0)).is_ok());
+        drop(held.pop());
+        assert!(core.admit(&verified(2042)).is_ok());
+    }
+
+    #[test]
+    fn claimed_admins_get_a_reserved_slot_only_until_their_token_disagrees() {
+        let core = core(Limits {
+            max_clients: 3,
+            reserved_clients: 1,
+            max_clients_per_user: 1,
+            ..Limits::default()
+        });
+        let _a = core.admit(&verified(2001)).unwrap();
+        let _b = core.admit(&verified(2002)).unwrap();
+        let claim = |id| Applicant::Claimed {
+            user: user(id),
+            admin: true,
+        };
+        // Pre-identification claims never escape the per-user cap.
+        let mut claimed = core.admit(&claim(3001)).unwrap();
+        assert!(core.admit(&claim(3001)).is_err(), "claims are not exempt");
+        // The token names an ordinary user: no ordinary slot is left.
+        assert!(!claimed.settle(&peer(3001)));
+        drop(claimed);
+        // Confirmed by the token: the connection becomes exempt.
+        let mut confirmed = core.admit(&claim(3001)).unwrap();
+        assert!(confirmed.settle(&peer(0)));
+        assert!(core.admit(&claim(3001)).is_err(), "global cap");
+        drop(confirmed);
+        assert!(core.admit(&claim(3001)).is_ok());
     }
 
     #[test]
@@ -852,8 +1065,8 @@ mod tests {
             max_clients_per_user: 1,
             ..Limits::default()
         });
-        let _first = core.admit(Account::Unknown).unwrap();
-        assert!(core.admit(Account::Unknown).is_err());
+        let _first = core.admit(&Applicant::Unknown).unwrap();
+        assert!(core.admit(&Applicant::Unknown).is_err());
     }
 
     #[test]
@@ -862,30 +1075,33 @@ mod tests {
             max_clients_per_user: 1,
             ..Limits::default()
         });
-        let mut ticket = core.admit(Account::Unknown).unwrap();
-        assert!(ticket.settle(&user(1001)));
+        let mut ticket = core.admit(&Applicant::Unknown).unwrap();
+        assert!(ticket.settle(&peer(1001)));
         // Unknown is free again; 1001 is at its cap.
-        let _other = core.admit(Account::Unknown).unwrap();
-        assert!(core.admit(Account::User(user(1001))).is_err());
-        let mut full = core.admit(Account::User(user(1002))).unwrap();
-        assert!(!full.settle(&user(1001)), "1001 has no room left");
+        let _other = core.admit(&Applicant::Unknown).unwrap();
+        assert!(core.admit(&verified(1001)).is_err());
+        let mut full = core.admit(&verified(1002)).unwrap();
+        assert!(!full.settle(&peer(1001)), "1001 has no room left");
         drop(ticket);
-        assert!(full.settle(&user(1001)));
+        assert!(full.settle(&peer(1001)));
     }
 
     #[test]
     fn subscribers_have_their_own_cap() {
         let core = core(Limits {
-            max_clients: 2,
-            max_subscribers: 1,
+            max_clients: 3,
+            max_subscribers: 2,
+            reserved_clients: 1,
             ..Limits::default()
         });
-        let mut first = core.admit(Account::User(user(1001))).unwrap();
+        let mut first = core.admit(&verified(1001)).unwrap();
         assert!(first.become_subscriber());
-        let mut second = core.admit(Account::User(user(1002))).unwrap();
-        assert!(!second.become_subscriber());
+        let mut second = core.admit(&verified(1002)).unwrap();
+        assert!(!second.become_subscriber(), "the last one is reserved");
         // The subscriber gave its handler slot back.
-        let _third = core.admit(Account::User(user(1003))).unwrap();
+        let _third = core.admit(&verified(1003)).unwrap();
+        let mut root = core.admit(&verified(0)).unwrap();
+        assert!(root.become_subscriber());
         drop(first);
         assert!(second.become_subscriber());
     }

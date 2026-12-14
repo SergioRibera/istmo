@@ -88,7 +88,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::client::CONNECT_BACKOFF;
 use super::credentials::{ADMINISTRATORS_SID, IntegrityLevel, SYSTEM_SID, TokenTraits};
-use super::server::{Account, Core};
+use super::server::{Applicant, Core};
 use super::wire::{self, Connection, Readiness};
 use super::{AccessPolicy, EndpointError, EndpointName, GroupId, PeerCredentials, UserId};
 
@@ -568,11 +568,10 @@ fn client_pid(pipe: &OwnedHandle) -> Option<u32> {
     ok.then_some(pid)
 }
 
-/// Whom to charge a new connection to before anything is read from it:
-/// the user of the client process. Accounting only — the pid may be
-/// reused, so the impersonated token decides everything else (and the
-/// charge moves to its user if they differ).
-fn client_account(pipe: &OwnedHandle) -> Account {
+/// Who a new connection claims to be before anything is read from it:
+/// the user of the client process. A claim only — the pid may be reused
+/// — until the client's own token is read.
+fn client_applicant(pipe: &OwnedHandle) -> Applicant {
     client_pid(pipe)
         .and_then(|pid| {
             // SAFETY: plain call; the result is checked by `owned`.
@@ -580,8 +579,9 @@ fn client_account(pipe: &OwnedHandle) -> Account {
                 owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
             process_user_sid(process.as_raw_handle()).ok()
         })
-        .map_or(Account::Unknown, |sid| {
-            Account::User(UserId::from_canonical_sid(sid))
+        .map_or(Applicant::Unknown, |sid| Applicant::Claimed {
+            user: UserId::from_canonical_sid(sid),
+            admin: false,
         })
 }
 
@@ -1190,10 +1190,10 @@ fn serve(endpoint: Endpoint, core: &Arc<Core>, stop: &Event) {
 /// the client process's user is read here. A refused client's instance
 /// is closed at once; its requester sees the pipe close and retries.
 fn admit(pipe: OwnedHandle, core: &Arc<Core>) {
-    let account = client_account(&pipe);
-    let Ok(ticket) = core.admit(account.clone()) else {
+    let applicant = client_applicant(&pipe);
+    let Ok(ticket) = core.admit(&applicant) else {
         if core.warn.allow() {
-            tracing::warn!(target: "istmo.endpoint", ?account, "at capacity; turned a connection away");
+            tracing::warn!(target: "istmo.endpoint", ?applicant, "at capacity; turned a connection away");
         }
         return;
     };

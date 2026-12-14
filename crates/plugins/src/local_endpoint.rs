@@ -177,11 +177,13 @@ pub struct LocalEndpoint {
 struct Limits {
     max_message_len: u32,
     max_clients: usize,
+    reserved_clients: usize,
     max_clients_per_user: usize,
     max_subscribers: usize,
     event_queue: usize,
     event_bytes: usize,
     total_event_bytes: usize,
+    header_budget: Duration,
     request_budget: Duration,
     reply_wait: Duration,
 }
@@ -190,12 +192,14 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_message_len: 1 << 20,
-            max_clients: 8,
+            max_clients: 64,
+            reserved_clients: 8,
             max_clients_per_user: 4,
             max_subscribers: 64,
             event_queue: 64,
             event_bytes: 4 << 20,
             total_event_bytes: 32 << 20,
+            header_budget: Duration::from_millis(250),
             request_budget: Duration::from_millis(1500),
             reply_wait: Duration::from_secs(5),
         }
@@ -217,17 +221,29 @@ macro_rules! limit_builders {
         /// Requests the server handles at once, whoever sends them.
         /// Connections beyond it are answered "busy" right away and
         /// retried by the requester for about two seconds
-        /// ([`EndpointError::Busy`]). Default 8, at least 1.
+        /// ([`EndpointError::Busy`]). Default 64, at least 1.
         #[must_use]
         pub fn with_max_clients(mut self, clients: usize) -> Self {
             self.limits.max_clients = clients.max(1);
             self
         }
 
+        /// Of [`Self::with_max_clients`] (and of the subscriber slots),
+        /// how many only the system account, administrators and the
+        /// server's own user may take, so other users holding every
+        /// ordinary slot cannot lock them out. At most all slots but one.
+        /// Default 8.
+        #[must_use]
+        pub const fn with_reserved_clients(mut self, clients: usize) -> Self {
+            self.limits.reserved_clients = clients;
+            self
+        }
+
         /// Connections (requests in flight and subscriptions) one user
         /// may hold at once, so a single account cannot take every slot.
-        /// The server's own user and the system account are bounded by
-        /// the global limits only. Default 4, at least 1.
+        /// The system account, administrators and the server's own user
+        /// are bounded by the global limits only, once the OS confirmed
+        /// who they are. Default 4, at least 1.
         #[must_use]
         pub fn with_max_clients_per_user(mut self, clients: usize) -> Self {
             self.limits.max_clients_per_user = clients.max(1);
@@ -271,6 +287,16 @@ macro_rules! limit_builders {
         #[must_use]
         pub const fn with_total_event_bytes(mut self, bytes: usize) -> Self {
             self.limits.total_event_bytes = bytes;
+            self
+        }
+
+        /// Time the server gives a new connection to send the 9-byte
+        /// header of its request, within [`Self::with_request_budget`]:
+        /// requesters send it at once, so a connection that stays silent
+        /// gives its slot back early. Default 250 ms.
+        #[must_use]
+        pub const fn with_header_budget(mut self, budget: Duration) -> Self {
+            self.limits.header_budget = budget;
             self
         }
 

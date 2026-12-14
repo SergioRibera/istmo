@@ -39,7 +39,11 @@ use super::{
 ///
 /// Every connection is admitted against per-user and global caps
 /// ([`Self::with_max_clients_per_user`], [`Self::with_max_clients`],
-/// [`Self::with_max_subscribers`]) before anything is read from it; its
+/// [`Self::with_max_subscribers`]) before anything is read from it, with
+/// some slots kept for the system account, administrators and the
+/// server's own user ([`Self::with_reserved_clients`]) so other users
+/// cannot lock them out; a connection that does not send its request
+/// header promptly ([`Self::with_header_budget`]) is closed. Its
 /// [`PeerCredentials`] are then checked against the policy and handed
 /// to the handler. Every read and write on both ends has a deadline.
 /// Requesters trust only a server running as the system account, an
