@@ -72,7 +72,7 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
         "$swiftc" -parse-as-library -emit-module -module-name "$name" \
             -I "$work" -I "$ffi" -emit-module-path "$work/$name.swiftmodule" "$@"
     }
-    module Foundation "$ci/FoundationStub.swift"
+    module Foundation "$ci/FoundationStub.swift" $(find "$ci" -name "FoundationStub+*.swift" | sort)
     # The Apple frameworks plugin natives import, in dependency order
     # (each stub imports only the ones before it). A framework's stub may
     # be split over `<Framework>Stub.swift` and `<Framework>Stub+<part>.swift`.
