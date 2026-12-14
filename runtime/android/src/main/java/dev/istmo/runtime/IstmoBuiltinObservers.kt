@@ -542,19 +542,19 @@ class IstmoPowerDevicesObserver(private val context: Context) {
         val devices = mutableListOf<PowerDevice>()
         @Suppress("DEPRECATION")
         val battery = intent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val present = battery?.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false) ?: false
-        val levelInt = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scaleInt = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        if (present && levelInt >= 0 && scaleInt > 0) {
-            val status = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
-                ?: BatteryManager.BATTERY_STATUS_UNKNOWN
-            devices += PowerDevice(
-                id = "system",
-                name = null,
-                kind = PowerDeviceKind.INTERNAL,
-                level = levelInt.toFloat() / scaleInt,
-                charging = chargingFromStatus(status),
-            )
+        if (battery != null && battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT, false)) {
+            val levelInt = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scaleInt = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (levelInt >= 0 && scaleInt > 0) {
+                val status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+                devices += PowerDevice(
+                    id = "system",
+                    name = null,
+                    kind = PowerDeviceKind.INTERNAL,
+                    level = levelInt.toFloat() / scaleInt,
+                    charging = chargingFromStatus(status),
+                )
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             for (id in InputDevice.getDeviceIds()) {

@@ -302,7 +302,7 @@ class IstmoFrameSender<M> private constructor(
             }
             val tickets = IstmoFrames.nativeAwaitReleased(h, 250) ?: continue
             for (ticket in tickets) {
-                runCatching { owners.remove(ticket)?.close() }
+                try { owners.remove(ticket)?.close() } catch (_: Throwable) {}
             }
         }
     }

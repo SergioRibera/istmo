@@ -292,7 +292,7 @@ object IstmoRuntime {
                 // Cancellation handlers must not throw; a cancel racing
                 // shutdown has nothing left to stop anyway.
                 if (outboundCalls.remove(callId) != null) {
-                    runCatching { nativeSubmitCancel(callId) }
+                    try { nativeSubmitCancel(callId) } catch (_: Throwable) {}
                 }
             }
             pending.attach(cont)
@@ -355,7 +355,7 @@ object IstmoRuntime {
                 // Still registered means the host has not ended it: the
                 // collector left early, so stop the producer.
                 if (outboundStreams.remove(callId) != null) {
-                    runCatching { nativeSubmitCancel(callId) }
+                    try { nativeSubmitCancel(callId) } catch (_: Throwable) {}
                 }
             }
         }
@@ -580,7 +580,7 @@ object IstmoRuntime {
         val handler = handlers[pluginId] ?: return
         // Delivered by the pump: never run a backend on its thread.
         scope.launch {
-            runCatching { handler.handleCall(instanceId, method, payload) }
+            try { handler.handleCall(instanceId, method, payload) } catch (_: Throwable) {}
         }
     }
 
@@ -642,7 +642,7 @@ object IstmoRuntime {
         // opened without credit) is overflow.
         if (!sent.isClosed && outboundStreams.remove(streamId) != null) {
             stream.channel.close(StreamOverflowException())
-            runCatching { nativeSubmitCancel(streamId) }
+            try { nativeSubmitCancel(streamId) } catch (_: Throwable) {}
         }
         return false
     }
