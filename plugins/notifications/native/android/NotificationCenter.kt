@@ -195,7 +195,8 @@ internal object NotificationCenter {
             for (sbn in list) {
                 val tag = sbn.tag ?: continue
                 if (sbn.id == SUMMARY_ID && tag.startsWith(SUMMARY_PREFIX)) {
-                    summaries.getOrPut(tag.removePrefix(SUMMARY_PREFIX)) { Summary(null) }
+                    val key = tag.removePrefix(SUMMARY_PREFIX)
+                    if (!summaries.containsKey(key)) summaries[key] = Summary(null)
                 } else if (sbn.id == ITEM_ID && sbn.notification.extras.getBoolean(NotificationRenderer.EXTRA_MARKER)) {
                     if (!active.containsKey(tag)) active[tag] = sbn.notification.group
                 }

@@ -169,7 +169,7 @@ internal class FrameStream(
         /** A sink frame's release (the sender closes owners on its releaser thread). */
         override fun close() {
             if (refs.decrementAndGet() == 0) {
-                runCatching { image.close() }
+                try { image.close() } catch (_: Throwable) {}
                 owner.returned()
             }
         }

@@ -37,7 +37,7 @@ class NotificationsBackendImpl(context: Context) : NotificationsBackend {
     init {
         Responses.attach(app)
         // Alarms may have been lost (force stop clears them) or due.
-        Thread({ runCatching { NotificationCenter.rearm(clockChanged = false) } }, "istmo-notifications-start").start()
+        Thread({ try { NotificationCenter.rearm(clockChanged = false) } catch (_: Throwable) {} }, "istmo-notifications-start").start()
     }
 
     // ---- Reports ------------------------------------------------------

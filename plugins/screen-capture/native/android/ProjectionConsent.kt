@@ -82,7 +82,7 @@ internal class Projection(
     /** End the projection; `onStop` follows on the projection's handler. */
     fun stop() {
         if (ended.get()) return
-        runCatching { projection.stop() }
+        try { projection.stop() } catch (_: Throwable) {}
         // `stop` normally calls back `onStop`; release the service lease
         // here too in case the projection was already dead.
         if (ended.compareAndSet(false, true)) ProjectionForeground.release(context)

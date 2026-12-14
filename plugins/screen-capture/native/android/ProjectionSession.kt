@@ -400,7 +400,9 @@ internal class ProjectionSession(
         if (ended) return
         ended = true
         projection.listener = null
-        if (Build.VERSION.SDK_INT < Api.U) runCatching { displays.manager.unregisterDisplayListener(this) }
+        if (Build.VERSION.SDK_INT < Api.U) {
+            try { displays.manager.unregisterDisplayListener(this) } catch (_: Throwable) {}
+        }
         virtualDisplay?.release()
         virtualDisplay = null
         audio?.stop()

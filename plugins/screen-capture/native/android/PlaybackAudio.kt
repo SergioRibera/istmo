@@ -209,7 +209,7 @@ internal class PlaybackAudio(
         }
         val ownEnd = running
         running = false
-        runCatching { record.stop() }
+        try { record.stop() } catch (_: Throwable) {}
         record.release()
         if (ownEnd) {
             Log.w(TAG, "playback capture ended: $error")
