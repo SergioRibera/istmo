@@ -11,9 +11,7 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
-use istmo_core::IstmoError;
-
-use crate::{FilePickerClient, FilePickerError, OwnedPickedFile, RawFileHandle};
+use crate::{FilePickerClient, FilePickerError, OwnedPickedFile, RawFileHandle, map_err};
 
 /// Read half of a picked file. Implements [`Read`] + [`Seek`] plus the
 /// platform's `AsFd` / `AsHandle` traits.
@@ -273,16 +271,4 @@ async fn call_open_write(
     id: istmo_core::NativeHandleId,
 ) -> Result<RawFileHandle, FilePickerError> {
     map_err(picker.open_write(id).await)
-}
-
-fn map_err(res: Result<RawFileHandle, IstmoError>) -> Result<RawFileHandle, FilePickerError> {
-    match res {
-        Ok(raw) => Ok(raw),
-        Err(IstmoError::PluginError { bytes }) => {
-            let (err, _) = istmo_core::codec::decode::<FilePickerError>(&bytes)
-                .map_err(|e| FilePickerError::Io(format!("decode plugin error payload: {e}")))?;
-            Err(err)
-        }
-        Err(other) => Err(FilePickerError::Backend(other.to_string())),
-    }
 }

@@ -1,6 +1,6 @@
 ---
 title: File Picker
-description: Abre, selecciona varios y guarda archivos con los selectores nativos — Storage Access Framework, UIDocumentPicker, NSOpenPanel, IFileOpenDialog y el portal XDG — y léelos o escríbelos con std::io.
+description: Abre, selecciona varios y guarda archivos, y elige carpetas, con los selectores nativos — Storage Access Framework, UIDocumentPicker, NSOpenPanel, IFileOpenDialog y el portal XDG — y léelos o escríbelos con std::io.
 sidebar:
   order: 6
 ---
@@ -22,6 +22,14 @@ Android, que no tienen ruta en el sistema de archivos.
 | macOS | `NSOpenPanel` / `NSSavePanel` (vía `rfd`) | `Some` |
 | Windows | `IFileOpenDialog` / `IFileSaveDialog` (vía `rfd`) | `Some` |
 | Linux | XDG Desktop Portal `org.freedesktop.portal.FileChooser` (vía `rfd`) | `Some` |
+
+También se eligen carpetas: ver [Carpetas](#carpetas).
+
+No hay backend web (`wasm32`), ni para archivos ni para carpetas: las
+lecturas y escrituras pasan por file descriptors, que los navegadores
+no tienen. Un host web elegiría con `showDirectoryPicker` (Chromium) o
+con un `<input webkitdirectory>` (todos los navegadores) y antes
+necesita una ruta de lectura por bytes.
 
 El plugin no declara `[min_versions]`. Un file descriptor solo tiene
 sentido dentro del proceso que lo abrió, así que el plugin está fijado
@@ -130,6 +138,165 @@ diga lo que diga `overwrite_prompt`: los diálogos de escritorio
 (`IFileSaveDialog`, `NSSavePanel`, el portal XDG) siempre preguntan, y
 SAF y el selector de iOS nunca sobrescriben sin avisar.
 
+## Carpetas
+
+`pick_folder_owned` / `pick_folders_owned` devuelven
+`OwnedPickedFolder`s (un `NativeHandle<FolderRef>`, distinto de
+`FileRef` en tiempo de compilación). Una carpeta lista sus hijos
+directos, ordenados por nombre: los archivos llegan como
+`OwnedPickedFile`s normales, que se leen y escriben igual que los
+elegidos, y las subcarpetas como más `OwnedPickedFolder`s.
+
+```rust
+use std::io::Read;
+use std::sync::Arc;
+
+use istmo_file_picker::FolderPickConfig;
+
+if let Some(folder) = picker.pick_folder_owned(FolderPickConfig::default()).await? {
+    for file in folder.list_files(&picker).await? {
+        let file = Arc::new(file);
+        let mut bytes = Vec::new();
+        file.open_reader(&picker).await?.read_to_end(&mut bytes)?;
+    }
+    for sub in folder.list_folders(&picker).await? {
+        tracing::info!("subcarpeta {}", sub.display_name);
+    }
+}
+```
+
+| Plataforma | Selector | Varias carpetas | Hijos |
+| ---------- | -------- | --------------- | ----- |
+| Android | `ACTION_OPEN_DOCUMENT_TREE` | no: una por selección | `DocumentsContract` bajo el permiso del árbol |
+| iOS | `UIDocumentPickerViewController` para `UTType.folder` | sí | `FileManager` bajo el security scope de la carpeta |
+| macOS | `NSOpenPanel` eligiendo directorios (vía `rfd`) | sí | `std::fs::read_dir` |
+| Windows | `IFileOpenDialog` con `FOS_PICKFOLDERS` (vía `rfd`) | sí | `std::fs::read_dir` |
+| Linux | portal `OpenFile` con `directory: true`, zenity como respaldo (vía `rfd`) | sí | `std::fs::read_dir` |
+
+- `pick_folders` respeta `FolderPickConfig::allow_multiple` donde la
+  plataforma lo permite; el selector de árboles de Android siempre
+  devuelve una carpeta.
+- Los diálogos de escritorio muestran `dialog_title`;
+  `start_directory_hint` lo usan el escritorio e iOS (`directoryURL`).
+  Android ignora ambos.
+- Un hijo listado conserva por sí mismo el acceso que necesita: soltar
+  la carpeta no invalida los archivos listados desde ella. En Android
+  todos cuentan contra el permiso del árbol, que se libera con el
+  último handle de la carpeta o de cualquier cosa listada desde ella;
+  en iOS comparten igual el security scope de la carpeta.
+- `path` funciona con handles de carpeta (`OwnedPickedFolder::path`):
+  `Some` en escritorio e iOS, `None` en Android. En iOS la ruta solo
+  sirve mientras viva el handle del que salió, o uno listado desde la
+  misma carpeta: el handle mantiene el security scope. `open_read` / `open_write` sobre una carpeta (o
+  `list_files` sobre un archivo) fallan con
+  `FilePickerError::UnsupportedOperation`.
+- Los listados de escritorio siguen symlinks y omiten las entradas a
+  las que no se puede hacer stat (enlaces rotos).
+
+### Conservar el acceso entre reinicios
+
+`OwnedPickedFolder::bookmark` devuelve un `FolderBookmark`: bytes
+opacos que la app guarda donde quiera y luego pasa a
+`FolderBookmark::restore` (o `restore_folder_owned`).
+
+```rust
+let bookmark = folder.bookmark(&picker).await?;
+store(&bookmark.bytes);
+// …tras un reinicio:
+let folder = FolderBookmark { bytes: load() }.restore(&picker).await?;
+```
+
+| Plataforma | Bookmark | `forget_folder` |
+| ---------- | -------- | --------------- |
+| Android | la URI de documento de la carpeta; el permiso del árbol sigue persistido aunque caigan todos los handles | libera el permiso (cuando no queda ningún handle de ese árbol) |
+| iOS | `URL.bookmarkData()` de la URL con security scope | nada que liberar |
+| Escritorio | la ruta, en la codificación de la plataforma | nada que liberar |
+
+`restore` falla con `FilePickerError::NotFound` si la carpeta ya no
+existe y con `PermissionDenied` si se revocó su permiso (Android).
+`bookmark` falla con `PermissionDenied` en un proveedor de Android que
+no permite permisos persistidos. Un bookmark solo significa algo para
+el backend y el dispositivo que lo creó. Una app de macOS con sandbox
+necesitaría security-scoped bookmarks, que el backend de escritorio no
+crea: sus bookmarks reabren una ruta que el proceso ya puede leer.
+
+### Cambiar una carpeta
+
+Dentro de una carpeta elegida se pueden crear, renombrar, mover, copiar
+y borrar archivos y carpetas. Los métodos existen en todas las
+plataformas, así que el mismo código de la app funciona en todas:
+
+```rust
+use std::io::Write;
+use std::sync::Arc;
+
+let notes = folder.create_folder(&picker, "notes").await?;
+let file = Arc::new(notes.create_file(&picker, "today.txt", Some("text/plain")).await?);
+file.open_writer(&picker).await?.write_all(b"hello")?;
+
+let name = file.rename(&picker, "2026-12-14.txt").await?; // el nombre que recibió
+let copy = file.copy_to(&picker, &folder).await?;
+copy.delete(&picker).await?;
+let archive = folder.create_folder(&picker, "archive").await?;
+notes.move_to(&picker, &archive).await?;
+```
+
+| Método | Llamada de `FilePicker` | Devuelve |
+| ------ | ----------------------- | -------- |
+| `OwnedPickedFolder::create_file(name, mime_type)` | `create_file` | el nuevo `OwnedPickedFile`, vacío, listo para `open_writer` |
+| `OwnedPickedFolder::create_folder(name)` | `create_folder` | la nueva `OwnedPickedFolder` |
+| `rename(name)` sobre un archivo o carpeta | `rename` | el nombre que recibió; el handle sigue funcionando |
+| `move_to(&folder)` sobre un archivo o carpeta | `move_to` | el nombre que recibió allí; el handle sigue funcionando |
+| `copy_to(&folder)` sobre un archivo / carpeta | `copy_file` / `copy_folder` | la copia (una carpeta con todo su contenido) |
+| `delete()` sobre un archivo o carpeta | `delete` | `()`; una carpeta se va con todo su contenido |
+
+Por qué está en el plugin y no se deja a `std::fs`:
+
+| Plataforma | Cómo | ¿Podría hacerlo `std::fs`? |
+| ---------- | ---- | -------------------------- |
+| Android | `DocumentsContract.createDocument` / `renameDocument` / `moveDocument` / `copyDocument` / `deleteDocument`, tras comprobar `FLAG_DIR_SUPPORTS_CREATE` / `FLAG_SUPPORTS_RENAME` / `_MOVE` / `_COPY` / `_DELETE` del documento | no: un árbol es una URI `content://`, no una ruta |
+| iOS | `FileManager` dentro de escrituras de `NSFileCoordinator`, bajo el security scope de la carpeta | no correctamente: Apple exige coordinación de archivos para documentos fuera del contenedor de la app, y iCloud Drive y las extensiones File Provider se enteran de los cambios por ella |
+| Escritorio | `std::fs` | sí: una app solo de escritorio puede tomar `path()` y usar `std::fs` directamente |
+
+- **Nombres**: nada reemplaza una entrada existente. Un nombre ocupado
+  se convierte en uno libre, `today (1).txt`, como hacen los proveedores
+  de Android; muestra el nombre devuelto, no el que pediste. Un nombre
+  debe ser un único componente de ruta (no vacío, `.`, `..`, sin `/`,
+  `\` en Windows, ni NUL); si no, `FilePickerError::InvalidName`. Los
+  proveedores de Android pueden ajustar más el nombre (caracteres no
+  válidos, una extensión según el tipo MIME).
+- **Handles tras un cambio**: el handle de una entrada renombrada o
+  movida la sigue. Los handles listados *dentro* de una carpeta
+  renombrada o movida conservan la ubicación antigua: vuelve a
+  listarla. El handle de una entrada borrada sigue siendo un valor
+  válido que ya no resuelve a nada.
+- **Límites en Android**: una operación que el proveedor no anuncia
+  falla con `UnsupportedOperation` antes de intentar nada; los rechazos
+  se traducen a `PermissionDenied` (permiso revocado), `NotFound` (ya no
+  existe), `UnsupportedOperation` o `Io`. Copiar y mover requieren API 24
+  y no salen de un mismo proveedor. Mover necesita el padre de la
+  entrada, así que solo se mueven entradas listadas desde o creadas en
+  una carpeta, no la carpeta elegida ni un archivo elegido por sí solo.
+  Renombrar la propia carpeta elegida puede cambiar su id de documento e
+  invalidar el permiso del árbol en proveedores cuyos ids son rutas
+  (almacenamiento local): vuelve a elegirla. El `mime_type` de un
+  archivo creado es el tipo con el que el proveedor lo crea
+  (`application/octet-stream` si es `None`); los demás backends lo
+  ignoran.
+- **Límites en iOS**: renombrar la propia carpeta elegida puede perder
+  su security scope (vuelve a elegirla). `open_write` entrega un
+  descriptor crudo, que no puede quedarse dentro de una escritura
+  coordinada durante toda la escritura: escribir un documento de un File
+  Provider no replicado puede no llegar al proveedor.
+- **Escritorio**: mover entre sistemas de archivos copia y luego borra
+  el origen. Las copias siguen symlinks a archivos y omiten symlinks a
+  carpetas; `delete` borra el symlink, nunca su destino. Renombrar o
+  mover comprueba antes el nombre de destino y puede competir con otro
+  proceso que lo cree a la vez.
+- Mover o copiar una carpeta dentro de sí misma falla con
+  `UnsupportedOperation` en escritorio e iOS (los proveedores de Android
+  lo rechazan por su cuenta).
+
 ## Lectores y escritores
 
 `PickedFileReader` implementa `Read` + `Seek`; `PickedFileWriter`
@@ -189,6 +356,11 @@ fn picker_error(err: IstmoError) -> Option<FilePickerError> {
 directamente; los fallos de transporte llegan como
 `FilePickerError::Backend`.
 
+`OwnedPickedFolder::list_files` / `list_folders` / `bookmark` /
+`create_file` / `create_folder` / `rename` / `move_to` / `copy_to` /
+`delete` / `path`, los mismos métodos de `OwnedPickedFile` y
+`FolderBookmark::restore` lo decodifican igual.
+
 ## Conectar el backend
 
 :::note[Paquete de Android]
@@ -215,7 +387,8 @@ llama a `IstmoHost.onCreate(this)` desde tu propia `ComponentActivity`.
   arranque para los handles que dejó un proceso terminado. Volver a
   elegir un documento retenido con acceso de escritura amplía su
   permiso. Los permisos que la app ya había persistido por su cuenta no
-  se tocan.
+  se tocan. El permiso del árbol de una carpeta con bookmark pertenece a
+  la app hasta `forget_folder`.
 
 **iOS** — no hay nada que conectar: `IstmoApp.run()` (o
 `IstmoPluginRegistry.registerAll()`) registra un `FilePickerDispatcher`

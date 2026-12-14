@@ -48,6 +48,45 @@ Configuration for [`FilePicker::save_file`].
 | `start_directory_hint` | `startDirectoryHint` | `Option<String>` | — |
 | `overwrite_prompt` | `overwritePrompt` | `bool` | If `true`, the native dialog is asked to prompt before overwriting an existing file. Every current backend confirms overwrites on its own and cannot turn that off, so `false` is a request no backend can honour today: SAF and the iOS document picker never overwrite silently, and the desktop dialogs (`IFileSaveDialog`, `NSSavePanel`, the XDG portal) always ask. |
 
+### `FolderPickConfig`
+
+Configuration for [`FilePicker::pick_folder`] and
+[`FilePicker::pick_folders`].
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `dialog_title` | `dialogTitle` | `Option<String>` | Optional title shown in the picker chrome. Ignored by backends whose native picker does not expose a title (Android SAF, iOS). |
+| `start_directory_hint` | `startDirectoryHint` | `Option<String>` | Best-effort starting location, either a `file://` URL or an absolute path. Android SAF ignores it. |
+| `allow_multiple` | `allowMultiple` | `bool` | Only honoured by [`FilePicker::pick_folders`] — allows selecting more than one folder. Android's `ACTION_OPEN_DOCUMENT_TREE` picks exactly one folder, so there the `Vec` holds at most one. |
+
+### `PickedFolder`
+
+A folder picked by the user, or a sub-folder listed from one.
+
+Like [`PickedFile`], the wire form carries a raw [`NativeHandleId`];
+the `_owned` client methods return an [`OwnedPickedFolder`] whose
+handle drops deterministically. Handles of listed children keep the
+access they need on their own: dropping the folder does not
+invalidate them.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `display_name` | `displayName` | `String` | Human-visible folder name as reported by the native backend. |
+| `handle` | `handle` | `NativeHandleId` | Opaque handle to the folder. Native side releases it when `Frame::ReleaseNativeHandle` arrives. |
+
+### `FolderBookmark`
+
+Opaque, storable token for a folder, from
+[`FilePicker::bookmark_folder`].
+
+The bytes are backend-specific (Android: the document URI of the
+folder; iOS: bookmark data; desktop: the path) and only meaningful
+to the same backend on the same device.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `bytes` | `bytes` | `Vec<u8>` | Backend-specific bookmark payload. |
+
 ### `PickedFile`
 
 A file picked (or newly created) by the user.
@@ -93,3 +132,4 @@ Domain-level errors surfaced by every [`FilePicker`] method.
 | `UnsupportedOperation` | `String` | Backend does not implement the requested operation on this platform — for example [`FilePicker::path`] on Android when the underlying URI has no real filesystem path. |
 | `Io` | `String` | A lower-level I/O failure while opening or metadata-fetching. |
 | `Backend` | `String` | Any other backend failure. Message is the raw platform error. |
+| `InvalidName` | `String` | A name given to [`FilePicker::create_file`], [`FilePicker::create_folder`] or [`FilePicker::rename`] is not a single path component: empty, `.`, `..`, or containing `/` (or `\` on Windows) or NUL. |

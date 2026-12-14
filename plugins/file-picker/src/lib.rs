@@ -27,13 +27,59 @@
 //! transparently — including consumers that only accept `AsFd` /
 //! `AsHandle`.
 //!
+//! # Folders
+//!
+//! [`FilePicker::pick_folder`] / [`FilePicker::pick_folders`] return
+//! [`PickedFolder`]s whose handles are `NativeHandle<FolderRef>`s. A
+//! folder's direct children come back from [`FilePicker::list_files`]
+//! (as ordinary [`PickedFile`]s, readable through [`PickedFileReader`])
+//! and [`FilePicker::list_folders`]. Native pickers:
+//!
+//! * Android → `ACTION_OPEN_DOCUMENT_TREE` (one folder per pick), children
+//!   through `DocumentsContract`
+//! * iOS → `UIDocumentPickerViewController` for `UTType.folder`, the
+//!   security scope of the picked folder covers its children
+//! * Desktop → `IFileOpenDialog` with `FOS_PICKFOLDERS`, `NSOpenPanel`
+//!   choosing directories, the XDG portal `OpenFile` with
+//!   `directory: true`
+//!
+//! [`FilePicker::bookmark_folder`] turns a folder into a
+//! [`FolderBookmark`] the app can store and hand to
+//! [`FilePicker::restore_folder`] after a restart (Android keeps the
+//! tree grant persisted, iOS uses bookmark data);
+//! [`FilePicker::forget_folder`] gives that access back.
+//!
+//! # Changing a folder
+//!
+//! [`FilePicker::create_file`], [`FilePicker::create_folder`],
+//! [`FilePicker::rename`], [`FilePicker::move_to`],
+//! [`FilePicker::copy_file`], [`FilePicker::copy_folder`] and
+//! [`FilePicker::delete`] exist on every backend, so app code that
+//! changes a picked folder is the same everywhere:
+//!
+//! * Android → `DocumentsContract` (`createDocument`, `renameDocument`,
+//!   `moveDocument`, `copyDocument`, `deleteDocument`), after checking
+//!   the document's `FLAG_SUPPORTS_*` / `FLAG_DIR_SUPPORTS_CREATE`; a
+//!   tree is `content://`, so `std::fs` cannot reach it at all
+//! * iOS → `FileManager` inside `NSFileCoordinator` writes, which Apple
+//!   requires for documents outside the app container (iCloud Drive and
+//!   File Provider locations learn about changes through coordination)
+//! * Desktop → plain `std::fs`; an app that only targets desktop can
+//!   just as well use [`FilePicker::path`] and `std::fs` itself
+//!
+//! None of them replaces an existing entry: a taken name becomes a free
+//! one (`name (1).ext`), so the returned name is the one to show.
+//!
 //! # Path availability
 //!
-//! [`FilePicker::path`] returns `Ok(Some(path))` on desktop and on
-//! iOS/macOS while security scope is active, and `Ok(None)` on Android
-//! (SAF `content://` URIs are not filesystem paths since API 29). Callers
-//! that need a real path must either fall back to
-//! [`PickedFileReader`] + copy-to-cache or accept the missing path.
+//! [`FilePicker::path`] returns `Ok(Some(path))` for files and folders on
+//! desktop and on iOS/macOS while security scope is active, and
+//! `Ok(None)` on Android (SAF `content://` URIs are not filesystem paths
+//! since API 29). On iOS the path is only usable while the handle it
+//! came from (or a handle listed from the same folder) is alive: the
+//! handle holds the security scope. Callers that need a real path must
+//! either fall back to [`PickedFileReader`] + copy-to-cache or accept
+//! the missing path.
 //!
 //! # Deployment
 //!
@@ -58,6 +104,7 @@ pub mod desktop;
 pub use desktop::DesktopFilePicker;
 
 mod fd_bridge;
+mod folder;
 
 pub use fd_bridge::{PickedFileReader, PickedFileWriter};
 
@@ -75,6 +122,14 @@ pub const FILE_PICKER_PLUGIN_ID: &str = "istmo.file_picker";
 /// expected.
 #[derive(Debug, Clone, Copy)]
 pub struct FileRef(std::convert::Infallible);
+
+/// Uninhabited marker type for `NativeHandle<FolderRef>`: a picked
+/// folder, or a sub-folder listed from one.
+///
+/// Distinct from [`FileRef`] so a folder cannot be passed where a file
+/// is expected.
+#[derive(Debug, Clone, Copy)]
+pub struct FolderRef(std::convert::Infallible);
 
 /// Filter describing what kinds of files the picker should offer.
 ///
@@ -148,6 +203,54 @@ pub struct SaveConfig {
     pub overwrite_prompt: bool,
 }
 
+/// Configuration for [`FilePicker::pick_folder`] and
+/// [`FilePicker::pick_folders`].
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct FolderPickConfig {
+    /// Optional title shown in the picker chrome. Ignored by backends
+    /// whose native picker does not expose a title (Android SAF, iOS).
+    pub dialog_title: Option<String>,
+    /// Best-effort starting location, either a `file://` URL or an
+    /// absolute path. Android SAF ignores it.
+    pub start_directory_hint: Option<String>,
+    /// Only honoured by [`FilePicker::pick_folders`] — allows selecting
+    /// more than one folder. Android's `ACTION_OPEN_DOCUMENT_TREE` picks
+    /// exactly one folder, so there the `Vec` holds at most one.
+    pub allow_multiple: bool,
+}
+
+/// A folder picked by the user, or a sub-folder listed from one.
+///
+/// Like [`PickedFile`], the wire form carries a raw [`NativeHandleId`];
+/// the `_owned` client methods return an [`OwnedPickedFolder`] whose
+/// handle drops deterministically. Handles of listed children keep the
+/// access they need on their own: dropping the folder does not
+/// invalidate them.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PickedFolder {
+    /// Human-visible folder name as reported by the native backend.
+    pub display_name: String,
+    /// Opaque handle to the folder. Native side releases it when
+    /// `Frame::ReleaseNativeHandle` arrives.
+    #[handle(FolderRef)]
+    pub handle: NativeHandleId,
+}
+
+/// Opaque, storable token for a folder, from
+/// [`FilePicker::bookmark_folder`].
+///
+/// The bytes are backend-specific (Android: the document URI of the
+/// folder; iOS: bookmark data; desktop: the path) and only meaningful
+/// to the same backend on the same device.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FolderBookmark {
+    /// Backend-specific bookmark payload.
+    pub bytes: Vec<u8>,
+}
+
 /// A file picked (or newly created) by the user.
 ///
 /// The wire form carries only a raw [`NativeHandleId`]; use
@@ -211,6 +314,11 @@ pub enum FilePickerError {
     Io(String),
     /// Any other backend failure. Message is the raw platform error.
     Backend(String),
+    /// A name given to [`FilePicker::create_file`],
+    /// [`FilePicker::create_folder`] or [`FilePicker::rename`] is not a
+    /// single path component: empty, `.`, `..`, or containing `/` (or
+    /// `\` on Windows) or NUL.
+    InvalidName(String),
 }
 
 impl std::fmt::Display for FilePickerError {
@@ -222,6 +330,7 @@ impl std::fmt::Display for FilePickerError {
             Self::UnsupportedOperation(msg) => write!(f, "unsupported file operation: {msg}"),
             Self::Io(msg) => write!(f, "file picker I/O error: {msg}"),
             Self::Backend(msg) => write!(f, "file picker backend error: {msg}"),
+            Self::InvalidName(name) => write!(f, "invalid file name: {name:?}"),
         }
     }
 }
@@ -234,10 +343,15 @@ impl std::error::Error for FilePickerError {}
 /// calls it via the macro-generated [`FilePickerClient`].
 ///
 /// The `_owned` variants generated by [`istmo_macros::owned`]
-/// (`pick_file_owned`, `pick_files_owned`, `save_file_owned`) return the
-/// ergonomic [`OwnedPickedFile`] whose [`handle`](OwnedPickedFile) drops
-/// deterministically. Prefer them unless you have a specific reason to
-/// re-ship the raw [`NativeHandleId`].
+/// (`pick_file_owned`, `pick_files_owned`, `save_file_owned`,
+/// `list_files_owned`, `create_file_owned`, `copy_file_owned`) return
+/// the ergonomic [`OwnedPickedFile`] whose [`handle`](OwnedPickedFile)
+/// drops deterministically; the folder methods (`pick_folder_owned`,
+/// `pick_folders_owned`, `list_folders_owned`, `restore_folder_owned`,
+/// `create_folder_owned`, `copy_folder_owned`) return
+/// [`OwnedPickedFolder`] the same way. Prefer them (or the methods on
+/// the owned types) unless you have a specific reason to re-ship the
+/// raw [`NativeHandleId`].
 #[plugin(name = "istmo.file_picker", crate = "::istmo_core")]
 pub trait FilePicker {
     /// Present a single-file picker. `Ok(None)` when the user cancels.
@@ -279,10 +393,177 @@ pub trait FilePicker {
     /// Real filesystem path when the backend can produce one, otherwise
     /// `Ok(None)`.
     ///
+    /// Works for file and folder handles alike.
+    ///
     /// * Desktop → always `Some`.
     /// * iOS / sandboxed macOS → `Some` while security scope is active
     ///   (i.e. while the [`NativeHandle`](istmo_core::NativeHandle) is
-    ///   alive).
+    ///   alive). Writes there should go through the plugin's folder
+    ///   methods, which coordinate them (see the crate docs).
     /// * Android → always `None`; SAF `content://` URIs are not paths.
     async fn path(&self, file: NativeHandleId) -> Result<Option<String>, FilePickerError>;
+
+    /// Present a single-folder picker. `Ok(None)` when the user cancels.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn pick_folder(
+        &self,
+        config: FolderPickConfig,
+    ) -> Result<Option<PickedFolder>, FilePickerError>;
+
+    /// Present a folder picker that returns a list. Empty `Vec` when the
+    /// user cancels.
+    ///
+    /// Multi-select only when [`FolderPickConfig::allow_multiple`] is set
+    /// and the platform allows it (not Android); otherwise the `Vec`
+    /// holds at most one folder.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn pick_folders(
+        &self,
+        config: FolderPickConfig,
+    ) -> Result<Vec<PickedFolder>, FilePickerError>;
+
+    /// The files directly inside `folder`, sorted by name. Each comes
+    /// with its own handle, usable with [`FilePicker::open_read`],
+    /// [`FilePicker::open_write`] and [`FilePicker::path`].
+    #[owned]
+    // Directory listing: a network or FUSE mount, or a cloud provider,
+    // can stall it.
+    #[istmo_macros::blocking]
+    async fn list_files(&self, folder: NativeHandleId) -> Result<Vec<PickedFile>, FilePickerError>;
+
+    /// The folders directly inside `folder`, sorted by name.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn list_folders(
+        &self,
+        folder: NativeHandleId,
+    ) -> Result<Vec<PickedFolder>, FilePickerError>;
+
+    /// A storable token that reopens `folder` after a restart through
+    /// [`FilePicker::restore_folder`].
+    ///
+    /// On Android this keeps the SAF tree grant persisted after every
+    /// handle of the folder drops, until [`FilePicker::forget_folder`];
+    /// a provider that does not allow persisted grants fails with
+    /// [`FilePickerError::PermissionDenied`].
+    #[istmo_macros::blocking]
+    async fn bookmark_folder(
+        &self,
+        folder: NativeHandleId,
+    ) -> Result<FolderBookmark, FilePickerError>;
+
+    /// Reopen a folder from a [`FolderBookmark`]. Fails with
+    /// [`FilePickerError::NotFound`] when the folder is gone and
+    /// [`FilePickerError::PermissionDenied`] when its access was revoked.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn restore_folder(
+        &self,
+        bookmark: FolderBookmark,
+    ) -> Result<PickedFolder, FilePickerError>;
+
+    /// Give back the access a bookmark holds. On Android the persisted
+    /// tree grant is released once no handle of that folder (or of
+    /// anything listed from it) is alive; elsewhere bookmarks hold no
+    /// system resource and this does nothing.
+    async fn forget_folder(&self, bookmark: FolderBookmark) -> Result<(), FilePickerError>;
+
+    /// Create an empty file named `name` directly inside `folder` and
+    /// return it, ready for [`FilePicker::open_write`].
+    ///
+    /// Never replaces an existing entry: when `name` is taken the
+    /// backend picks a free one (`notes (1).txt`, the way Android
+    /// providers do), so the returned [`PickedFile::display_name`] is
+    /// the name actually used. `mime_type` is what Android providers
+    /// create the document as (`application/octet-stream` when `None`;
+    /// some providers append its extension to `name`); other backends
+    /// ignore it.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn create_file(
+        &self,
+        folder: NativeHandleId,
+        name: String,
+        mime_type: Option<String>,
+    ) -> Result<PickedFile, FilePickerError>;
+
+    /// Create an empty folder named `name` directly inside `parent`.
+    /// Like [`FilePicker::create_file`], a taken name is replaced by a
+    /// free one.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn create_folder(
+        &self,
+        parent: NativeHandleId,
+        name: String,
+    ) -> Result<PickedFolder, FilePickerError>;
+
+    /// Rename a file or folder in place and return its new display
+    /// name. The handle keeps naming the item afterwards.
+    ///
+    /// A taken `name` is replaced by a free one, as in
+    /// [`FilePicker::create_file`]. Handles listed from inside a renamed
+    /// folder may stop resolving (list the folder again). On Android
+    /// renaming the picked folder itself can change its document id
+    /// and with it invalidate the tree grant on providers whose ids are
+    /// paths (local storage): pick it again then.
+    #[istmo_macros::blocking]
+    async fn rename(&self, item: NativeHandleId, name: String) -> Result<String, FilePickerError>;
+
+    /// Move a file or folder into `folder` and return its display name
+    /// there (a free one when its name is taken). The handle keeps
+    /// naming the item at its new place.
+    ///
+    /// Android moves only within one provider, and only items whose
+    /// parent it knows: ones listed from or created in a folder, not a
+    /// picked folder itself or a file picked on its own
+    /// ([`FilePickerError::UnsupportedOperation`]).
+    #[istmo_macros::blocking]
+    async fn move_to(
+        &self,
+        item: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<String, FilePickerError>;
+
+    /// Copy a file into `folder` and return the copy (under a free name
+    /// when its name is taken). Android copies only within one
+    /// provider.
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn copy_file(
+        &self,
+        file: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFile, FilePickerError>;
+
+    /// Copy a folder and everything inside it into `folder` and return
+    /// the copy. Same rules as [`FilePicker::copy_file`].
+    #[owned]
+    #[istmo_macros::blocking]
+    async fn copy_folder(
+        &self,
+        source: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFolder, FilePickerError>;
+
+    /// Delete a file, or a folder with everything inside it. The handle
+    /// stays valid as a value but no longer resolves to anything.
+    #[istmo_macros::blocking]
+    async fn delete(&self, item: NativeHandleId) -> Result<(), FilePickerError>;
+}
+
+/// Decode the typed [`FilePickerError`] a backend returned through the
+/// generated client.
+fn map_err<T>(res: Result<T, istmo_core::IstmoError>) -> Result<T, FilePickerError> {
+    match res {
+        Ok(value) => Ok(value),
+        Err(istmo_core::IstmoError::PluginError { bytes }) => {
+            let (err, _) = istmo_core::codec::decode::<FilePickerError>(&bytes)
+                .map_err(|e| FilePickerError::Io(format!("decode plugin error payload: {e}")))?;
+            Err(err)
+        }
+        Err(other) => Err(FilePickerError::Backend(other.to_string())),
+    }
 }

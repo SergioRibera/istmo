@@ -364,6 +364,29 @@
   `FormatTier::cpu_rgb()` (and `FormatRequest::cpu()`, `cpu_frames()`,
   CPU screenshots) accepts it and `DxgiMandatory` next to
   `ShmTransport`.
+- `istmo-file-picker`: folders. `pick_folder` / `pick_folders` return
+  `PickedFolder`s (`NativeHandle<FolderRef>`); `list_files` /
+  `list_folders` hand out the direct children as ordinary `PickedFile`s
+  and more folders; `bookmark_folder` / `restore_folder` /
+  `forget_folder` keep a folder across restarts. Android uses
+  `ACTION_OPEN_DOCUMENT_TREE` and `DocumentsContract` under the tree
+  grant (kept persisted for bookmarked folders), iOS
+  `UIDocumentPickerViewController` for `UTType.folder` with the folder's
+  security scope shared by its children and bookmark data, desktop
+  `rfd` (`FOS_PICKFOLDERS`, `NSOpenPanel` directories, portal
+  `directory: true`). `OwnedPickedFolder::list_files` / `list_folders` /
+  `bookmark` and `FolderBookmark::restore` return `FilePickerError`.
+- `istmo-file-picker`: change picked folders. `create_file`,
+  `create_folder`, `rename`, `move_to`, `copy_file`, `copy_folder` and
+  `delete` on every backend (also as methods on `OwnedPickedFolder` /
+  `OwnedPickedFile`, plus `path()` on both); a taken name becomes
+  `name (1).ext` instead of being replaced, and a renamed or moved
+  entry's handle follows it. Android goes through `DocumentsContract`
+  after checking the document's `FLAG_SUPPORTS_*` /
+  `FLAG_DIR_SUPPORTS_CREATE` (copy and move: API 24, one provider), iOS
+  through `FileManager` inside `NSFileCoordinator` writes, desktop
+  through `std::fs`. New `FilePickerError::InvalidName`; custom
+  `FilePicker` impls must implement the new methods.
 
 ### Fixed
 
@@ -530,6 +553,9 @@
   caller's thread too (so streams and calls reach Rust in the order they
   were made); `istmo_ios_call` answers `ERR` (with an encoded message)
   for a call it could not submit, so the continuation always resumes.
+- `FilePicker` gained the folder methods (`pick_folder`, `pick_folders`,
+  `list_files`, `list_folders`, `bookmark_folder`, `restore_folder`,
+  `forget_folder`); custom backends implement them.
 
 ### Release notes
 

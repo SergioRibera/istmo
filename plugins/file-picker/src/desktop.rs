@@ -45,7 +45,30 @@
 //!   off.
 //! - **MIME of picked files**: [`PickedFile::mime_type`] is guessed from
 //!   the extension through the same table.
+//! - **Folders**: `rfd` drives `IFileOpenDialog` with `FOS_PICKFOLDERS`
+//!   (plus `FOS_ALLOWMULTISELECT` for several), `NSOpenPanel` choosing
+//!   directories only, and the portal `OpenFile` with `directory: true`
+//!   (zenity when no portal answers). Listings follow symlinks and skip
+//!   entries that cannot be stat'ed (dangling links, races with
+//!   deletion). A [`FolderBookmark`] is the folder's path: it reopens
+//!   the folder as long as the path exists and the process may read it,
+//!   which a sandboxed macOS app is only allowed for paths it holds a
+//!   security-scoped bookmark for (not provided here).
+//! - **Changing folders**: the create / rename / move / copy / delete
+//!   methods are plain `std::fs` (see `folder_ops`); a desktop-only app
+//!   can equally take [`FilePicker::path`] and use `std::fs` itself. A
+//!   taken name becomes `name (1).ext` instead of being replaced. A move
+//!   across filesystems copies and then deletes the source.
+//!
+//! # Windows COM
+//!
+//! `rfd` initialises COM as STA on the calling thread for the duration
+//! of each dialog. The dialogs run on the runtime's blocking workers
+//! (`#[istmo::blocking]`), which istmo never joins to the MTA (`WinRT`
+//! users take the implicit MTA through `CoIncrementMTAUsage`), so that
+//! initialisation succeeds.
 
+mod folder_ops;
 mod mime;
 
 use std::collections::HashMap;
@@ -56,8 +79,11 @@ use istmo_core::sync::lock;
 use istmo_core::{NativeHandleId, Runtime};
 
 use crate::{
-    FileFilter, FilePicker, FilePickerError, PickConfig, PickedFile, RawFileHandle, SaveConfig,
+    FileFilter, FilePicker, FilePickerError, FolderBookmark, FolderPickConfig, PickConfig,
+    PickedFile, PickedFolder, RawFileHandle, SaveConfig,
 };
+
+use folder_ops::{Folder, Transfer};
 
 /// Reference `FilePicker` backend for desktop targets.
 ///
@@ -87,9 +113,32 @@ pub struct DesktopFilePicker {
 
 #[derive(Debug, Default)]
 struct DesktopFilePickerInner {
-    files: Mutex<HashMap<u64, PathBuf>>,
+    files: Mutex<HashMap<u64, Held>>,
     /// Runtime the ids come from; set by `install_release_hook`.
     runtime: OnceLock<Weak<Runtime>>,
+}
+
+/// What a handle id stands for.
+#[derive(Debug, Clone)]
+enum Held {
+    File(PathBuf),
+    Folder(PathBuf),
+}
+
+impl Held {
+    const fn path(&self) -> &PathBuf {
+        match self {
+            Self::File(path) | Self::Folder(path) => path,
+        }
+    }
+
+    /// The same kind of entry at `path`.
+    const fn moved_to(&self, path: PathBuf) -> Self {
+        match self {
+            Self::File(_) => Self::File(path),
+            Self::Folder(_) => Self::Folder(path),
+        }
+    }
 }
 
 impl DesktopFilePicker {
@@ -127,7 +176,7 @@ impl DesktopFilePicker {
         lock(&self.inner.files).clear();
     }
 
-    fn alloc(&self, path: PathBuf) -> Result<NativeHandleId, FilePickerError> {
+    fn alloc(&self, held: Held) -> Result<NativeHandleId, FilePickerError> {
         let runtime = self
             .inner
             .runtime
@@ -140,36 +189,70 @@ impl DesktopFilePicker {
                 )
             })?;
         let id = runtime.alloc_native_handle_id();
-        lock(&self.inner.files).insert(id.get(), path);
+        lock(&self.inner.files).insert(id.get(), held);
         Ok(id)
     }
 
-    fn alloc_many(
-        &self,
-        paths: Vec<PathBuf>,
-    ) -> Result<Vec<(PathBuf, NativeHandleId)>, FilePickerError> {
-        paths
-            .into_iter()
-            .map(|p| {
-                let id = self.alloc(p.clone())?;
-                Ok((p, id))
-            })
-            .collect()
+    fn register_file(&self, path: &Path) -> Result<PickedFile, FilePickerError> {
+        let handle = self.alloc(Held::File(path.to_path_buf()))?;
+        Ok(picked_from_path(path, handle))
     }
 
-    fn lookup(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
+    fn register_folder(&self, path: PathBuf) -> Result<PickedFolder, FilePickerError> {
+        let display_name = display_name(&path);
+        let handle = self.alloc(Held::Folder(path))?;
+        Ok(PickedFolder {
+            display_name,
+            handle,
+        })
+    }
+
+    fn lookup(&self, id: NativeHandleId) -> Result<Held, FilePickerError> {
         lock(&self.inner.files)
             .get(&id.get())
             .cloned()
             .ok_or_else(|| FilePickerError::NotFound(format!("handle {}", id.get())))
     }
+
+    /// Point a live handle at the place its entry moved to; a handle
+    /// released meanwhile stays released.
+    fn rebind(&self, id: NativeHandleId, path: PathBuf) {
+        if let Some(held) = lock(&self.inner.files).get_mut(&id.get()) {
+            *held = held.moved_to(path);
+        }
+    }
+
+    fn lookup_file(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
+        match self.lookup(id)? {
+            Held::File(path) => Ok(path),
+            Held::Folder(_) => Err(FilePickerError::UnsupportedOperation(format!(
+                "handle {} is a folder, not a file",
+                id.get()
+            ))),
+        }
+    }
+
+    fn lookup_folder(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
+        match self.lookup(id)? {
+            Held::Folder(path) => Ok(path),
+            Held::File(_) => Err(FilePickerError::UnsupportedOperation(format!(
+                "handle {} is a file, not a folder",
+                id.get()
+            ))),
+        }
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        // A root (`/`, `C:\`) has no file name; show the path itself.
+        || path.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 fn picked_from_path(path: &Path, handle: NativeHandleId) -> PickedFile {
-    let display_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let display_name = display_name(path);
     let size = std::fs::metadata(path).ok().map(|m| m.len());
     let mime_type = path
         .extension()
@@ -292,24 +375,142 @@ fn run_save(config: &SaveConfig) -> Option<PathBuf> {
     build_save_dialog(config).save_file()
 }
 
+fn build_folder_dialog(config: &FolderPickConfig) -> rfd::FileDialog {
+    let mut d = rfd::FileDialog::new();
+    if let Some(t) = &config.dialog_title {
+        d = d.set_title(t);
+    }
+    if let Some(dir) = &config.start_directory_hint {
+        d = d.set_directory(dir);
+    }
+    d
+}
+
+fn run_pick_folders(config: &FolderPickConfig) -> Vec<PathBuf> {
+    let dialog = build_folder_dialog(config);
+    if config.allow_multiple {
+        dialog.pick_folders().unwrap_or_default()
+    } else {
+        dialog.pick_folder().into_iter().collect()
+    }
+}
+
+// ------------------------------------------------------------------ folder contents
+
+/// Kind of a directory entry, after following symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Folder,
+}
+
+/// Paths of the `kind` entries directly inside `dir`, sorted by name.
+fn list_dir(dir: &Path, kind: EntryKind) -> Result<Vec<PathBuf>, FilePickerError> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| io_error(&e, format_args!("read_dir {}", dir.display())))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(&e, format_args!("read_dir {}", dir.display())))?;
+        let path = entry.path();
+        // `fs::metadata` follows symlinks; one that cannot be stat'ed
+        // (dangling, or deleted since the listing) is neither kind.
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let entry_kind = if meta.is_dir() {
+            EntryKind::Folder
+        } else {
+            EntryKind::File
+        };
+        if entry_kind == kind {
+            out.push(path);
+        }
+    }
+    out.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(out)
+}
+
+fn io_error(e: &std::io::Error, ctx: std::fmt::Arguments<'_>) -> FilePickerError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => FilePickerError::NotFound(format!("{ctx}: {e}")),
+        std::io::ErrorKind::PermissionDenied => {
+            FilePickerError::PermissionDenied(format!("{ctx}: {e}"))
+        }
+        _ => FilePickerError::Io(format!("{ctx}: {e}")),
+    }
+}
+
+// ------------------------------------------------------------------ bookmarks
+
+/// A desktop [`FolderBookmark`]: a version byte, then the path in the
+/// platform's native encoding (unix bytes, Windows UTF-16LE), so paths
+/// that are not UTF-8 survive.
+#[derive(Debug, PartialEq, Eq)]
+struct PathBookmark(PathBuf);
+
+impl PathBookmark {
+    const VERSION: u8 = 1;
+}
+
+impl From<PathBookmark> for FolderBookmark {
+    fn from(PathBookmark(path): PathBookmark) -> Self {
+        let mut bytes = vec![PathBookmark::VERSION];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            bytes.extend_from_slice(path.as_os_str().as_bytes());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            bytes.extend(path.as_os_str().encode_wide().flat_map(u16::to_le_bytes));
+        }
+        Self { bytes }
+    }
+}
+
+impl TryFrom<&FolderBookmark> for PathBookmark {
+    type Error = FilePickerError;
+
+    fn try_from(bookmark: &FolderBookmark) -> Result<Self, Self::Error> {
+        let invalid = || FilePickerError::NotFound("not a desktop folder bookmark".into());
+        let (&version, encoded) = bookmark.bytes.split_first().ok_or_else(invalid)?;
+        if version != Self::VERSION || encoded.is_empty() {
+            return Err(invalid());
+        }
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(encoded))
+        };
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt;
+            let (units, rest) = encoded.as_chunks::<2>();
+            if !rest.is_empty() {
+                return Err(invalid());
+            }
+            let wide: Vec<u16> = units.iter().copied().map(u16::from_le_bytes).collect();
+            PathBuf::from(std::ffi::OsString::from_wide(&wide))
+        };
+        Ok(Self(path))
+    }
+}
+
 // ------------------------------------------------------------------ FilePicker impl
 
 impl FilePicker for DesktopFilePicker {
     async fn pick_file(&self, config: PickConfig) -> Result<Option<PickedFile>, FilePickerError> {
-        let Some(path) = run_pick_single(&config) else {
-            return Ok(None);
-        };
-        let handle = self.alloc(path.clone())?;
-        Ok(Some(picked_from_path(&path, handle)))
+        run_pick_single(&config)
+            .map(|path| self.register_file(&path))
+            .transpose()
     }
 
     async fn pick_files(&self, config: PickConfig) -> Result<Vec<PickedFile>, FilePickerError> {
-        let paths = run_pick_multi(&config);
-        Ok(self
-            .alloc_many(paths)?
+        run_pick_multi(&config)
             .into_iter()
-            .map(|(p, id)| picked_from_path(&p, id))
-            .collect())
+            .map(|path| self.register_file(&path))
+            .collect()
     }
 
     async fn save_file(&self, config: SaveConfig) -> Result<Option<PickedFile>, FilePickerError> {
@@ -327,12 +528,11 @@ impl FilePicker for DesktopFilePicker {
                 .map(|_| ()),
             "create save target",
         )?;
-        let handle = self.alloc(path.clone())?;
-        Ok(Some(picked_from_path(&path, handle)))
+        self.register_file(&path).map(Some)
     }
 
     async fn open_read(&self, file: NativeHandleId) -> Result<RawFileHandle, FilePickerError> {
-        let path = self.lookup(file)?;
+        let path = self.lookup_file(file)?;
         let f = map_io(std::fs::File::open(&path), "open_read")?;
         Ok(RawFileHandle {
             raw: raw_from_file(f),
@@ -340,7 +540,7 @@ impl FilePicker for DesktopFilePicker {
     }
 
     async fn open_write(&self, file: NativeHandleId) -> Result<RawFileHandle, FilePickerError> {
-        let path = self.lookup(file)?;
+        let path = self.lookup_file(file)?;
         let f = map_io(
             std::fs::OpenOptions::new()
                 .write(true)
@@ -354,15 +554,153 @@ impl FilePicker for DesktopFilePicker {
     }
 
     async fn path(&self, file: NativeHandleId) -> Result<Option<String>, FilePickerError> {
-        let path = self.lookup(file)?;
-        Ok(Some(path.to_string_lossy().into_owned()))
+        let held = self.lookup(file)?;
+        Ok(Some(held.path().to_string_lossy().into_owned()))
+    }
+
+    async fn pick_folder(
+        &self,
+        config: FolderPickConfig,
+    ) -> Result<Option<PickedFolder>, FilePickerError> {
+        build_folder_dialog(&config)
+            .pick_folder()
+            .map(|path| self.register_folder(path))
+            .transpose()
+    }
+
+    async fn pick_folders(
+        &self,
+        config: FolderPickConfig,
+    ) -> Result<Vec<PickedFolder>, FilePickerError> {
+        run_pick_folders(&config)
+            .into_iter()
+            .map(|path| self.register_folder(path))
+            .collect()
+    }
+
+    async fn list_files(&self, folder: NativeHandleId) -> Result<Vec<PickedFile>, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        list_dir(&dir, EntryKind::File)?
+            .into_iter()
+            .map(|path| self.register_file(&path))
+            .collect()
+    }
+
+    async fn list_folders(
+        &self,
+        folder: NativeHandleId,
+    ) -> Result<Vec<PickedFolder>, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        list_dir(&dir, EntryKind::Folder)?
+            .into_iter()
+            .map(|path| self.register_folder(path))
+            .collect()
+    }
+
+    async fn bookmark_folder(
+        &self,
+        folder: NativeHandleId,
+    ) -> Result<FolderBookmark, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        Ok(PathBookmark(dir).into())
+    }
+
+    async fn restore_folder(
+        &self,
+        bookmark: FolderBookmark,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let PathBookmark(dir) = PathBookmark::try_from(&bookmark)?;
+        let meta = std::fs::metadata(&dir)
+            .map_err(|e| io_error(&e, format_args!("restore {}", dir.display())))?;
+        if !meta.is_dir() {
+            return Err(FilePickerError::NotFound(format!(
+                "{} is no longer a folder",
+                dir.display()
+            )));
+        }
+        self.register_folder(dir)
+    }
+
+    async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
+        // A path holds no system resource.
+        Ok(())
+    }
+
+    async fn create_file(
+        &self,
+        folder: NativeHandleId,
+        name: String,
+        _mime_type: Option<String>,
+    ) -> Result<PickedFile, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).create_file(&name)?;
+        self.register_file(&path)
+    }
+
+    async fn create_folder(
+        &self,
+        parent: NativeHandleId,
+        name: String,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let dir = self.lookup_folder(parent)?;
+        let path = Folder(&dir).create_folder(&name)?;
+        self.register_folder(path)
+    }
+
+    async fn rename(&self, item: NativeHandleId, name: String) -> Result<String, FilePickerError> {
+        let held = self.lookup(item)?;
+        let path = folder_ops::rename(held.path(), &name)?;
+        let display = display_name(&path);
+        self.rebind(item, path);
+        Ok(display)
+    }
+
+    async fn move_to(
+        &self,
+        item: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<String, FilePickerError> {
+        let held = self.lookup(item)?;
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).receive(held.path(), &display_name(held.path()), Transfer::Move)?;
+        let display = display_name(&path);
+        self.rebind(item, path);
+        Ok(display)
+    }
+
+    async fn copy_file(
+        &self,
+        file: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFile, FilePickerError> {
+        let source = self.lookup_file(file)?;
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).receive(&source, &display_name(&source), Transfer::Copy)?;
+        self.register_file(&path)
+    }
+
+    async fn copy_folder(
+        &self,
+        source: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let source = self.lookup_folder(source)?;
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).receive(&source, &display_name(&source), Transfer::Copy)?;
+        self.register_folder(path)
+    }
+
+    async fn delete(&self, item: NativeHandleId) -> Result<(), FilePickerError> {
+        folder_ops::delete(self.lookup(item)?.path())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_extensions, name_with_extension};
-    use crate::FileFilter;
+    use std::path::PathBuf;
+
+    use super::{EntryKind, PathBookmark, filter_extensions, list_dir, name_with_extension};
+    use crate::{FileFilter, FilePickerError, FolderBookmark};
 
     fn filter(extensions: &[&str], mime_types: &[&str]) -> FileFilter {
         FileFilter {
@@ -427,5 +765,54 @@ mod tests {
             name_with_extension("export", Some("application/x-nope")),
             "export"
         );
+    }
+
+    #[test]
+    fn bookmark_round_trips_the_path() {
+        let path = PathBuf::from("/some/dir with spaces/ñ");
+        let bookmark = FolderBookmark::from(PathBookmark(path.clone()));
+        assert_eq!(
+            PathBookmark::try_from(&bookmark).expect("decodes"),
+            PathBookmark(path)
+        );
+    }
+
+    #[test]
+    fn foreign_bookmarks_are_rejected() {
+        for bytes in [vec![], vec![PathBookmark::VERSION], vec![0xff, b'/']] {
+            assert!(matches!(
+                PathBookmark::try_from(&FolderBookmark { bytes }),
+                Err(FilePickerError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn listing_splits_files_and_folders_sorted() {
+        let root = std::env::temp_dir().join(format!(
+            "istmo-file-picker-list-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(root.join("b-dir")).expect("mkdir");
+        std::fs::create_dir_all(root.join("a-dir")).expect("mkdir");
+        std::fs::write(root.join("z.txt"), b"z").expect("write");
+        std::fs::write(root.join("c.txt"), b"c").expect("write");
+
+        let names = |kind| {
+            list_dir(&root, kind)
+                .expect("list")
+                .iter()
+                .map(|p| p.file_name().expect("name").to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(EntryKind::File), ["c.txt", "z.txt"]);
+        assert_eq!(names(EntryKind::Folder), ["a-dir", "b-dir"]);
+
+        assert!(matches!(
+            list_dir(&root.join("missing"), EntryKind::File),
+            Err(FilePickerError::NotFound(_))
+        ));
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }
