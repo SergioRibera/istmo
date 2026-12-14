@@ -120,7 +120,7 @@ pub struct SystemVpnCapabilities {
     /// [`DisconnectCause`] is reported (iOS 16+; Android 13+).
     pub disconnect_cause: bool,
     /// [`NetworkOptions::exclude_local_networks`](crate::NetworkOptions::exclude_local_networks)
-    /// is honoured (iOS 14+; Android 13+).
+    /// is honoured (iOS 14.2+; Android 13+).
     pub exclude_local_networks: bool,
 }
 

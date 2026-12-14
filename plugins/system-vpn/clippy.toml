@@ -1,0 +1,2 @@
+# Protocol names, not code items.
+doc-valid-idents = ["IKEv1", "IKEv2", "IPsec", ".."]

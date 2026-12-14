@@ -44,7 +44,7 @@ impl Secret {
         Self::Value(value.into().into_bytes())
     }
 
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         match self {
             Self::Value(bytes) | Self::KeychainRef(bytes) => bytes.is_empty(),
         }
@@ -123,7 +123,7 @@ impl fmt::Debug for Identity {
 }
 
 impl Identity {
-    fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         match self {
             Self::Pkcs12(Pkcs12Archive { data, .. }) | Self::KeychainRef(data) => data.is_empty(),
             Self::AndroidKeyChain(alias) => alias.is_empty(),
@@ -154,7 +154,7 @@ pub enum Encryption {
     Aes256Cbc,
     Aes128Gcm,
     Aes256Gcm,
-    /// iOS 14+, Android 12+.
+    /// iOS 13+, Android 12+.
     ChaCha20Poly1305,
 }
 
@@ -233,7 +233,6 @@ pub struct Ikev2Config {
 impl Ikev2Config {
     /// An IKEv2 configuration for `server` (host name or address),
     /// expecting the server to identify as `remote_id`.
-    #[must_use]
     pub fn builder(
         server: impl Into<String>,
         remote_id: impl Into<String>,
@@ -354,7 +353,7 @@ impl Ikev2ConfigBuilder {
         self
     }
 
-    /// Largest tunnel MTU (iOS 15+ `mtu`; Android `setMaxMtu`). At
+    /// Largest tunnel MTU (iOS 14+ `mtu`; Android `setMaxMtu`). At
     /// least [`MIN_MTU`].
     pub const fn mtu(mut self, mtu: u16) -> Self {
         self.0.mtu = Some(mtu);
@@ -447,7 +446,6 @@ pub struct IpSecConfig {
 }
 
 impl IpSecConfig {
-    #[must_use]
     pub fn builder(server: impl Into<String>, auth: IpSecAuth) -> IpSecConfigBuilder {
         IpSecConfigBuilder(Self {
             server: server.into(),
@@ -538,7 +536,7 @@ pub struct NetworkOptions {
     /// iOS 14+ `includeAllNetworks`: everything goes through the tunnel,
     /// nothing leaks while it is down.
     pub include_all_networks: bool,
-    /// iOS 14+ `excludeLocalNetworks`; Android 13+
+    /// iOS 14.2+ `excludeLocalNetworks`; Android 13+
     /// `setLocalRoutesExcluded` (needs [`Self::bypassable`] there).
     pub exclude_local_networks: bool,
     /// iOS `disconnectOnSleep`.
