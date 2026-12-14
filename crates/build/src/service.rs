@@ -1,5 +1,9 @@
 use std::fmt::Write as _;
 
+/// `<meta-data>` name under which a generated `<service>` element carries
+/// its plugin id (`IstmoRuntime.SERVICE_ID_META_DATA` on the Kotlin side).
+pub const SERVICE_ID_META_DATA: &str = "dev.istmo.service.id";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceContract {
     pub plugin_id: String,
@@ -162,7 +166,7 @@ fn render_manifest(contract: &ServiceContract) -> String {
     }
     let _ = writeln!(out, "<service");
     for (i, (name, value)) in attrs.iter().enumerate() {
-        let terminator = if i + 1 == attrs.len() { " />" } else { "" };
+        let terminator = if i + 1 == attrs.len() { ">" } else { "" };
         let _ = writeln!(
             out,
             "    {name}=\"{value}\"{terminator}",
@@ -170,5 +174,13 @@ fn render_manifest(contract: &ServiceContract) -> String {
             value = crate::xml::escape(value),
         );
     }
+    // How `istmo.service_control` backends find the class of a service
+    // they are asked about by plugin id.
+    let _ = writeln!(
+        out,
+        "    <meta-data android:name=\"{SERVICE_ID_META_DATA}\" android:value=\"{}\" />",
+        crate::xml::escape(&contract.plugin_id),
+    );
+    let _ = writeln!(out, "</service>");
     out
 }

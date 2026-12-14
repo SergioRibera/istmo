@@ -183,7 +183,9 @@ pub use crate::plugin_registry::{
     RegistryEntry, generate_kotlin_plugin_registry, generate_swift_plugin_registry,
 };
 pub use crate::rust::generate_rust_types;
-pub use crate::service::{AndroidServiceArtifacts, ServiceContract, generate_android_service};
+pub use crate::service::{
+    AndroidServiceArtifacts, SERVICE_ID_META_DATA, ServiceContract, generate_android_service,
+};
 pub use crate::swift::{generate_swift, generate_swift_client};
 pub use crate::swift_host::generate_swift_host;
 pub use crate::swift_types::{
