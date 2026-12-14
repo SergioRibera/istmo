@@ -25,6 +25,12 @@ Android, que no tienen ruta en el sistema de archivos.
 
 También se eligen carpetas: ver [Carpetas](#carpetas).
 
+No hay backend web (`wasm32`), ni para archivos ni para carpetas: las
+lecturas y escrituras pasan por file descriptors, que los navegadores
+no tienen. Un host web elegiría con `showDirectoryPicker` (Chromium) o
+con un `<input webkitdirectory>` (todos los navegadores) y antes
+necesita una ruta de lectura por bytes.
+
 El plugin no declara `[min_versions]`. Un file descriptor solo tiene
 sentido dentro del proceso que lo abrió, así que el plugin está fijado
 a `default_deployment = "local"` — no lo muevas a un proceso `:remote`.

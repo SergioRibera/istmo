@@ -24,6 +24,12 @@ have no filesystem path.
 
 Folders are picked too: see [Folders](#folders).
 
+There is no web (`wasm32`) backend, for files or folders: reads and
+writes go through file descriptors, which browsers do not have. A web
+host would pick with `showDirectoryPicker` (Chromium) or an
+`<input webkitdirectory>` (every browser) and needs a byte-oriented
+read path first.
+
 The plugin declares no `[min_versions]`. File descriptors only make
 sense inside the process that opened them, so the plugin is pinned to
 `default_deployment = "local"` — do not move it to a `:remote` process.
