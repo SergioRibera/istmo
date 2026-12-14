@@ -57,7 +57,7 @@ mod ios {
     /// `UISceneActivationStateForegroundActive`.
     const FOREGROUND_ACTIVE: isize = 0;
 
-    /// `_mtm` proves the caller is on the main thread, which every UIKit
+    /// `_mtm` proves the caller is on the main thread, which every `UIKit`
     /// message below requires.
     pub(super) fn read_key_window_insets(_mtm: MainThreadMarker) -> Option<SafeAreaInsets> {
         // `connectedScenes.allObjects` and `windows` hand out
