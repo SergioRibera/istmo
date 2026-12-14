@@ -39,7 +39,10 @@ fn assert_golden(file: &str, actual: &str) {
 
 #[test]
 fn swift_types() {
-    assert_golden("file_picker_types.swift", &generate_swift_types(&contract()));
+    assert_golden(
+        "file_picker_types.swift",
+        &generate_swift_types(&contract()),
+    );
 }
 
 #[test]
