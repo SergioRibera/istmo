@@ -144,19 +144,20 @@ pub(super) fn render_install(contract: &DesktopServiceContract) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "# Environment variables — sc.exe cannot set them; write to the registry instead.",
+            "# Environment variables: sc.exe cannot set them; the SCM reads the service key's `Environment` value.",
         );
-        let key = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}\\Environment");
-        let _ = writeln!(out, "New-Item -Path {} -Force | Out-Null", quote_ps(&key));
-        for (k, v) in &contract.env {
-            let _ = writeln!(
-                out,
-                "New-ItemProperty -Path {key} -Name {name} -Value {val} -PropertyType String -Force | Out-Null",
-                key = quote_ps(&key),
-                name = quote_ps(k),
-                val = quote_ps(v),
-            );
-        }
+        let key = format!("HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{name}");
+        let entries: Vec<String> = contract
+            .env
+            .iter()
+            .map(|(k, v)| quote_ps(&format!("{k}={v}")))
+            .collect();
+        let _ = writeln!(
+            out,
+            "New-ItemProperty -Path {key} -Name 'Environment' -Value @({entries}) -PropertyType MultiString -Force | Out-Null",
+            key = quote_ps(&key),
+            entries = entries.join(", "),
+        );
     }
     out
 }

@@ -7,7 +7,5 @@ sc.exe description dev.acequia.coordinator 'acequia coordinator'
 sc.exe failure dev.acequia.coordinator reset= 60 actions= restart/5000/restart/5000/restart/5000
 sc.exe failureflag dev.acequia.coordinator 1
 
-# Environment variables — sc.exe cannot set them; write to the registry instead.
-New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\dev.acequia.coordinator\Environment' -Force | Out-Null
-New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\dev.acequia.coordinator\Environment' -Name 'XDG_STATE_HOME' -Value '/var/lib/acequia-coordinator' -PropertyType String -Force | Out-Null
-New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\dev.acequia.coordinator\Environment' -Name 'XDG_CONFIG_HOME' -Value '/etc/acequia-coordinator' -PropertyType String -Force | Out-Null
+# Environment variables: sc.exe cannot set them; the SCM reads the service key's `Environment` value.
+New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\dev.acequia.coordinator' -Name 'Environment' -Value @('XDG_STATE_HOME=/var/lib/acequia-coordinator', 'XDG_CONFIG_HOME=/etc/acequia-coordinator') -PropertyType MultiString -Force | Out-Null
