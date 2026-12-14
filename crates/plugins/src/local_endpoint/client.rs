@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,7 +102,11 @@ pub(super) fn subscribe(
         .name("istmo-endpoint-events".to_owned())
         .spawn(move || receive_events(conn, &events_tx, &limits))
         .map_err(EndpointError::io("spawning the event thread"))?;
-    Ok(Subscription { snapshot, events })
+    Ok(Subscription {
+        snapshot,
+        events,
+        ended: AtomicBool::new(false),
+    })
 }
 
 /// Read events into `events` until the server closes the connection or
@@ -151,6 +156,10 @@ fn receive_events<C: Connection>(
 pub struct Subscription {
     snapshot: Vec<u8>,
     events: flume::Receiver<Result<Vec<u8>, EndpointError>>,
+    /// Set once an error ended the subscription. The reader thread sends
+    /// that error before its sender is gone, so the channel alone could
+    /// still look empty right after it.
+    ended: AtomicBool,
 }
 
 impl Subscription {
@@ -170,7 +179,11 @@ impl Subscription {
     /// [`EndpointError::TooLarge`] / [`EndpointError::Io`] when the
     /// server broke the protocol or the connection failed.
     pub fn recv(&self) -> Result<Vec<u8>, EndpointError> {
-        self.events.recv().unwrap_or(Err(EndpointError::Closed))
+        if self.has_ended() {
+            return Err(EndpointError::Closed);
+        }
+        self.settle(self.events.recv().ok())
+            .unwrap_or(Err(EndpointError::Closed))
     }
 
     /// The next event, or `None` after `timeout`.
@@ -179,10 +192,13 @@ impl Subscription {
     ///
     /// As [`Self::recv`].
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Vec<u8>>, EndpointError> {
+        if self.has_ended() {
+            return Err(EndpointError::Closed);
+        }
         match self.events.recv_timeout(timeout) {
-            Ok(event) => event.map(Some),
+            Ok(event) => self.end_on_error(event).map(Some),
             Err(flume::RecvTimeoutError::Timeout) => Ok(None),
-            Err(flume::RecvTimeoutError::Disconnected) => Err(EndpointError::Closed),
+            Err(flume::RecvTimeoutError::Disconnected) => self.closed(),
         }
     }
 
@@ -192,10 +208,13 @@ impl Subscription {
     ///
     /// As [`Self::recv`].
     pub fn try_recv(&self) -> Result<Option<Vec<u8>>, EndpointError> {
+        if self.has_ended() {
+            return Err(EndpointError::Closed);
+        }
         match self.events.try_recv() {
-            Ok(event) => event.map(Some),
+            Ok(event) => self.end_on_error(event).map(Some),
             Err(flume::TryRecvError::Empty) => Ok(None),
-            Err(flume::TryRecvError::Disconnected) => Err(EndpointError::Closed),
+            Err(flume::TryRecvError::Disconnected) => self.closed(),
         }
     }
 
@@ -205,10 +224,47 @@ impl Subscription {
     ///
     /// As [`Self::recv`].
     pub async fn recv_async(&self) -> Result<Vec<u8>, EndpointError> {
-        self.events
-            .recv_async()
-            .await
-            .unwrap_or(Err(EndpointError::Closed))
+        if self.has_ended() {
+            return Err(EndpointError::Closed);
+        }
+        let received = self.events.recv_async().await.ok();
+        self.settle(received).unwrap_or(Err(EndpointError::Closed))
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// Remember that the subscription ended, then report it.
+    fn closed<T>(&self) -> Result<T, EndpointError> {
+        self.ended.store(true, Ordering::Release);
+        Err(EndpointError::Closed)
+    }
+
+    /// Pass `event` on; an error ends the subscription for good.
+    fn end_on_error(
+        &self,
+        event: Result<Vec<u8>, EndpointError>,
+    ) -> Result<Vec<u8>, EndpointError> {
+        if event.is_err() {
+            self.ended.store(true, Ordering::Release);
+        }
+        event
+    }
+
+    /// What a blocking receive got: an event, or `None` once the reader
+    /// thread is gone (which also ends the subscription).
+    fn settle(
+        &self,
+        received: Option<Result<Vec<u8>, EndpointError>>,
+    ) -> Option<Result<Vec<u8>, EndpointError>> {
+        match received {
+            Some(event) => Some(self.end_on_error(event)),
+            None => {
+                self.ended.store(true, Ordering::Release);
+                None
+            }
+        }
     }
 }
 
