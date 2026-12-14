@@ -283,41 +283,102 @@ listo en cuanto corre `on_start`; `Readiness::Explicit` espera a
 `ctx.ready()`, que es lo que necesita `Type=notify`. `ctx.watchdog()`
 envía `WATCHDOG=1` cuando la unidad define `WatchdogSec=`
 (`ctx.watchdog_interval()` lee `WATCHDOG_USEC`); `ctx.manager()` dice qué
-gestor ejecuta el proceso. El host también responde a
-`istmo.service_control`: `stop_self` detiene el proceso, las llamadas de
-notificación en primer plano tienen éxito sin hacer nada y los wake
-locks fallan con `ServiceControlError::Platform`.
+gestor ejecuta el proceso. El host también responde a las llamadas de
+`istmo.service_control` sobre su propio servicio: `stop_self` detiene el
+proceso, las llamadas de notificación en primer plano tienen éxito sin
+hacer nada y los wake locks fallan con `ServiceControlError::Platform`.
+Las llamadas por nombre de abajo siguen funcionando dentro del servicio.
 
 ## Estado y control del servicio desde la app
 
-Una app que vigila su daemon (un cliente VPN y su servicio privilegiado)
-le pregunta al sistema mediante `istmo.system_services`:
+El mismo contrato, `istmo.service_control`, controla un servicio desde
+fuera. Una app que vigila su daemon (un cliente VPN y su servicio
+privilegiado) le pregunta al sistema por nombre, sin registrar nada: todo
+runtime de escritorio trae `DesktopServiceControl`.
 
 ```rust
-use istmo::plugins::{
-    DesktopSystemServices, SystemServiceError, SystemServiceState, SystemServicesClient,
-    SystemServicesHost,
-};
+use istmo::plugins::{ServiceControlClient, ServiceState};
 
-runtime.register_host(SystemServicesHost::new(DesktopSystemServices));
-let services = SystemServicesClient::from_runtime(&runtime)?;
+let services = ServiceControlClient::from_runtime(&runtime)?;
 let status = services.status("acequia-service".into()).await?;
-if status.state != SystemServiceState::Running {
-    services.start("acequia-service".into()).await?; // AccessDenied without the rights
+if status.state != ServiceState::Running {
+    services.start("acequia-service".into()).await?; // AccessDenied sin permisos
 }
 ```
 
-`status` no necesita privilegios y devuelve `SystemServiceStatus {
-state, pid }` (`NotInstalled`, `Stopped`, `Starting`, `Running`,
-`Stopping`, `Failed`). `start` y `stop` llegan hasta donde la política
-del sistema lo permite: `systemctl --no-ask-password` en Linux (un
-rechazo de polkit es `SystemServiceError::AccessDenied`, nunca un pedido
-de contraseña), `launchctl bootstrap` / `kickstart` / `bootout` en el
-dominio `system` de macOS, `StartService` / `ControlService` en Windows.
-Las llamadas se bloquean en el gestor de servicios y corren en un worker
-bloqueante. Móvil y web registran `UnavailableSystemServices`
-(`SystemServiceError::Unsupported`). Instalar y quitar servicios queda
-en manos del instalador.
+`status` no necesita privilegios y devuelve `ServiceStatus { state, pid }`
+(`NotInstalled`, `Stopped`, `Starting`, `Running`, `Stopping`,
+`Failed`). `start` y `stop` llegan hasta donde la política del sistema lo
+permite: `systemctl --no-ask-password` en Linux (un rechazo de polkit es
+`ServiceControlError::AccessDenied`, nunca un pedido de contraseña),
+`launchctl bootstrap` / `kickstart` / `bootout` en el dominio `system` de
+macOS, `StartService` / `ControlService` en Windows. Los nombres se
+validan primero (`InvalidName`); un servicio que no existe es
+`NotInstalled`. Las llamadas se bloquean en el gestor de servicios y
+corren en un worker bloqueante. Instalar y quitar servicios queda en
+manos del instalador.
+
+Cómo encajan las piezas:
+
+| Dónde | Registro | Llamadas por nombre | Llamadas sobre sí mismo |
+|---|---|---|---|
+| cualquier proceso de escritorio | automático (`DesktopServiceControl`) | systemd, launchd, el SCM | `UnknownService` |
+| un proceso con `ServiceHost` | `ServiceHost::run` (reemplaza al anterior) | las mismas | su propio servicio |
+| la app registró su propio host | `runtime.register_host(...)` | lo que responda | lo que responda |
+
+`DesktopServiceControl::install(&runtime)` vuelve a poner el host por
+defecto si la app lo reemplazó.
+
+## Entregar los servicios al instalador
+
+Declara los servicios una vez, en el `build.rs` del crate que los
+distribuye, y deja que istmo-build los escriba para el instalador:
+
+```rust
+fn main() {
+    istmo_build::emit_with(istmo_build::AppOpts {
+        desktop_services: vec![coordinator(), client_service()],
+        ..Default::default()
+    });
+}
+```
+
+`emit` valida cada contrato y escribe `desktop-services.json` junto a
+`Cargo.toml` (`istmo_build::desktop::DESKTOP_SERVICES_FILE`); súbelo al
+repositorio, los instaladores lo leen del árbol de fuentes.
+`istmo_build::desktop::DesktopServices::from(vec![...]).write(path)` lo
+escribe en otra ruta. El archivo es JSON versionado:
+
+```json
+{
+  "format": "istmo-desktop-services",
+  "version": 1,
+  "services": [
+    {
+      "name": "acequia-coordinator",
+      "label": "dev.acequia.coordinator",
+      "exec_path": "/usr/bin/acequia-coordinator",
+      "args": ["--config", "/etc/acequia-coordinator/coordinator.toml"],
+      "restart": "on-failure",
+      "restart_delay_ms": 5000,
+      "start_type": "auto",
+      "scope": "system",
+      "systemd": { "service_type": "notify", "dynamic_user": true, "...": "..." },
+      "launchd": { "process_type": "Interactive", "...": "..." },
+      "windows": { "account": "LocalSystem", "failure_actions": [], "...": "..." }
+    }
+  ]
+}
+```
+
+Los campos son los del contrato en `snake_case`, las duraciones van en
+milisegundos (`*_ms`), los enums son las cadenas que usan los gestores
+(`on-failure`, `CAP_NET_ADMIN`, `AF_INET`, `read-only`), los modos de
+directorio son cadenas octales (`"0700"`) y todos los campos están
+siempre presentes, así un lector puede rechazar claves que no conoce. La
+versión sube cuando un campo cambia de significado o desaparece.
+nix-bundle-app importa el archivo como entradas de `info.services` (ver
+su README, "Services declared by an istmo app").
 
 ## Entrada de escritorio XDG
 

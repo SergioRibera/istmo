@@ -278,39 +278,100 @@ as soon as `on_start` runs; `Readiness::Explicit` waits for
 `ctx.ready()`, which `Type=notify` needs. `ctx.watchdog()` sends
 `WATCHDOG=1` when the unit sets `WatchdogSec=` (`ctx.watchdog_interval()`
 reads `WATCHDOG_USEC`); `ctx.manager()` tells which manager runs the
-process. The host also answers `istmo.service_control`: `stop_self`
-stops the process, the foreground notification calls succeed and do
-nothing, wake locks fail with `ServiceControlError::Platform`.
+process. The host also answers the self-oriented `istmo.service_control`
+calls for its service: `stop_self` stops the process, the foreground
+notification calls succeed and do nothing, wake locks fail with
+`ServiceControlError::Platform`. The by-name calls below keep working
+inside the service.
 
 ## Service status and control from the app
 
-An app watching its daemon (a VPN client and its privileged service)
-asks the system through `istmo.system_services`:
+The same contract, `istmo.service_control`, controls a service from
+outside. An app watching its daemon (a VPN client and its privileged
+service) asks the system by name, with nothing to register: every
+desktop runtime comes with `DesktopServiceControl`.
 
 ```rust
-use istmo::plugins::{
-    DesktopSystemServices, SystemServiceError, SystemServiceState, SystemServicesClient,
-    SystemServicesHost,
-};
+use istmo::plugins::{ServiceControlClient, ServiceState};
 
-runtime.register_host(SystemServicesHost::new(DesktopSystemServices));
-let services = SystemServicesClient::from_runtime(&runtime)?;
+let services = ServiceControlClient::from_runtime(&runtime)?;
 let status = services.status("acequia-service".into()).await?;
-if status.state != SystemServiceState::Running {
+if status.state != ServiceState::Running {
     services.start("acequia-service".into()).await?; // AccessDenied without the rights
 }
 ```
 
-`status` needs no privileges and returns `SystemServiceStatus { state,
-pid }` (`NotInstalled`, `Stopped`, `Starting`, `Running`, `Stopping`,
+`status` needs no privileges and returns `ServiceStatus { state, pid }`
+(`NotInstalled`, `Stopped`, `Starting`, `Running`, `Stopping`,
 `Failed`). `start` and `stop` go as far as the system's policy allows:
 `systemctl --no-ask-password` on Linux (a polkit refusal is
-`SystemServiceError::AccessDenied`, never a password prompt), `launchctl
+`ServiceControlError::AccessDenied`, never a password prompt), `launchctl
 bootstrap` / `kickstart` / `bootout` in the `system` domain on macOS,
-`StartService` / `ControlService` on Windows. The calls block on the
-service manager and run on a blocking worker. Mobile and web register
-`UnavailableSystemServices` (`SystemServiceError::Unsupported`).
-Installing and removing services is left to the installer.
+`StartService` / `ControlService` on Windows. Names are checked first
+(`InvalidName`); a missing service is `NotInstalled`. The calls block on
+the service manager and run on a blocking worker. Installing and
+removing services is left to the installer.
+
+How the pieces fit:
+
+| Where | Registered | By-name calls | Self-oriented calls |
+|---|---|---|---|
+| any desktop process | automatically (`DesktopServiceControl`) | systemd, launchd, the SCM | `UnknownService` |
+| a `ServiceHost` process | by `ServiceHost::run` (replaces the above) | the same | its own service |
+| the app registered its own host | `runtime.register_host(...)` | whatever it answers | whatever it answers |
+
+`DesktopServiceControl::install(&runtime)` puts the default back after
+an app replaced it.
+
+## Handing the services to the installer
+
+Declare the services once, in the `build.rs` of the crate that ships
+them, and let istmo-build write them for the installer:
+
+```rust
+fn main() {
+    istmo_build::emit_with(istmo_build::AppOpts {
+        desktop_services: vec![coordinator(), client_service()],
+        ..Default::default()
+    });
+}
+```
+
+`emit` validates every contract and writes `desktop-services.json` next
+to `Cargo.toml` (`istmo_build::desktop::DESKTOP_SERVICES_FILE`); commit
+it, installers read it from the source tree.
+`istmo_build::desktop::DesktopServices::from(vec![...]).write(path)`
+writes it anywhere else. The file is versioned JSON:
+
+```json
+{
+  "format": "istmo-desktop-services",
+  "version": 1,
+  "services": [
+    {
+      "name": "acequia-coordinator",
+      "label": "dev.acequia.coordinator",
+      "exec_path": "/usr/bin/acequia-coordinator",
+      "args": ["--config", "/etc/acequia-coordinator/coordinator.toml"],
+      "restart": "on-failure",
+      "restart_delay_ms": 5000,
+      "start_type": "auto",
+      "scope": "system",
+      "systemd": { "service_type": "notify", "dynamic_user": true, "...": "..." },
+      "launchd": { "process_type": "Interactive", "...": "..." },
+      "windows": { "account": "LocalSystem", "failure_actions": [], "...": "..." }
+    }
+  ]
+}
+```
+
+Field names are the contract's in `snake_case`, durations are
+milliseconds (`*_ms`), enums are the strings the managers use
+(`on-failure`, `CAP_NET_ADMIN`, `AF_INET`, `read-only`), directory modes
+are octal strings (`"0700"`), and every field is always present so a
+reader can refuse keys it does not know. The version goes up when a
+field changes meaning or disappears. nix-bundle-app imports the file as
+`info.services` entries (see its README, "Services declared by an istmo app").
 
 ## XDG desktop entry
 

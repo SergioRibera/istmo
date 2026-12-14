@@ -27,15 +27,28 @@
   controls, `SERVICE_STOP_PENDING` with the stop timeout as wait hint, a
   service-specific exit code on failure) or in the foreground (Ctrl+C).
   `Readiness::{OnStart, Explicit}`; `ServiceHostError`. The host answers
-  `istmo.service_control` on desktop (`stop_self` stops the process).
+  the self-oriented `istmo.service_control` calls for its service
+  (`stop_self` stops the process).
 - `ServiceContext::{ready, set_status, watchdog, watchdog_interval,
   manager}` and `ServiceManager`; no-ops on mobile.
-- `istmo.system_services` (`SystemServices`, `SystemServicesClient`):
-  `status` / `start` / `stop` of a named system service with
-  `SystemServiceStatus` and `SystemServiceError::AccessDenied`;
-  `DesktopSystemServices` (`systemctl --no-ask-password`, `launchctl` in
-  the `system` domain, the Service Control Manager) and
-  `UnavailableSystemServices`.
+- `istmo.service_control`: `status` / `start` / `stop` of a service by
+  name, returning `ServiceStatus { state: ServiceState, pid }`. On
+  desktop `DesktopServiceControl` (`systemctl --no-ask-password`,
+  `launchctl` in the `system` domain, the Service Control Manager) is
+  registered on every runtime, with or without a `ServiceHost`; on
+  Android the backend controls the app's own `#[istmo::service]`s, found
+  through the `dev.istmo.service.id` `<meta-data>` now written into every
+  generated `<service>` element (`SERVICE_ID_META_DATA`,
+  `IstmoRuntime.SERVICE_ID_META_DATA`); `UnavailableServiceControl`
+  answers `Unsupported`. Kotlin and Swift goldens for the contract.
+- `istmo-core`: `__private::register_default_hosts`, hosts a linked
+  first-party crate installs on every runtime before the app's own.
+- `istmo-build`: `DesktopServices` writes the app's
+  `DesktopServiceContract`s as versioned JSON
+  (`format = "istmo-desktop-services"`, `version = 1`, stable
+  `snake_case` names, durations in `*_ms`); `AppOpts::desktop_services`
+  makes `emit` write it to `desktop-services.json` in the crate root, for
+  nix-bundle-app's importer.
 - `istmo-notifications` plugin (`istmo.notifications`, local only), core
   and desktop host: one notification model for every target, with what a
   platform lacks simulated and reported per feature in `capabilities()`.
@@ -365,6 +378,17 @@
   window on unregister still releases it cleanly.
 
 ### Changed (breaking)
+
+- `istmo.system_services` is gone; its calls are part of
+  `istmo.service_control`. `SystemServicesClient::{status, start, stop}`
+  → `ServiceControlClient::{status, start, stop}`, `SystemServiceStatus` /
+  `SystemServiceState` → `ServiceStatus` / `ServiceState`,
+  `SystemServiceError` → `ServiceControlError` (new variants
+  `InvalidName`, `NotInstalled`, `AccessDenied`, `Unsupported`),
+  `DesktopSystemServices` → `DesktopServiceControl` (registered
+  automatically), `UnavailableSystemServices` →
+  `UnavailableServiceControl`. Native `istmo.service_control` backends
+  implement `status`, `start` and `stop`.
 
 - `istmo-build`: `DesktopServiceContract` is `#[non_exhaustive]`; build
   it with `DesktopServiceContract::new` and set fields.
