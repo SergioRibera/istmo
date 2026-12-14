@@ -183,8 +183,9 @@ fn write_payload_build(out: &mut String, method: &Method, locals: &Locals, inden
 }
 
 fn write_stream_map_body(out: &mut String, ret: &TypeRef, locals: &Locals, indent: &str) {
+    // A unit item: the empty lambda already yields `Unit`, and a bare
+    // `Unit` expression is an unused-expression warning on kotlinc 2.
     if ret.is_unit() {
-        let _ = writeln!(out, "{indent}Unit");
         return;
     }
     let decode = WIRE.read(ret, &locals.bytes, "0");

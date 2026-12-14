@@ -89,7 +89,6 @@ class CoverageClient(
         Bincode.writeU32(payloadBuf, hz)
         val payload = payloadBuf.toExactArray()
         return IstmoRuntime.stream(PLUGIN_ID, "pulse", payload).map { _ ->
-            Unit
         }
     }
 
