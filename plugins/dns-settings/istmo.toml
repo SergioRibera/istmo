@@ -1,0 +1,10 @@
+[plugin]
+id = "istmo.dns_settings"
+client_type = "::istmo_dns_settings::DnsSettingsClient"
+default_deployment = "local"
+# Android apps cannot set the system Private DNS (see README).
+targets = ["ios"]
+
+[min_versions]
+# NEDNSSettingsManager: iOS 14.
+ios = "14.0"
