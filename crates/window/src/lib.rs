@@ -23,13 +23,13 @@
 
 #![doc(html_root_url = "https://docs.rs/istmo-window")]
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::num::{NonZero, NonZeroIsize, NonZeroU32, NonZeroUsize};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread::{self, ThreadId};
 
 use raw_window_handle::{
     HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -244,6 +244,9 @@ pub struct WindowRegistry {
     /// listener twice (live and through the replay), and two
     /// registrations of one id can both miss the other's entry.
     ops: Mutex<()>,
+    /// The thread holding `ops`, so a listener callback re-entering on
+    /// that thread is told apart from another thread waiting for it.
+    ops_owner: Mutex<Option<ThreadId>>,
     windows: Mutex<BTreeMap<WindowId, NativeWindow>>,
     listeners: Mutex<Vec<Weak<dyn WindowListener>>>,
 }
@@ -361,13 +364,16 @@ impl WindowRegistry {
     /// it (a listener callback re-entering): `std` mutexes are not
     /// reentrant, so locking again would deadlock.
     fn enter_ops(&self) -> Option<OpsGuard<'_>> {
-        let addr = std::ptr::from_ref(self).addr();
-        if OPS_HELD.with_borrow(|held| held.contains(&addr)) {
+        let me = thread::current().id();
+        if *lock(&self.ops_owner) == Some(me) {
             return None;
         }
         let guard = lock(&self.ops);
-        OPS_HELD.with_borrow_mut(|held| held.push(addr));
-        Some(OpsGuard { _lock: guard, addr })
+        *lock(&self.ops_owner) = Some(me);
+        Some(OpsGuard {
+            _lock: guard,
+            owner: &self.ops_owner,
+        })
     }
 
     fn live_listeners(&self) -> Vec<Arc<dyn WindowListener>> {
@@ -377,24 +383,16 @@ impl WindowRegistry {
     }
 }
 
-thread_local! {
-    /// Addresses of the registries whose operation lock this thread holds.
-    static OPS_HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A registry's operation lock plus its [`OPS_HELD`] entry.
+/// A registry's operation lock plus its owner record, cleared on drop
+/// before the lock itself is released.
 struct OpsGuard<'a> {
     _lock: MutexGuard<'a, ()>,
-    addr: usize,
+    owner: &'a Mutex<Option<ThreadId>>,
 }
 
 impl Drop for OpsGuard<'_> {
     fn drop(&mut self) {
-        OPS_HELD.with_borrow_mut(|held| {
-            if let Some(at) = held.iter().rposition(|&a| a == self.addr) {
-                held.swap_remove(at);
-            }
-        });
+        *lock(self.owner) = None;
     }
 }
 
