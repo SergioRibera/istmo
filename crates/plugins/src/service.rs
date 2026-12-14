@@ -5,14 +5,50 @@
 //! [`#[istmo::service]`](../../../istmo_macros/attr.service.html)
 //! adapter. The service impl receives a [`ServiceContext`] with a
 //! [`StopNotifier`] and helper [`WakeLock`] handles.
+//!
+//! On desktop, `ServiceHost` runs such a service as the process of a
+//! system service: under systemd, launchd or the Windows Service Control
+//! Manager, or in the foreground of a terminal.
 
+use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use flume::{Receiver, Sender, bounded};
 use istmo_core::{CancelToken, IstmoError, Runtime, codec};
 use istmo_macros::{message, plugin};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod host;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+mod no_host;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use host::HostLink;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use host::{Readiness, ServiceHost, ServiceHostError};
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+use no_host::HostLink;
+
+/// Key of the desktop host's link in the runtime's typed slots.
+const HOST_LINK_KEY: &str = "istmo.service_host";
+
+/// What runs the process of a service hosted on desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ServiceManager {
+    /// systemd, with a notification socket (`NOTIFY_SOCKET`).
+    Systemd,
+    /// launchd, running the job of the host's name (`XPC_SERVICE_NAME`).
+    Launchd,
+    /// The Windows Service Control Manager.
+    WindowsScm,
+    /// A terminal or anything else; `SIGTERM` / `SIGINT` (Ctrl+C on
+    /// Windows) stop it.
+    Foreground,
+}
 
 /// Wire identifier for the service-control plugin.
 pub const SERVICE_CONTROL_PLUGIN_ID: &str = "istmo.service_control";
@@ -222,6 +258,8 @@ pub struct ServiceContext {
     stop_rx: Receiver<()>,
     stopped_flag: AtomicBool,
     cancel: CancelToken,
+    /// The desktop host running this service, `None` elsewhere.
+    host: Option<Arc<HostLink>>,
 }
 
 impl ServiceContext {
@@ -243,12 +281,72 @@ impl ServiceContext {
         runtime.declare_plugin(SERVICE_CONTROL_PLUGIN_ID);
         let control = ServiceControlClient::from_runtime(&runtime)
             .expect("invariant: the plugin was declared just above");
+        let host = runtime
+            .typed_host::<HostLink>(HOST_LINK_KEY)
+            .filter(|host| host.service_id() == service_id);
         Self {
             control,
             service_id,
             stop_rx,
             stopped_flag: AtomicBool::new(false),
             cancel,
+            host,
+        }
+    }
+
+    /// What runs this process, when a desktop `ServiceHost` runs the
+    /// service; `None` on mobile.
+    #[must_use]
+    pub fn manager(&self) -> Option<ServiceManager> {
+        self.host.as_ref().map(|host| host.manager())
+    }
+
+    /// Tell the service manager the service is up: systemd `READY=1`
+    /// (what `Type=notify` waits for), Windows `SERVICE_RUNNING` (stop and
+    /// shutdown controls are accepted from then on). Only needed with
+    /// `Readiness::Explicit`; later calls do nothing. Nothing under
+    /// launchd, in the foreground or on mobile.
+    ///
+    /// # Errors
+    ///
+    /// The service manager could not be told.
+    pub fn ready(&self) -> io::Result<()> {
+        self.host.as_ref().map_or(Ok(()), |host| host.ready())
+    }
+
+    /// One status line for `systemctl status` (`STATUS=`). Nothing
+    /// elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// systemd could not be told.
+    pub fn set_status(&self, text: &str) -> io::Result<()> {
+        self.host.as_ref().map_or(Ok(()), |host| host.status(text))
+    }
+
+    /// How often systemd expects [`watchdog`](Self::watchdog)
+    /// (`WatchdogSec=`), `None` without a watchdog. Ping at half of it.
+    #[must_use]
+    pub fn watchdog_interval(&self) -> Option<Duration> {
+        self.host.as_ref().and_then(|host| host.watchdog_interval())
+    }
+
+    /// Tell systemd the service is alive (`WATCHDOG=1`). Call it from the
+    /// loop whose progress proves the service works, not from a timer.
+    ///
+    /// # Errors
+    ///
+    /// systemd could not be told.
+    pub fn watchdog(&self) -> io::Result<()> {
+        self.host.as_ref().map_or(Ok(()), |host| host.watchdog())
+    }
+
+    /// Where `#[istmo::service]` adapters report how `on_start` ended.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __exit_reporter(&self) -> ServiceExit {
+        ServiceExit {
+            host: self.host.clone(),
         }
     }
 
@@ -361,6 +459,22 @@ impl ServiceContext {
             return true;
         }
         false
+    }
+}
+
+/// How `on_start` ended, for the desktop host waiting on it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ServiceExit {
+    host: Option<Arc<HostLink>>,
+}
+
+impl ServiceExit {
+    /// `on_start` returned `outcome` (the error's debug text on failure).
+    pub fn finished(self, outcome: Result<(), String>) {
+        if let Some(host) = self.host {
+            host.finished(outcome);
+        }
     }
 }
 

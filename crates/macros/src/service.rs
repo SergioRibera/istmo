@@ -37,22 +37,27 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     );
     let state_ident = format_ident!("{}AdapterState", trait_ident);
 
+    // Evaluates to how `on_start` ended, for a desktop host waiting on it.
     let on_start_body = if on_start_returns_result {
         quote! {
             match #core::__private::block_on(inner.on_start(ctx)) {
-                ::core::result::Result::Ok(()) => {}
+                ::core::result::Result::Ok(()) => ::core::result::Result::Ok(()),
                 ::core::result::Result::Err(err) => {
                     #core::__private::tracing::error!(
                         error = ?err,
                         service = %service_id_for_thread,
                         "service on_start returned an error",
                     );
+                    ::core::result::Result::Err(::std::format!("{err:?}"))
                 }
             }
         }
     } else {
         quote! {
-            #core::__private::block_on(inner.on_start(ctx));
+            {
+                #core::__private::block_on(inner.on_start(ctx));
+                ::core::result::Result::Ok(())
+            }
         }
     };
 
@@ -193,10 +198,13 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
 
                             let inner = ::std::sync::Arc::clone(&self.__inner);
                             let service_id_for_thread = service_id.clone();
+                            let exit = ctx.__exit_reporter();
                             let spawned = ::std::thread::Builder::new()
                                 .name(::std::string::String::from("istmo-service"))
                                 .spawn(move || {
-                                    #on_start_body
+                                    let outcome: ::core::result::Result<(), ::std::string::String> =
+                                        #on_start_body;
+                                    exit.finished(outcome);
                                 });
                             let thread = match spawned {
                                 ::core::result::Result::Ok(thread) => thread,

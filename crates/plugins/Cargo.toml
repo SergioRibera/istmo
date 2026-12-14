@@ -55,16 +55,22 @@ windows-sys = { version = "0.60", default-features = false, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
     "Win32_System_Time",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# SIGTERM / SIGINT into the desktop service host's stop, from a plain thread.
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 
 [build-dependencies]
 istmo-build = { workspace = true }
