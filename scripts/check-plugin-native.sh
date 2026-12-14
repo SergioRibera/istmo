@@ -74,10 +74,11 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
     }
     module Foundation "$ci/FoundationStub.swift"
     # The Apple frameworks plugin natives import, in dependency order
-    # (each stub imports only the ones before it).
+    # (each stub imports only the ones before it). A framework's stub may
+    # be split over `<Framework>Stub.swift` and `<Framework>Stub+<part>.swift`.
     for framework in CoreGraphics IOSurface CoreVideo CoreMedia QuartzCore AVFoundation \
-        ReplayKit ScreenCaptureKit UIKit UserNotifications Intents Network NetworkExtension; do
-        module "$framework" "$ci/${framework}Stub.swift"
+        ReplayKit ScreenCaptureKit UIKit UserNotifications Intents Security Network NetworkExtension; do
+        module "$framework" "$ci/${framework}Stub.swift" $(find "$ci" -name "${framework}Stub+*.swift" | sort)
     done
     # With CoreVideo, IOSurface and CoreMedia present, the runtime's Apple
     # sugar (`submit(_: CVPixelBuffer, meta:)`, ...) is part of it.
