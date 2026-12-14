@@ -183,7 +183,6 @@ impl Subscription {
             return Err(EndpointError::Closed);
         }
         self.settle(self.events.recv().ok())
-            .unwrap_or(Err(EndpointError::Closed))
     }
 
     /// The next event, or `None` after `timeout`.
@@ -228,7 +227,7 @@ impl Subscription {
             return Err(EndpointError::Closed);
         }
         let received = self.events.recv_async().await.ok();
-        self.settle(received).unwrap_or(Err(EndpointError::Closed))
+        self.settle(received)
     }
 
     fn has_ended(&self) -> bool {
@@ -257,14 +256,8 @@ impl Subscription {
     fn settle(
         &self,
         received: Option<Result<Vec<u8>, EndpointError>>,
-    ) -> Option<Result<Vec<u8>, EndpointError>> {
-        match received {
-            Some(event) => Some(self.end_on_error(event)),
-            None => {
-                self.ended.store(true, Ordering::Release);
-                None
-            }
-        }
+    ) -> Result<Vec<u8>, EndpointError> {
+        received.map_or_else(|| self.closed(), |event| self.end_on_error(event))
     }
 }
 
