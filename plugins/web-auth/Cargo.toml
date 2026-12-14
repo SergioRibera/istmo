@@ -29,9 +29,12 @@ tracing = { workspace = true }
 url = "2.5"
 # PKCE S256 challenge.
 sha2 = "0.10"
+istmo-webview = { workspace = true, optional = true }
+
+# The `desktop` host's pieces; the module only exists on these targets.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 istmo-opener = { path = "../opener", version = "0.1.1-alpha.10", optional = true }
 istmo-plugins = { workspace = true, optional = true }
-istmo-webview = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # PKCE verifiers, `state` and `nonce`.

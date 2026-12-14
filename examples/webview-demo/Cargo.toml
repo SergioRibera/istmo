@@ -9,10 +9,8 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
-istmo-core = { workspace = true }
-
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+istmo-core = { workspace = true }
 istmo-webview = { workspace = true, features = ["desktop"] }
 istmo-web-auth = { path = "../../plugins/web-auth", features = ["desktop"] }
 istmo-window = { workspace = true }

@@ -9,7 +9,8 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[dependencies]
+# Tray-only desktop app: other targets build an empty binary.
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 istmo-core = { workspace = true }
 istmo-tray = { workspace = true, features = ["istmo"] }
 pollster = { workspace = true }
