@@ -245,7 +245,7 @@ impl LocalEndpoint {
         Ok(
             match platform::claim(platform::Location::user(&self.name)?)? {
                 platform::Claim::Owner(endpoint) => EndpointClaim::Owner(OwnedEndpoint {
-                    endpoint,
+                    endpoint: Box::new(endpoint),
                     limits: self.limits,
                 }),
                 platform::Claim::Taken => EndpointClaim::Taken,
@@ -290,7 +290,7 @@ pub enum EndpointClaim {
 /// to the name then time out instead of reaching anyone.
 #[derive(Debug)]
 pub struct OwnedEndpoint {
-    endpoint: platform::Endpoint,
+    endpoint: Box<platform::Endpoint>,
     limits: Limits,
 }
 
@@ -318,7 +318,7 @@ impl OwnedEndpoint {
     ) -> Result<LocalServer, EndpointError> {
         let gate = Gate::exact_user(UserId::current()?);
         let server = platform::Server::spawn(
-            self.endpoint,
+            *self.endpoint,
             self.limits,
             Arc::new(move |_: &PeerCredentials, request| handler(request)),
             gate,

@@ -12,19 +12,13 @@ use super::{
     AccessPolicy, EndpointError, EndpointName, Limits, PeerCredentials, UserId, check_len, platform,
 };
 
-/// Where system sockets live by default.
-#[cfg(target_os = "linux")]
-const DEFAULT_DIRECTORY: &str = "/run";
-#[cfg(all(unix, not(target_os = "linux")))]
-const DEFAULT_DIRECTORY: &str = "/var/run";
-
 /// A machine-wide endpoint served by a system service to other users.
 ///
 /// Unlike [`super::LocalEndpoint`], whose name is private to one user,
 /// the name of a system endpoint is one OS object every user can find:
 ///
 /// - **Linux / macOS** — the Unix socket `<directory>/<name>.sock`
-///   (`/run` on Linux, `/var/run` on macOS; see
+///   (`/run` on Linux, `/var/run/istmo` on macOS; see
 ///   [`Self::with_directory`]), guarded by an `flock`ed
 ///   `<name>.lock` next to it. The socket's mode and group follow the
 ///   [`AccessPolicy`]: `0666` for any user, `0660` and the policy's
@@ -67,8 +61,9 @@ const DEFAULT_DIRECTORY: &str = "/var/run";
 pub struct SystemEndpoint {
     name: EndpointName,
     limits: Limits,
+    /// `None`: the platform's default system directory.
     #[cfg(unix)]
-    directory: PathBuf,
+    directory: Option<PathBuf>,
 }
 
 impl From<EndpointName> for SystemEndpoint {
@@ -77,7 +72,7 @@ impl From<EndpointName> for SystemEndpoint {
             name,
             limits: Limits::default(),
             #[cfg(unix)]
-            directory: PathBuf::from(DEFAULT_DIRECTORY),
+            directory: None,
         }
     }
 }
@@ -116,13 +111,18 @@ impl SystemEndpoint {
     }
 
     /// Directory holding the socket and its lock file, instead of `/run`
-    /// (Linux) or `/var/run` (macOS): e.g. a service's own runtime
-    /// directory. It must be owned by root or the current user and not
-    /// writable by everyone.
+    /// (Linux) or `/var/run/istmo` (macOS, created `0755` by the server
+    /// when missing: `/var/run` itself is writable by the `daemon`
+    /// group there): e.g. a service's own runtime directory.
+    ///
+    /// The server refuses a directory that is not owned by root (or, for
+    /// a server that does not run as root, by its own user) or that its
+    /// group or other users can write to: anyone who can write to it
+    /// could plant, replace or remove the endpoint's files.
     #[cfg(unix)]
     #[must_use]
     pub fn with_directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.directory = directory.into();
+        self.directory = Some(directory.into());
         self
     }
 
@@ -136,7 +136,13 @@ impl SystemEndpoint {
     #[cfg(unix)]
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
-        platform::Location::system_socket(&self.directory, &self.name)
+        platform::Location::system(
+            self.directory.as_deref(),
+            &self.name,
+            &AccessPolicy::AnyUser,
+        )
+        .socket_path()
+        .to_owned()
     }
 
     /// Serve the name on background threads until the returned server is
@@ -194,10 +200,21 @@ impl SystemEndpoint {
         platform::request(&location, &self.limits, body)
     }
 
+    #[cfg_attr(
+        unix,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "naming the pipe reads the user's SID on Windows, which can fail"
+        )
+    )]
     fn location(&self, policy: &AccessPolicy) -> Result<platform::Location, EndpointError> {
         #[cfg(unix)]
         {
-            platform::Location::system(&self.directory, &self.name, policy)
+            Ok(platform::Location::system(
+                self.directory.as_deref(),
+                &self.name,
+                policy,
+            ))
         }
         #[cfg(windows)]
         {
@@ -257,8 +274,8 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
-    // SAFETY: `geteuid` / `getegid` take no arguments and cannot fail.
     fn me() -> (u32, u32) {
+        // SAFETY: `geteuid` / `getegid` take no arguments and cannot fail.
         unsafe { (libc::geteuid(), libc::getegid()) }
     }
 

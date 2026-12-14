@@ -10,10 +10,10 @@
 //! process may already have taken over, so this one stops serving
 //! instead of competing.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod dir;
+
+use self::dir::EndpointDir;
 use super::credentials::Gate;
 use super::{
     AccessPolicy, CONNECT_ATTEMPTS, CONNECT_BACKOFF, ClientSlots, EndpointError, EndpointName,
@@ -40,6 +43,13 @@ const STICKY_PRIVATE: u32 = if cfg!(target_os = "linux") {
     // users (`EFTYPE`) and does not need it.
     0o600
 };
+/// [`STICKY_PRIVATE`] for `fchmodat`, whose mode type is narrower on
+/// macOS.
+const STICKY_PRIVATE_SOCKET: libc::mode_t = if cfg!(target_os = "linux") {
+    0o1600
+} else {
+    0o600
+};
 
 /// Who an endpoint serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,12 +60,59 @@ enum Scope {
     System,
 }
 
+/// Where the files of an endpoint live, and how the directory is
+/// checked before the server touches anything in it.
+#[derive(Debug, Clone)]
+enum DirSpec {
+    /// The user's private runtime directory.
+    Private(PathBuf),
+    /// An existing system directory.
+    System(PathBuf),
+    /// A subdirectory of a system directory, created when missing.
+    SystemSub { parent: PathBuf, leaf: &'static str },
+}
+
+impl DirSpec {
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Private(path) | Self::System(path) => path.clone(),
+            Self::SystemSub { parent, leaf } => parent.join(leaf),
+        }
+    }
+
+    fn open(&self) -> io::Result<EndpointDir> {
+        match self {
+            Self::Private(path) => EndpointDir::open_private(path),
+            Self::System(path) => EndpointDir::open_system(path),
+            Self::SystemSub { parent, leaf } => EndpointDir::open_or_create_system(parent, leaf),
+        }
+    }
+}
+
+/// Default directory of system endpoints.
+fn default_system_dir() -> DirSpec {
+    if cfg!(target_os = "linux") {
+        DirSpec::System(PathBuf::from("/run"))
+    } else if cfg!(target_os = "macos") {
+        // `/var/run` is `root:daemon 0775` on macOS: not closed enough to
+        // hold the files itself.
+        DirSpec::SystemSub {
+            parent: PathBuf::from("/var/run"),
+            leaf: "istmo",
+        }
+    } else {
+        DirSpec::System(PathBuf::from("/var/run"))
+    }
+}
+
 /// Files of one endpoint name and the permissions of its socket.
 #[derive(Debug, Clone)]
 pub(super) struct Location {
-    lock: PathBuf,
+    dir: DirSpec,
+    lock: String,
+    socket_name: String,
     socket: PathBuf,
-    socket_mode: u32,
+    socket_mode: libc::mode_t,
     socket_group: Option<u32>,
     scope: Scope,
 }
@@ -65,38 +122,42 @@ impl Location {
     pub(super) fn user(name: &EndpointName) -> Result<Self, EndpointError> {
         let dir = private_dir().map_err(EndpointError::io("preparing the runtime directory"))?;
         let stem = name.stem();
+        let socket_name = format!("{stem}.sock");
         Ok(Self {
-            lock: dir.join(format!("{stem}.lock")),
-            socket: dir.join(format!("{stem}.sock")),
-            socket_mode: STICKY_PRIVATE,
+            socket: dir.join(&socket_name),
+            dir: DirSpec::Private(dir),
+            lock: format!("{stem}.lock"),
+            socket_name,
+            socket_mode: STICKY_PRIVATE_SOCKET,
             socket_group: None,
             scope: Scope::User,
         })
     }
 
-    /// The system endpoint `name` in `dir`, its socket open to `policy`.
-    pub(super) fn system(
-        dir: &Path,
-        name: &EndpointName,
-        policy: &AccessPolicy,
-    ) -> Result<Self, EndpointError> {
-        check_system_dir(dir).map_err(EndpointError::io("checking the endpoint directory"))?;
+    /// The system endpoint `name` in `dir` (the default system directory
+    /// when `None`), its socket open to `policy`.
+    pub(super) fn system(dir: Option<&Path>, name: &EndpointName, policy: &AccessPolicy) -> Self {
         let (socket_mode, socket_group) = match policy {
             AccessPolicy::AnyUser | AccessPolicy::Custom(_) => (0o666, None),
             AccessPolicy::Group(group) => (0o660, Some(group.gid())),
             AccessPolicy::SameUser | AccessPolicy::AdminsOnly => (0o600, None),
         };
-        Ok(Self {
-            lock: dir.join(format!("{name}.lock")),
-            socket: Self::system_socket(dir, name),
+        let dir = dir.map_or_else(default_system_dir, |dir| DirSpec::System(dir.to_owned()));
+        let socket_name = format!("{name}.sock");
+        Self {
+            socket: dir.path().join(&socket_name),
+            dir,
+            lock: format!("{name}.lock"),
+            socket_name,
             socket_mode,
             socket_group,
             scope: Scope::System,
-        })
+        }
     }
 
-    pub(super) fn system_socket(dir: &Path, name: &EndpointName) -> PathBuf {
-        dir.join(format!("{name}.sock"))
+    /// Path clients connect to.
+    pub(super) fn socket_path(&self) -> &Path {
+        &self.socket
     }
 
     const fn lock_mode(&self) -> u32 {
@@ -104,28 +165,6 @@ impl Location {
             Scope::User => STICKY_PRIVATE,
             Scope::System => 0o600,
         }
-    }
-}
-
-/// A system endpoint directory must be a directory owned by root or the
-/// current user that not everybody can write to, so no other user can
-/// plant the lock or the socket. Symlinks are followed: `/var/run` is
-/// one on macOS.
-fn check_system_dir(dir: &Path) -> io::Result<()> {
-    let meta = fs::metadata(dir)?;
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    let me = unsafe { libc::geteuid() };
-    let trusted_owner = meta.uid() == 0 || meta.uid() == me;
-    if meta.is_dir() && trusted_owner && meta.mode() & 0o002 == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is not a directory of root or this user closed to other users",
-                dir.display()
-            ),
-        ))
     }
 }
 
@@ -274,31 +313,15 @@ impl FileId {
     }
 }
 
-/// Bind the socket (removing whatever holds its name: the caller owns
-/// the lock, so it is stale) and give it the location's permissions.
-fn bind(location: &Location) -> Result<(UnixListener, FileId), EndpointError> {
-    let path = &location.socket;
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(EndpointError::io("removing a stale socket")(err)),
-    }
-    let listener = UnixListener::bind(path).map_err(EndpointError::io("binding the socket"))?;
-    // Until the chmod below the socket has umask permissions: harmless
-    // in the private directory (nobody else can enter it), and a system
-    // umask never grants other users write access, which connecting
-    // needs.
-    if let Some(gid) = location.socket_group {
-        std::os::unix::fs::chown(path, None, Some(gid))
-            .map_err(EndpointError::io("setting the socket group"))?;
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(location.socket_mode))
-        .map_err(EndpointError::io("restricting the socket"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(EndpointError::io("configuring the socket"))?;
-    let id = FileId::at(path).ok_or(EndpointError::Protocol("the socket vanished after bind"))?;
-    Ok((listener, id))
+/// Bind the socket in `dir` with the location's permissions, replacing
+/// whatever holds its name (the caller owns the lock, so it is stale).
+fn bind(dir: &EndpointDir, location: &Location) -> Result<(UnixListener, FileId), EndpointError> {
+    dir.bind(
+        &location.socket_name,
+        location.socket_mode,
+        location.socket_group,
+    )
+    .map_err(EndpointError::io("binding the socket"))
 }
 
 #[derive(Debug)]
@@ -306,6 +329,7 @@ pub(super) struct Endpoint {
     listener: UnixListener,
     socket_id: FileId,
     location: Location,
+    dir: EndpointDir,
     lock: File,
 }
 
@@ -316,27 +340,27 @@ pub(super) enum Claim {
 }
 
 pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
-    // std opens with `O_CLOEXEC`: child processes never inherit the lock.
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        // A symlink planted under the lock's name must not redirect it.
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&location.lock)
+    let dir = location
+        .dir
+        .open()
+        .map_err(EndpointError::io("checking the endpoint directory"))?;
+    // Opened through the directory descriptor, never following a
+    // symlink, and refused unless it is a private single-link file.
+    let lock = dir
+        .open_lock(&location.lock)
         .map_err(EndpointError::io("opening the endpoint lock"))?;
     if !try_lock(&lock).map_err(EndpointError::io("locking the endpoint lock"))? {
         return Ok(Claim::Taken);
     }
     // Through the descriptor (`fchmod`), never the path.
-    let _ = lock.set_permissions(fs::Permissions::from_mode(location.lock_mode()));
-    let (listener, socket_id) = bind(&location)?;
+    lock.set_permissions(fs::Permissions::from_mode(location.lock_mode()))
+        .map_err(EndpointError::io("restricting the endpoint lock"))?;
+    let (listener, socket_id) = bind(&dir, &location)?;
     Ok(Claim::Owner(Endpoint {
         listener,
         socket_id,
         location,
+        dir,
         lock,
     }))
 }
@@ -464,10 +488,9 @@ impl std::fmt::Debug for Shared {
 #[derive(Debug)]
 pub(super) struct Server {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<Option<FileId>>>,
-    socket: PathBuf,
-    /// Dropped after the socket is removed, so the next owner never
-    /// sees our socket without our lock.
+    thread: Option<JoinHandle<()>>,
+    /// Dropped after the accept loop removed the socket, so the next
+    /// owner never sees our socket without our lock.
     _lock: File,
 }
 
@@ -482,6 +505,7 @@ impl Server {
             listener,
             socket_id,
             location,
+            dir,
             lock,
         } = endpoint;
         let lock_id = lock
@@ -496,7 +520,6 @@ impl Server {
             handler,
             gate,
         });
-        let socket = location.socket.clone();
         let thread = thread::Builder::new()
             .name("istmo-endpoint".to_owned())
             .spawn({
@@ -507,17 +530,16 @@ impl Server {
                         socket_id,
                         lock_id,
                         location,
+                        dir,
                     };
-                    let owned = state.run(&shared);
+                    state.run(&shared);
                     shared.alive.store(false, Ordering::Release);
-                    owned
                 }
             })
             .map_err(EndpointError::io("spawning the endpoint thread"))?;
         Ok(Self {
             shared,
             thread: Some(thread),
-            socket,
             _lock: lock,
         })
     }
@@ -533,12 +555,13 @@ struct Serving {
     socket_id: FileId,
     lock_id: FileId,
     location: Location,
+    dir: EndpointDir,
 }
 
 impl Serving {
-    /// Accept until asked to stop. Returns the identity of the socket
-    /// file this process still owns, if any, for removal.
-    fn run(&mut self, shared: &Arc<Shared>) -> Option<FileId> {
+    /// Accept until asked to stop, then remove the socket if it is still
+    /// ours: a later owner may own the name once our lock was lost.
+    fn run(&mut self, shared: &Arc<Shared>) {
         let mut last_check = Instant::now();
         while !shared.stop.load(Ordering::Acquire) {
             // With every handler busy, leave new connections in the kernel
@@ -561,28 +584,33 @@ impl Serving {
             if last_check.elapsed() >= CHECK_EVERY {
                 last_check = Instant::now();
                 if !self.endpoint_still_ours() {
-                    return None;
+                    return;
                 }
             }
         }
-        Some(self.socket_id)
+        if let Err(err) = self
+            .dir
+            .remove_if(&self.location.socket_name, self.socket_id)
+        {
+            tracing::debug!(target: "istmo.endpoint", %err, "removing the socket");
+        }
     }
 
     /// `false` when another process may own the name now.
     fn endpoint_still_ours(&mut self) -> bool {
-        if FileId::at(&self.location.lock) != Some(self.lock_id) {
+        if self.dir.file_id(&self.location.lock) != Some(self.lock_id) {
             // A new lock file means another process could lock it and
             // own the name: two servers must not compete.
             tracing::error!(
                 target: "istmo.endpoint",
-                lock = %self.location.lock.display(),
+                lock = %self.dir.join(&self.location.lock).display(),
                 "the endpoint lock was removed; no longer serving"
             );
             return false;
         }
-        if FileId::at(&self.location.socket) != Some(self.socket_id) {
+        if self.dir.file_id(&self.location.socket_name) != Some(self.socket_id) {
             tracing::warn!(target: "istmo.endpoint", "the socket was removed; binding it again");
-            match bind(&self.location) {
+            match bind(&self.dir, &self.location) {
                 Ok((listener, id)) => {
                     self.listener = listener;
                     self.socket_id = id;
@@ -660,27 +688,13 @@ fn serve(stream: UnixStream, shared: &Arc<Shared>) {
     }
 }
 
-/// The primary group first, then the supplementary ones, without
-/// duplicates.
-fn group_list(primary: u32, supplementary: impl IntoIterator<Item = u32>) -> Vec<GroupId> {
-    let mut groups = vec![GroupId::from_gid(primary)];
-    for gid in supplementary {
-        let group = GroupId::from_gid(gid);
-        if !groups.contains(&group) {
-            groups.push(group);
-        }
-    }
-    groups
-}
-
-/// `SO_PEERGROUPS` (Linux 4.13); the `libc` crate only exports it for
-/// its own use.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const SO_PEERGROUPS: libc::c_int = if cfg!(target_arch = "sparc64") {
-    0x003d
-} else {
-    59
-};
+/// `SO_PEERGROUPS` (Linux 4.13). `libc` exports it for Linux with the
+/// value of each architecture (sparc differs); its Android module lacks
+/// it, and every Android ABI uses the generic number.
+#[cfg(target_os = "linux")]
+const SO_PEERGROUPS: libc::c_int = libc::SO_PEERGROUPS;
+#[cfg(target_os = "android")]
+const SO_PEERGROUPS: libc::c_int = 59;
 
 /// Credentials of the process on the other end of `stream`, as of
 /// `connect` / `listen`.
@@ -710,7 +724,7 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let supplementary = peer_groups(stream)?;
     Ok(PeerCredentials::new(
         UserId::from_uid(cred.uid),
-        group_list(cred.gid, supplementary),
+        PeerCredentials::group_list(cred.gid, supplementary),
         u32::try_from(cred.pid).ok().filter(|&pid| pid != 0),
     ))
 }
@@ -798,7 +812,7 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let pid = (rc == 0).then(|| u32::try_from(pid).ok()).flatten();
     Ok(PeerCredentials::new(
         UserId::from_uid(cred.cr_uid),
-        group_list(primary, supplementary.iter().copied()),
+        PeerCredentials::group_list(primary, supplementary.iter().copied()),
         pid,
     ))
 }
@@ -813,7 +827,7 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) } == 0 {
         Ok(PeerCredentials::new(
             UserId::from_uid(uid),
-            group_list(gid, []),
+            PeerCredentials::group_list(gid, []),
             None,
         ))
     } else {
@@ -825,23 +839,16 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         // The loop polls: it notices within `POLL`, no wake-up needed.
-        let owned = self
-            .thread
-            .take()
-            .and_then(|thread| thread.join().ok().flatten());
-        // Only remove the socket if it is still ours: a later owner
-        // may own the name after our lock was lost.
-        if owned.is_some()
-            && FileId::at(&self.socket) == owned
-            && let Err(err) = fs::remove_file(&self.socket)
-        {
-            tracing::debug!(target: "istmo.endpoint", %err, "removing the socket");
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileTypeExt;
+
     use super::*;
 
     fn test_name(name: &str) -> EndpointName {
@@ -855,7 +862,7 @@ mod tests {
 
     fn cleanup(name: &EndpointName) {
         let paths = Location::user(name).unwrap();
-        let _ = fs::remove_file(paths.lock);
+        let _ = fs::remove_file(paths.dir.path().join(&paths.lock));
         let _ = fs::remove_file(paths.socket);
     }
 
@@ -943,7 +950,7 @@ mod tests {
         )
         .unwrap();
         let paths = Location::user(&key).unwrap();
-        fs::remove_file(&paths.lock).unwrap();
+        fs::remove_file(paths.dir.path().join(&paths.lock)).unwrap();
         let since = Instant::now();
         while server.is_alive() {
             assert!(
@@ -1008,15 +1015,146 @@ mod tests {
         assert_eq!(lookup_group("root").unwrap(), GroupId::from_gid(0));
     }
 
+    /// A fresh directory of this user with `mode`, removed on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str, mode: u32) -> Self {
+            let dir = std::env::temp_dir().join(format!("istmo-test-{tag}-{}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            Self(dir)
+        }
+
+        fn location(&self, policy: &AccessPolicy) -> Location {
+            Location::system(
+                Some(&self.0),
+                &EndpointName::try_from("rs.example.hardening").unwrap(),
+                policy,
+            )
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
     #[test]
-    fn system_directories_must_be_closed_to_other_users() {
-        let dir = std::env::temp_dir().join(format!("istmo-test-open-dir-{}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(check_system_dir(&dir).is_err());
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(check_system_dir(&dir).is_ok());
-        fs::remove_dir(&dir).unwrap();
-        assert!(check_system_dir(Path::new("/")).is_ok());
+    fn system_directories_must_be_writable_by_their_owner_only() {
+        for (mode, trusted) in [
+            (0o777, false),
+            (0o770, false),
+            (0o730, false),
+            (0o755, true),
+        ] {
+            let dir = ScratchDir::new(&format!("dir-{mode:o}"), mode);
+            let opened = EndpointDir::open_system(&dir.0);
+            assert_eq!(opened.is_ok(), trusted, "mode {mode:o}: {opened:?}");
+            let claimed = claim(dir.location(&AccessPolicy::AnyUser));
+            assert_eq!(claimed.is_ok(), trusted, "mode {mode:o}");
+        }
+        assert!(EndpointDir::open_system(Path::new("/")).is_ok());
+    }
+
+    #[test]
+    fn a_symlink_at_the_socket_name_is_replaced_not_followed() {
+        let dir = ScratchDir::new("symlink-socket", 0o755);
+        let victim = dir.0.join("victim");
+        fs::write(&victim, b"secret").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let location = dir.location(&AccessPolicy::AnyUser);
+        std::os::unix::fs::symlink(&victim, location.socket_path()).unwrap();
+
+        let Claim::Owner(endpoint) = claim(location.clone()).unwrap() else {
+            panic!("first claim must win");
+        };
+        assert_eq!(mode_of(&victim), 0o600, "the symlink target was chmodded");
+        let meta = fs::symlink_metadata(location.socket_path()).unwrap();
+        assert!(meta.file_type().is_socket(), "the socket replaced the link");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o666);
+        drop(endpoint);
+    }
+
+    #[test]
+    fn a_symlink_at_the_staging_name_is_never_followed() {
+        let dir = ScratchDir::new("symlink-staging", 0o755);
+        let decoy = ScratchDir::new("symlink-staging-decoy", 0o755);
+        let victim = decoy.0.join("s");
+        fs::write(&victim, b"secret").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        // Plant links at the next few staging names this process uses.
+        let next = dir::peek_staging_counter();
+        for n in next..next + 64 {
+            let name = format!(".istmo-bind-{}-{n}", std::process::id());
+            std::os::unix::fs::symlink(&decoy.0, dir.0.join(name)).unwrap();
+        }
+        let location = dir.location(&AccessPolicy::AnyUser);
+        let Claim::Owner(endpoint) = claim(location.clone()).unwrap() else {
+            panic!("first claim must win");
+        };
+        assert_eq!(
+            mode_of(&victim),
+            0o600,
+            "a file behind the link was chmodded"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"secret");
+        assert!(
+            fs::symlink_metadata(location.socket_path())
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        drop(endpoint);
+    }
+
+    #[test]
+    fn a_hard_linked_or_symlinked_lock_is_refused() {
+        let dir = ScratchDir::new("lock-links", 0o755);
+        let location = dir.location(&AccessPolicy::AnyUser);
+        let lock = dir.0.join(&location.lock);
+        let victim = dir.0.join("victim");
+        fs::write(&victim, b"secret").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+        fs::hard_link(&victim, &lock).unwrap();
+        assert!(matches!(
+            claim(location.clone()),
+            Err(EndpointError::Io { .. })
+        ));
+        assert_eq!(mode_of(&victim), 0o644, "the linked file was chmodded");
+
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&victim, &lock).unwrap();
+        assert!(matches!(
+            claim(location.clone()),
+            Err(EndpointError::Io { .. })
+        ));
+        assert_eq!(mode_of(&victim), 0o644);
+
+        fs::remove_file(&lock).unwrap();
+        assert!(matches!(claim(location).unwrap(), Claim::Owner(_)));
+        assert_eq!(mode_of(&lock), 0o600);
+    }
+
+    #[test]
+    fn many_groups_are_deduplicated_quickly() {
+        // NGROUPS_MAX distinct groups, each reported twice.
+        let groups = (0..65_536_u32).chain(0..65_536).rev();
+        let started = Instant::now();
+        let list = PeerCredentials::group_list(70_000, groups);
+        let took = started.elapsed();
+        assert_eq!(list.len(), 65_537);
+        assert_eq!(list.first(), Some(&GroupId::from_gid(70_000)));
+        assert!(list.windows(2).skip(1).all(|pair| pair[0] < pair[1]));
+        assert!(took < Duration::from_millis(500), "took {took:?}");
+        let primary_again = PeerCredentials::group_list(5, [5, 3, 5, 3]);
+        assert_eq!(primary_again, [5, 3].map(GroupId::from_gid));
     }
 }

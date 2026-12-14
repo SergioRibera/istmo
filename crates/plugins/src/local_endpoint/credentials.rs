@@ -62,20 +62,18 @@ impl UserId {
 
     /// Whether this is the system account: `root` on Unix, `LocalSystem`
     /// on Windows.
+    #[cfg(unix)]
     #[must_use]
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "const only on Unix; the Windows body compares strings"
-    )]
+    pub const fn is_system(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether this is the system account: `root` on Unix, `LocalSystem`
+    /// on Windows.
+    #[cfg(windows)]
+    #[must_use]
     pub fn is_system(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.0 == 0
-        }
-        #[cfg(windows)]
-        {
-            &*self.0 == SYSTEM_SID
-        }
+        &*self.0 == SYSTEM_SID
     }
 }
 
@@ -86,7 +84,7 @@ impl fmt::Display for UserId {
 }
 
 /// A group account: a gid on Unix, a SID on Windows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GroupId(RawId);
 
 impl GroupId {
@@ -169,6 +167,26 @@ impl PeerCredentials {
         Self { user, groups, pid }
     }
 
+    /// The primary group, then the supplementary ones sorted and without
+    /// duplicates. Sorting keeps this `O(n log n)`: a peer may report
+    /// `NGROUPS_MAX` (65536) groups.
+    #[cfg(unix)]
+    pub(super) fn group_list(
+        primary: u32,
+        supplementary: impl IntoIterator<Item = u32>,
+    ) -> Vec<GroupId> {
+        let mut others: Vec<u32> = supplementary
+            .into_iter()
+            .filter(|&gid| gid != primary)
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        std::iter::once(primary)
+            .chain(others)
+            .map(GroupId::from_gid)
+            .collect()
+    }
+
     /// The user the peer runs as (effective uid on Unix).
     #[must_use]
     pub const fn user(&self) -> &UserId {
@@ -198,20 +216,23 @@ impl PeerCredentials {
     /// Whether the peer has administrator rights: `root` on Unix;
     /// `LocalSystem` or an elevated member of `Administrators` on
     /// Windows.
+    #[cfg(unix)]
+    #[must_use]
+    pub const fn is_admin(&self) -> bool {
+        self.user.is_system()
+    }
+
+    /// Whether the peer has administrator rights: `root` on Unix;
+    /// `LocalSystem` or an elevated member of `Administrators` on
+    /// Windows.
+    #[cfg(windows)]
     #[must_use]
     pub fn is_admin(&self) -> bool {
-        #[cfg(unix)]
-        {
-            self.user.is_system()
-        }
-        #[cfg(windows)]
-        {
-            self.user.is_system()
-                || self
-                    .groups
-                    .iter()
-                    .any(|group| group.sid() == ADMINISTRATORS_SID)
-        }
+        self.user.is_system()
+            || self
+                .groups
+                .iter()
+                .any(|group| group.sid() == ADMINISTRATORS_SID)
     }
 }
 
