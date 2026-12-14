@@ -44,12 +44,26 @@ interface VpnBackend {
 
     // Throw BackendException(VpnError) for domain errors.
     suspend fun open_settings()
+
+    // Throw BackendException(VpnError) for domain errors.
+    suspend fun always_on(): AlwaysOn
+
+    // Throw BackendException(VpnError) for domain errors.
+    suspend fun send_message(message: ByteArray): ByteArray
+
+    fun tunnel_messages(): kotlinx.coroutines.flow.Flow<ByteArray>
 }
 
 /// Reader / writer per `Named` type referenced by the `Vpn` contract.
 /// User provides one impl; each entry typically delegates to a
 /// companion helper on the type itself.
 interface VpnCodecs {
+    fun readAlwaysOn(bytes: ByteArray, offset: Int): Bincode.Decoded<AlwaysOn>
+    fun writeAlwaysOn(out: ByteArrayOutputStream, value: AlwaysOn)
+
+    fun readAppFilter(bytes: ByteArray, offset: Int): Bincode.Decoded<AppFilter>
+    fun writeAppFilter(out: ByteArrayOutputStream, value: AppFilter)
+
     fun readConsent(bytes: ByteArray, offset: Int): Bincode.Decoded<Consent>
     fun writeConsent(out: ByteArrayOutputStream, value: Consent)
 
@@ -59,8 +73,17 @@ interface VpnCodecs {
     fun readDnsConfig(bytes: ByteArray, offset: Int): Bincode.Decoded<DnsConfig>
     fun writeDnsConfig(out: ByteArrayOutputStream, value: DnsConfig)
 
+    fun readDnsTransport(bytes: ByteArray, offset: Int): Bincode.Decoded<DnsTransport>
+    fun writeDnsTransport(out: ByteArrayOutputStream, value: DnsTransport)
+
     fun readEstablished(bytes: ByteArray, offset: Int): Bincode.Decoded<Established>
     fun writeEstablished(out: ByteArrayOutputStream, value: Established)
+
+    fun readEvaluateAction(bytes: ByteArray, offset: Int): Bincode.Decoded<EvaluateAction>
+    fun writeEvaluateAction(out: ByteArrayOutputStream, value: EvaluateAction)
+
+    fun readEvaluateConnectionRule(bytes: ByteArray, offset: Int): Bincode.Decoded<EvaluateConnectionRule>
+    fun writeEvaluateConnectionRule(out: ByteArrayOutputStream, value: EvaluateConnectionRule)
 
     fun readInterfaceMatch(bytes: ByteArray, offset: Int): Bincode.Decoded<InterfaceMatch>
     fun writeInterfaceMatch(out: ByteArrayOutputStream, value: InterfaceMatch)
@@ -68,8 +91,14 @@ interface VpnCodecs {
     fun readIpAddress(bytes: ByteArray, offset: Int): Bincode.Decoded<IpAddress>
     fun writeIpAddress(out: ByteArrayOutputStream, value: IpAddress)
 
+    fun readIpFamily(bytes: ByteArray, offset: Int): Bincode.Decoded<IpFamily>
+    fun writeIpFamily(out: ByteArrayOutputStream, value: IpFamily)
+
     fun readIpNet(bytes: ByteArray, offset: Int): Bincode.Decoded<IpNet>
     fun writeIpNet(out: ByteArrayOutputStream, value: IpNet)
+
+    fun readLifecycleEvent(bytes: ByteArray, offset: Int): Bincode.Decoded<LifecycleEvent>
+    fun writeLifecycleEvent(out: ByteArrayOutputStream, value: LifecycleEvent)
 
     fun readOnDemand(bytes: ByteArray, offset: Int): Bincode.Decoded<OnDemand>
     fun writeOnDemand(out: ByteArrayOutputStream, value: OnDemand)
@@ -79,6 +108,24 @@ interface VpnCodecs {
 
     fun readOnDemandRule(bytes: ByteArray, offset: Int): Bincode.Decoded<OnDemandRule>
     fun writeOnDemandRule(out: ByteArrayOutputStream, value: OnDemandRule)
+
+    fun readProfileRouting(bytes: ByteArray, offset: Int): Bincode.Decoded<ProfileRouting>
+    fun writeProfileRouting(out: ByteArrayOutputStream, value: ProfileRouting)
+
+    fun readProxyConfig(bytes: ByteArray, offset: Int): Bincode.Decoded<ProxyConfig>
+    fun writeProxyConfig(out: ByteArrayOutputStream, value: ProxyConfig)
+
+    fun readProxyCredentials(bytes: ByteArray, offset: Int): Bincode.Decoded<ProxyCredentials>
+    fun writeProxyCredentials(out: ByteArrayOutputStream, value: ProxyCredentials)
+
+    fun readProxyMode(bytes: ByteArray, offset: Int): Bincode.Decoded<ProxyMode>
+    fun writeProxyMode(out: ByteArrayOutputStream, value: ProxyMode)
+
+    fun readProxyServer(bytes: ByteArray, offset: Int): Bincode.Decoded<ProxyServer>
+    fun writeProxyServer(out: ByteArrayOutputStream, value: ProxyServer)
+
+    fun readProxyServers(bytes: ByteArray, offset: Int): Bincode.Decoded<ProxyServers>
+    fun writeProxyServers(out: ByteArrayOutputStream, value: ProxyServers)
 
     fun readStartTrigger(bytes: ByteArray, offset: Int): Bincode.Decoded<StartTrigger>
     fun writeStartTrigger(out: ByteArrayOutputStream, value: StartTrigger)
@@ -239,6 +286,43 @@ class VpnDispatcher(
                     codecs.writeVpnError(errOut, err)
                     throw PluginException(errOut.toByteArray())
                 }
+            }
+            "always_on" -> {
+                try {
+                    val result = backend.always_on()
+                    val out = IstmoBytesOut()
+                    codecs.writeAlwaysOn(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? VpnError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeVpnError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "send_message" -> {
+                try {
+                    val message = Bincode.readBytes(payload, 0).value
+                    val result = backend.send_message(message)
+                    val out = IstmoBytesOut()
+                    Bincode.writeBytes(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? VpnError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeVpnError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "tunnel_messages" -> {
+                val __istmo_flow = backend.tunnel_messages()
+                PluginResult.Stream(
+                    __istmo_flow.map { __istmo_item ->
+                        val out = IstmoBytesOut()
+                        Bincode.writeBytes(out, __istmo_item)
+                        out.toExactArray()
+                    }
+                )
             }
             else -> error("unknown Vpn method: $method")
         }

@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use istmo_core::{IstmoError, Runtime};
 use istmo_vpn::{
-    DnsConfig, Established, Framing, IpNet, OpenError, StartTrigger, StopReason,
-    TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient, TunnelConfig, TunnelError, TunnelHandler,
-    TunnelHandlerHost, TunnelHost, UnderlayKind, UnderlayPath,
+    AlwaysOn, DnsConfig, Established, Framing, IpNet, LifecycleEvent, OpenError, PacketPath,
+    StartTrigger, StopReason, TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient, TunnelConfig,
+    TunnelError, TunnelHandler, TunnelHandlerHost, TunnelHost, UnderlayKind, UnderlayPath,
 };
 
 /// What the scripted native side saw.
@@ -23,6 +23,11 @@ struct NativeLog {
     protected: Vec<i32>,
     /// Write ends of the pipes handed out as tunnel descriptors.
     peers: Vec<std::os::fd::OwnedFd>,
+    /// Behave like the iOS provider: `establish` returns no descriptor.
+    provider: bool,
+    /// Native ends of `packetFlow` bridges, as the Swift pump owns them.
+    flows: Vec<std::os::unix::net::UnixDatagram>,
+    to_app: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,12 +53,14 @@ impl Tunnel for ScriptedTunnel {
         if config.excluded_routes().len() > 1 {
             return Err(TunnelError::Unsupported("excluded routes".into()));
         }
-        let (read, write) = pipe();
-        {
-            let mut log = self.0.lock().unwrap();
-            log.configs.push(config);
-            log.peers.push(write);
+        let mut log = self.0.lock().unwrap();
+        log.configs.push(config);
+        if log.provider {
+            return Ok(Established { fd: None });
         }
+        let (read, write) = pipe();
+        log.peers.push(write);
+        drop(log);
         // Detached, as `ParcelFileDescriptor.detachFd()` hands it over.
         Ok(Established {
             fd: Some(read.into_raw_fd()),
@@ -82,9 +89,36 @@ impl Tunnel for ScriptedTunnel {
             available: true,
             kind: UnderlayKind::Wifi,
             expensive: false,
+            interface: Some("wlan0".into()),
         })
         .unwrap();
         rx
+    }
+
+    async fn bind_to_underlay(&self, _fd: i32) -> Result<(), TunnelError> {
+        Ok(())
+    }
+
+    async fn provider_configuration(&self) -> Result<Vec<u8>, TunnelError> {
+        Ok(b"saved".to_vec())
+    }
+
+    async fn always_on(&self) -> Result<AlwaysOn, TunnelError> {
+        Err(TunnelError::Unsupported("always-on state".into()))
+    }
+
+    async fn send_to_app(&self, message: Vec<u8>) -> Result<(), TunnelError> {
+        self.0.lock().unwrap().to_app.push(message);
+        Ok(())
+    }
+
+    async fn attach_packet_flow(&self, fd: i32) -> Result<(), TunnelError> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: on success the native side owns the descriptor, as the
+        // Swift pump does.
+        let socket = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(fd) };
+        self.0.lock().unwrap().flows.push(socket);
+        Ok(())
     }
 }
 
@@ -97,6 +131,7 @@ struct App {
     client: Arc<OnceLock<TunnelClient>>,
     started: Arc<Mutex<Starts>>,
     stopped: Arc<Mutex<Vec<StopReason>>>,
+    events: Arc<Mutex<Vec<LifecycleEvent>>>,
     device: Arc<Mutex<Option<istmo_vpn::TunDevice>>>,
 }
 
@@ -127,6 +162,18 @@ impl TunnelHandler for App {
     async fn stop(&self, reason: StopReason) {
         self.device.lock().unwrap().take();
         self.stopped.lock().unwrap().push(reason);
+    }
+
+    async fn lifecycle(&self, event: LifecycleEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    async fn app_message(&self, message: Vec<u8>) -> Result<Vec<u8>, TunnelError> {
+        let client = self.client.get().expect("client set");
+        client.send_to_app(message.clone()).await?;
+        let mut answer = message;
+        answer.reverse();
+        Ok(answer)
     }
 }
 
@@ -240,4 +287,60 @@ fn underlay_stream_reaches_rust() {
     };
     assert!(first.available);
     assert_eq!(first.kind, UnderlayKind::Wifi);
+}
+
+#[test]
+fn lifecycle_events_reach_the_handler() {
+    let (rt, _native, app) = build();
+    // LifecycleEvent::Sleep = 0, Wake = 1, as `IstmoTunnelHandler` writes them.
+    call_handler(&rt, "lifecycle", vec![0]).expect("sleep");
+    call_handler(&rt, "lifecycle", vec![1]).expect("wake");
+    assert_eq!(
+        *app.events.lock().unwrap(),
+        vec![LifecycleEvent::Sleep, LifecycleEvent::Wake]
+    );
+}
+
+#[test]
+fn app_messages_round_trip_through_the_handler() {
+    let (rt, native, _app) = build();
+    // `Bincode.writeBytes`: varint length, then the bytes.
+    let answer = call_handler(&rt, "app_message", vec![3, 1, 2, 3]).expect("answered");
+    // The answer is a `Vec<u8>`, read back with `Bincode.readBytes`.
+    assert_eq!(answer, vec![3, 3, 2, 1]);
+    assert_eq!(native.0.lock().unwrap().to_app, vec![vec![1, 2, 3]]);
+}
+
+#[test]
+fn provider_without_descriptor_falls_back_to_packet_flow() {
+    let (_rt, native, app) = build();
+    native.0.lock().unwrap().provider = true;
+    let client = app.client.get().unwrap();
+    let config = TunnelConfig::builder("s")
+        .address("10.0.0.1".parse().unwrap())
+        .build()
+        .unwrap();
+    let device = pollster::block_on(client.open(config.clone())).expect("bridged");
+    assert!(device.uses_packet_flow());
+    assert!(device.is_owned());
+    assert_eq!(device.framing(), Framing::RawIp);
+
+    // A packet the provider read from `packetFlow` comes out of the device...
+    let flow = native.0.lock().unwrap().flows.remove(0);
+    flow.send(&[0x45, 0, 0, 20]).unwrap();
+    let mut buf = [0; 16];
+    // SAFETY: `buf` is valid for `buf.len()` bytes; the device's
+    // descriptor is open.
+    let read = unsafe { libc::read(device.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert_eq!(read, 4);
+    // ...and a packet Rust writes reaches the provider's end.
+    // SAFETY: as above, writing 2 initialised bytes.
+    let written = unsafe { libc::write(device.as_raw_fd(), [0x60u8, 0].as_ptr().cast(), 2) };
+    assert_eq!(written, 2);
+    assert_eq!(flow.recv(&mut buf).unwrap(), 2);
+
+    // `Descriptor` refuses the bridge.
+    let err = pollster::block_on(client.open_with(config, PacketPath::Descriptor))
+        .expect_err("no descriptor");
+    assert!(matches!(err, OpenError::NoDescriptor(_)));
 }

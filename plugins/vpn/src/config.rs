@@ -8,6 +8,10 @@ use std::str::FromStr;
 use istmo_core::IstmoError;
 use istmo_macros::message;
 
+mod proxy;
+
+pub use proxy::{ProxyConfig, ProxyCredentials, ProxyMode, ProxyServer, ProxyServers};
+
 /// Smallest MTU an IPv4-only tunnel accepts (RFC 791).
 const MIN_MTU_V4: u16 = 576;
 /// Smallest MTU once the tunnel carries IPv6 (RFC 8200).
@@ -169,16 +173,23 @@ pub struct DnsConfig {
     /// and always sends every query to `servers`, so a resolver that must
     /// split there forwards the other names itself.
     pub match_domains: Vec<String>,
+    /// iOS `matchDomainsNoSearch`: keep [`Self::match_domains`] out of the
+    /// system search list. Ignored on Android, which has no match domains.
+    pub match_domains_no_search: bool,
+    /// How the system reaches `servers`.
+    pub transport: DnsTransport,
 }
 
 impl DnsConfig {
-    /// Resolve every name through `servers`.
+    /// Resolve every name through `servers`, over plain DNS.
     #[must_use]
     pub fn new(servers: impl IntoIterator<Item = IpAddr>) -> Self {
         Self {
             servers: servers.into_iter().map(IpAddress::from).collect(),
             search_domains: Vec::new(),
             match_domains: Vec::new(),
+            match_domains_no_search: false,
+            transport: DnsTransport::Plain,
         }
     }
 
@@ -193,10 +204,86 @@ impl DnsConfig {
         self.match_domains = domains.into_iter().map(Into::into).collect();
         self
     }
+
+    /// Keep the match domains out of the search list (iOS).
+    #[must_use]
+    pub const fn match_domains_no_search(mut self, no_search: bool) -> Self {
+        self.match_domains_no_search = no_search;
+        self
+    }
+
+    /// Encrypted DNS (iOS 14+). Android has no app-set encrypted DNS for
+    /// a VPN: [`Tunnel::establish`](crate::Tunnel::establish) fails with
+    /// [`TunnelError::Unsupported`] there.
+    #[must_use]
+    pub fn transport(mut self, transport: DnsTransport) -> Self {
+        self.transport = transport;
+        self
+    }
+}
+
+/// How the system talks to the tunnel's resolvers.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum DnsTransport {
+    /// Port 53, UDP / TCP.
+    #[default]
+    Plain,
+    /// DNS over HTTPS to this URL (iOS `NEDNSOverHTTPSSettings.serverURL`).
+    Https(String),
+    /// DNS over TLS, checking this server name (iOS
+    /// `NEDNSOverTLSSettings.serverName`).
+    Tls(String),
+}
+
+/// Which apps the tunnel carries (Android per-app VPN).
+///
+/// Android `addAllowedApplication` / `addDisallowedApplication`. iOS has
+/// no app-set equivalent (per-app VPN there is an MDM `NEAppRule`), so
+/// any filter but [`AppFilter::All`] is [`TunnelError::Unsupported`] there.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum AppFilter {
+    /// Every app.
+    #[default]
+    All,
+    /// Only these package names; every other app bypasses the tunnel.
+    Only(Vec<String>),
+    /// Every app except these package names.
+    Except(Vec<String>),
+}
+
+/// An IP address family.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpFamily {
+    V4,
+    V6,
 }
 
 /// Settings of the tunnel interface. Built and validated by
 /// [`TunnelConfig::builder`]; fields are read-only.
+///
+/// What each platform does with a setting it cannot apply: settings that
+/// change who or what the tunnel carries fail
+/// [`Tunnel::establish`](crate::Tunnel::establish) with
+/// [`TunnelError::Unsupported`]; labels and hints are ignored.
+///
+/// | Setting | Android | iOS |
+/// |---|---|---|
+/// | addresses, routes, MTU, DNS servers, search domains | yes | yes |
+/// | [`exclude`](TunnelConfigBuilder::exclude) | 13+ (`excludeRoute`), else unsupported | yes |
+/// | DNS `match_domains` | ignored (every query uses the servers) | yes |
+/// | DNS `match_domains_no_search` | ignored | yes |
+/// | [`DnsTransport`] other than plain | unsupported | 14+ |
+/// | [`apps`](TunnelConfigBuilder::apps) | yes | unsupported |
+/// | [`allow_bypass`](TunnelConfigBuilder::allow_bypass) | yes | unsupported |
+/// | [`allow_family`](TunnelConfigBuilder::allow_family) | yes | ignored (iOS never blocks a family the tunnel does not configure) |
+/// | [`blocking`](TunnelConfigBuilder::blocking) | yes | unsupported |
+/// | [`metered`](TunnelConfigBuilder::metered) | 10+, else unsupported | unsupported |
+/// | [`proxy`](TunnelConfigBuilder::proxy) | 10+, see [`ProxyConfig`] | yes |
+/// | [`remote_address`](TunnelConfigBuilder::remote_address) | ignored | `tunnelRemoteAddress` |
+/// | [`tunnel_overhead`](TunnelConfigBuilder::tunnel_overhead) | unsupported | `tunnelOverheadBytes` |
 #[message(crate = "::istmo_core")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TunnelConfig {
@@ -206,6 +293,14 @@ pub struct TunnelConfig {
     excluded_routes: Vec<IpNet>,
     dns: Option<DnsConfig>,
     mtu: u16,
+    apps: AppFilter,
+    allow_bypass: bool,
+    allowed_families: Vec<IpFamily>,
+    blocking: bool,
+    metered: Option<bool>,
+    proxy: Option<ProxyConfig>,
+    remote_address: Option<String>,
+    tunnel_overhead: Option<u16>,
 }
 
 impl TunnelConfig {
@@ -220,6 +315,14 @@ impl TunnelConfig {
                 excluded_routes: Vec::new(),
                 dns: None,
                 mtu: DEFAULT_MTU,
+                apps: AppFilter::All,
+                allow_bypass: false,
+                allowed_families: Vec::new(),
+                blocking: false,
+                metered: None,
+                proxy: None,
+                remote_address: None,
+                tunnel_overhead: None,
             },
         }
     }
@@ -257,6 +360,55 @@ impl TunnelConfig {
         self.mtu
     }
 
+    /// Which apps the tunnel carries (Android).
+    #[must_use]
+    pub const fn apps(&self) -> &AppFilter {
+        &self.apps
+    }
+
+    /// Apps may bind sockets to other networks (Android `allowBypass`).
+    #[must_use]
+    pub const fn allows_bypass(&self) -> bool {
+        self.allow_bypass
+    }
+
+    /// Families let through without an address or route (Android
+    /// `allowFamily`).
+    #[must_use]
+    pub fn allowed_families(&self) -> &[IpFamily] {
+        &self.allowed_families
+    }
+
+    /// The descriptor blocks (Android `setBlocking`).
+    #[must_use]
+    pub const fn is_blocking(&self) -> bool {
+        self.blocking
+    }
+
+    /// `Some` overrides whether the VPN network is metered (Android 10+
+    /// `setMetered`); `None` keeps the platform default.
+    #[must_use]
+    pub const fn metered(&self) -> Option<bool> {
+        self.metered
+    }
+
+    #[must_use]
+    pub const fn proxy(&self) -> Option<&ProxyConfig> {
+        self.proxy.as_ref()
+    }
+
+    /// Label of the tunnel's far end (iOS `tunnelRemoteAddress`).
+    #[must_use]
+    pub fn remote_address(&self) -> Option<&str> {
+        self.remote_address.as_deref()
+    }
+
+    /// Bytes the tunnel adds to each packet (iOS `tunnelOverheadBytes`).
+    #[must_use]
+    pub const fn tunnel_overhead(&self) -> Option<u16> {
+        self.tunnel_overhead
+    }
+
     /// Check what [`TunnelConfigBuilder::build`] checks, for a config that
     /// came off the wire.
     ///
@@ -288,6 +440,19 @@ impl TunnelConfig {
             if let Some(bad) = dns.servers.iter().find(|s| s.ip().is_none()) {
                 return Err(ConfigError::InvalidNet(format!("{:?}", bad.octets)));
             }
+            if let DnsTransport::Https(text) | DnsTransport::Tls(text) = &dns.transport
+                && text.trim().is_empty()
+            {
+                return Err(ConfigError::InvalidDnsTransport);
+            }
+        }
+        if let AppFilter::Only(apps) | AppFilter::Except(apps) = &self.apps
+            && (apps.is_empty() || apps.iter().any(|app| app.trim().is_empty()))
+        {
+            return Err(ConfigError::InvalidAppFilter);
+        }
+        if let Some(proxy) = &self.proxy {
+            proxy.validate()?;
         }
         let carries_v6 = self.addresses.iter().any(IpNet::is_v6_len);
         let min = if carries_v6 { MIN_MTU_V6 } else { MIN_MTU_V4 };
@@ -355,6 +520,71 @@ impl TunnelConfigBuilder {
         self
     }
 
+    /// Carry only some apps, or all but some (Android; unsupported on
+    /// iOS). Package names must be installed, or `establish` fails with
+    /// [`TunnelError::InvalidConfig`].
+    pub fn apps(mut self, apps: AppFilter) -> Self {
+        self.config.apps = apps;
+        self
+    }
+
+    /// Let apps send around the tunnel, e.g. with
+    /// `ConnectivityManager.bindProcessToNetwork` (Android `allowBypass`;
+    /// unsupported on iOS).
+    pub const fn allow_bypass(mut self, allow: bool) -> Self {
+        self.config.allow_bypass = allow;
+        self
+    }
+
+    /// Let `family` through to the physical network although the tunnel
+    /// has no address, route or resolver of that family (Android
+    /// `allowFamily`; Android otherwise blocks it). iOS never blocks it,
+    /// so this changes nothing there.
+    pub fn allow_family(mut self, family: IpFamily) -> Self {
+        if !self.config.allowed_families.contains(&family) {
+            self.config.allowed_families.push(family);
+        }
+        self
+    }
+
+    /// Blocking descriptor (Android `setBlocking`; non-blocking unless
+    /// set). Unsupported on iOS, where the descriptor is the provider's.
+    pub const fn blocking(mut self, blocking: bool) -> Self {
+        self.config.blocking = blocking;
+        self
+    }
+
+    /// Mark the VPN network metered, or inherit the underlying network's
+    /// state with `false` (Android 10+ `setMetered`; apps targeting
+    /// Android 10 are metered by default). Unsupported on iOS.
+    pub const fn metered(mut self, metered: bool) -> Self {
+        self.config.metered = Some(metered);
+        self
+    }
+
+    /// HTTP proxy recommended to apps; see [`ProxyConfig`] for what each
+    /// platform honours.
+    pub fn proxy(mut self, proxy: ProxyConfig) -> Self {
+        self.config.proxy = Some(proxy);
+        self
+    }
+
+    /// The far end shown for the tunnel (iOS `tunnelRemoteAddress`,
+    /// `127.0.0.1` unless set: a mesh has no single remote). Ignored on
+    /// Android.
+    pub fn remote_address(mut self, address: impl Into<String>) -> Self {
+        self.config.remote_address = Some(address.into());
+        self
+    }
+
+    /// Let iOS derive the MTU from the physical interface minus `bytes`
+    /// of tunnel headers (`tunnelOverheadBytes`) instead of the fixed
+    /// [`Self::mtu`]. Unsupported on Android.
+    pub const fn tunnel_overhead(mut self, bytes: u16) -> Self {
+        self.config.tunnel_overhead = Some(bytes);
+        self
+    }
+
     /// # Errors
     /// [`ConfigError`] when the session name is blank, no address is set,
     /// the DNS config lists no server or the MTU is below 576 (IPv4) /
@@ -383,6 +613,13 @@ pub enum ConfigError {
         mtu: u16,
         min: u16,
     },
+    /// An [`AppFilter`] with no package name, or a blank one.
+    InvalidAppFilter,
+    /// A DNS-over-HTTPS URL or DNS-over-TLS server name is blank.
+    InvalidDnsTransport,
+    /// A proxy without a server, with a blank host or port 0, or a blank
+    /// PAC source.
+    InvalidProxy(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -396,6 +633,13 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidNet(text) => write!(f, "not an address or network: {text}"),
             Self::MtuTooSmall { mtu, min } => write!(f, "MTU {mtu} is below the minimum {min}"),
+            Self::InvalidAppFilter => {
+                f.write_str("app filter lists no app or a blank package name")
+            }
+            Self::InvalidDnsTransport => {
+                f.write_str("encrypted DNS needs a server URL or server name")
+            }
+            Self::InvalidProxy(detail) => write!(f, "invalid proxy: {detail}"),
         }
     }
 }
@@ -423,7 +667,7 @@ pub enum UnderlayKind {
 
 /// The physical network under the tunnel.
 #[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UnderlayPath {
     /// A network is usable; `false` means offline (keep the tunnel and
     /// wait).
@@ -431,6 +675,10 @@ pub struct UnderlayPath {
     pub kind: UnderlayKind,
     /// Metered (Android) / expensive (iOS).
     pub expensive: bool,
+    /// Interface name (`wlan0`, `en0`), when the platform reports one.
+    /// [`Tunnel::bind_to_underlay`](crate::Tunnel::bind_to_underlay) binds
+    /// to this network.
+    pub interface: Option<String>,
 }
 
 /// Failures of the [`Tunnel`](crate::Tunnel) contract and of

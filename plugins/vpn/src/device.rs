@@ -1,15 +1,16 @@
 //! The tunnel interface as Rust holds it, and the [`TunnelClient`]
 //! helpers that produce it.
 
+mod packet_flow;
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos"))]
 mod utun;
 
 use std::fmt;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 use istmo_core::IstmoError;
 
-use crate::{Established, TunnelClient, TunnelConfig, TunnelError};
+use crate::{TunnelClient, TunnelConfig, TunnelError};
 
 /// How packets are framed on a [`TunDevice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,6 +21,22 @@ pub enum Framing {
     /// order (`AF_INET` 2, `AF_INET6` 30), as Darwin `utun` sockets
     /// require (iOS).
     AfPrefixed,
+}
+
+/// Where an iOS tunnel's packets come from. Android always hands over
+/// the interface descriptor and ignores this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PacketPath {
+    /// The provider's `utun` descriptor when it can be found, otherwise
+    /// [`PacketPath::PacketFlow`].
+    #[default]
+    Auto,
+    /// Only the `utun` descriptor: [`OpenError::NoDescriptor`] without it.
+    Descriptor,
+    /// Always the documented `NEPacketTunnelFlow`, bridged through a
+    /// datagram socket pair. One copy per packet more than the
+    /// descriptor, but public API.
+    PacketFlow,
 }
 
 #[derive(Debug)]
@@ -46,12 +63,15 @@ enum Fd {
 /// `NEPacketTunnelFlow` (`packetFlow.readPackets` / `writePackets`).
 /// `WireGuard` and others ship the descriptor approach in the App Store; it
 /// avoids copying every packet through Objective-C objects, but a future
-/// iOS could hide or change the socket, in which case
-/// [`TunnelClient::open`] fails with [`OpenError::NoDescriptor`].
+/// iOS could hide or change the socket. [`TunnelClient::open`] then falls
+/// back to `packetFlow` ([`PacketPath::Auto`]): the device is one end of a
+/// datagram socket pair the provider pumps, owned, one bare IP packet per
+/// datagram ([`Framing::RawIp`]).
 #[derive(Debug)]
 pub struct TunDevice {
     fd: Fd,
     framing: Framing,
+    packet_flow: bool,
 }
 
 impl TunDevice {
@@ -61,10 +81,18 @@ impl TunDevice {
         self.framing
     }
 
-    /// Whether dropping the device closes the descriptor (Android).
+    /// Whether dropping the device closes the descriptor (Android, and
+    /// the iOS `packetFlow` bridge).
     #[must_use]
     pub const fn is_owned(&self) -> bool {
         matches!(self.fd, Fd::Owned(_))
+    }
+
+    /// Whether packets go through the iOS `packetFlow` bridge rather than
+    /// an interface descriptor.
+    #[must_use]
+    pub const fn uses_packet_flow(&self) -> bool {
+        self.packet_flow
     }
 
     /// The descriptor, when Rust owns it.
@@ -79,41 +107,37 @@ impl TunDevice {
         }
     }
 
-    fn from_established(established: Established) -> Result<Self, OpenError> {
-        match established.fd {
-            Some(raw) if raw >= 0 => {
-                // SAFETY: `Tunnel::establish` hands over a descriptor
-                // detached from its `ParcelFileDescriptor`: nothing else
-                // owns or closes it, so adopting it here is the single
-                // ownership transfer.
-                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                Ok(Self {
-                    fd: Fd::Owned(fd),
-                    framing: Framing::RawIp,
-                })
-            }
-            Some(raw) => Err(OpenError::NoDescriptor(format!(
+    /// The interface descriptor `Tunnel::establish` handed over
+    /// (Android).
+    fn adopt(raw: RawFd) -> Result<Self, OpenError> {
+        if raw < 0 {
+            return Err(OpenError::NoDescriptor(format!(
                 "establish returned descriptor {raw}"
-            ))),
-            None => Self::provider_utun(),
+            )));
         }
+        // SAFETY: `Tunnel::establish` hands over a descriptor detached
+        // from its `ParcelFileDescriptor`: nothing else owns or closes it,
+        // so adopting it here is the single ownership transfer.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok(Self {
+            fd: Fd::Owned(fd),
+            framing: Framing::RawIp,
+            packet_flow: false,
+        })
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos"))]
-    fn provider_utun() -> Result<Self, OpenError> {
-        utun::find_provider_utun()
-            .map(|raw| Self {
-                fd: Fd::Borrowed(raw),
-                framing: Framing::AfPrefixed,
-            })
-            .ok_or_else(|| OpenError::NoDescriptor("no utun control socket in this process".into()))
+    fn provider_utun() -> Option<Self> {
+        utun::find_provider_utun().map(|raw| Self {
+            fd: Fd::Borrowed(raw),
+            framing: Framing::AfPrefixed,
+            packet_flow: false,
+        })
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "tvos")))]
-    fn provider_utun() -> Result<Self, OpenError> {
-        Err(OpenError::NoDescriptor(
-            "the native side returned no descriptor".into(),
-        ))
+    const fn provider_utun() -> Option<Self> {
+        None
     }
 }
 
@@ -151,8 +175,11 @@ pub enum OpenError {
     Tunnel(TunnelError),
     /// The call did not reach the native side.
     Transport(IstmoError),
-    /// Settings applied, but no tunnel descriptor was found.
+    /// Settings applied, but no tunnel descriptor was found and
+    /// [`PacketPath::Descriptor`] ruled out the `packetFlow` bridge.
     NoDescriptor(String),
+    /// The `packetFlow` bridge's socket pair could not be created.
+    PacketFlow(std::io::Error),
 }
 
 impl fmt::Display for OpenError {
@@ -162,6 +189,7 @@ impl fmt::Display for OpenError {
             Self::Tunnel(err) => write!(f, "establishing the tunnel failed: {err}"),
             Self::Transport(err) => write!(f, "establish call failed: {err}"),
             Self::NoDescriptor(detail) => write!(f, "no tunnel descriptor: {detail}"),
+            Self::PacketFlow(err) => write!(f, "packet flow socket pair failed: {err}"),
         }
     }
 }
@@ -172,6 +200,7 @@ impl std::error::Error for OpenError {
             Self::Config(err) => Some(err),
             Self::Tunnel(err) => Some(err),
             Self::Transport(err) => Some(err),
+            Self::PacketFlow(err) => Some(err),
             Self::NoDescriptor(_) => None,
         }
     }
@@ -187,17 +216,58 @@ impl From<IstmoError> for OpenError {
 }
 
 impl TunnelClient {
+    /// [`Self::open_with`] and [`PacketPath::Auto`].
+    pub async fn open(&self, config: TunnelConfig) -> Result<TunDevice, OpenError> {
+        self.open_with(config, PacketPath::Auto).await
+    }
+
     /// Validate `config`, apply it with
-    /// [`Tunnel::establish`](crate::Tunnel::establish) and wrap the tunnel
-    /// descriptor.
+    /// [`Tunnel::establish`](crate::Tunnel::establish) and wrap the tunnel's
+    /// packet path: the interface descriptor on Android; on iOS the one
+    /// `path` selects.
     ///
     /// Call again to apply new settings. Android then returns a new
     /// interface (switch to it, drop the old device); iOS reconfigures the
-    /// same `utun`.
-    pub async fn open(&self, config: TunnelConfig) -> Result<TunDevice, OpenError> {
+    /// same `utun`, and a new `packetFlow` bridge replaces the old one.
+    pub async fn open_with(
+        &self,
+        config: TunnelConfig,
+        path: PacketPath,
+    ) -> Result<TunDevice, OpenError> {
         config.validate().map_err(OpenError::Config)?;
         let established = self.establish(config).await?;
-        TunDevice::from_established(established)
+        if let Some(raw) = established.fd {
+            return TunDevice::adopt(raw);
+        }
+        if path != PacketPath::PacketFlow
+            && let Some(device) = TunDevice::provider_utun()
+        {
+            return Ok(device);
+        }
+        if path == PacketPath::Descriptor {
+            return Err(OpenError::NoDescriptor(
+                "no utun control socket in this process".into(),
+            ));
+        }
+        self.bridge_packet_flow().await
+    }
+
+    /// One end of a socket pair for Rust, the other for the provider's
+    /// `packetFlow` pump.
+    async fn bridge_packet_flow(&self) -> Result<TunDevice, OpenError> {
+        let (ours, theirs) = packet_flow::socket_pair().map_err(OpenError::PacketFlow)?;
+        let raw = theirs.into_raw_fd();
+        if let Err(err) = self.attach_packet_flow(raw).await {
+            // SAFETY: the native side takes the descriptor only when it
+            // answers success; on any failure it is still ours to close.
+            drop(unsafe { OwnedFd::from_raw_fd(raw) });
+            return Err(err.into());
+        }
+        Ok(TunDevice {
+            fd: Fd::Owned(ours),
+            framing: Framing::RawIp,
+            packet_flow: true,
+        })
     }
 
     /// Keep `socket` (the underlay UDP socket) out of the tunnel. Call it
@@ -205,6 +275,14 @@ impl TunnelClient {
     /// underlay change.
     pub async fn protect_socket(&self, socket: BorrowedFd<'_>) -> Result<(), TunnelError> {
         self.protect(socket.as_raw_fd())
+            .await
+            .map_err(TunnelError::from)
+    }
+
+    /// Bind `socket` to the current underlay network
+    /// ([`Tunnel::bind_to_underlay`](crate::Tunnel::bind_to_underlay)).
+    pub async fn bind_socket_to_underlay(&self, socket: BorrowedFd<'_>) -> Result<(), TunnelError> {
+        self.bind_to_underlay(socket.as_raw_fd())
             .await
             .map_err(TunnelError::from)
     }
@@ -219,7 +297,7 @@ mod tests {
         let mut fds = [0; 2];
         // SAFETY: `pipe` writes two fresh descriptors into the array.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let device = TunDevice::from_established(Established { fd: Some(fds[0]) }).unwrap();
+        let device = TunDevice::adopt(fds[0]).unwrap();
         assert!(device.is_owned());
         assert_eq!(device.framing(), Framing::RawIp);
         assert_eq!(device.as_raw_fd(), fds[0]);
@@ -233,7 +311,7 @@ mod tests {
     #[test]
     fn negative_descriptor_is_rejected() {
         assert!(matches!(
-            TunDevice::from_established(Established { fd: Some(-1) }),
+            TunDevice::adopt(-1),
             Err(OpenError::NoDescriptor(_))
         ));
     }

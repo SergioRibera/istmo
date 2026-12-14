@@ -66,16 +66,18 @@ mod device;
 mod handler;
 
 pub use app::{
-    Consent, DisconnectCause, InterfaceMatch, OnDemand, OnDemandAction, OnDemandRule,
-    VpnCapabilities, VpnError, VpnProfile, VpnState, VpnStatus,
+    AlwaysOn, Consent, DisconnectCause, EvaluateAction, EvaluateConnectionRule, InterfaceMatch,
+    OnDemand, OnDemandAction, OnDemandRule, ProfileRouting, VpnCapabilities, VpnError, VpnProfile,
+    VpnState, VpnStatus,
 };
 pub use config::{
-    ConfigError, DnsConfig, Established, IpAddress, IpNet, TunnelConfig, TunnelConfigBuilder,
-    TunnelError, UnderlayKind, UnderlayPath,
+    AppFilter, ConfigError, DnsConfig, DnsTransport, Established, IpAddress, IpFamily, IpNet,
+    ProxyConfig, ProxyCredentials, ProxyMode, ProxyServer, ProxyServers, TunnelConfig,
+    TunnelConfigBuilder, TunnelError, UnderlayKind, UnderlayPath,
 };
 #[cfg(unix)]
-pub use device::{Framing, OpenError, TunDevice};
-pub use handler::{StartTrigger, StopReason};
+pub use device::{Framing, OpenError, PacketPath, TunDevice};
+pub use handler::{LifecycleEvent, StartTrigger, StopReason};
 
 use istmo_core::CancelToken;
 use istmo_macros::{plugin, stream};
@@ -138,6 +140,24 @@ pub trait Vpn {
     /// always-on and lockdown. iOS cannot open them: answers
     /// [`VpnError::Unsupported`].
     async fn open_settings(&self) -> Result<(), VpnError>;
+
+    /// Android 10+ always-on and lockdown state, read from the running
+    /// tunnel ([`VpnError::NotRunning`] otherwise). iOS has no such state
+    /// ([`VpnError::Unsupported`]; on-demand rules play that role).
+    async fn always_on(&self) -> Result<AlwaysOn, VpnError>;
+
+    /// Send `message` to the running tunnel's
+    /// [`TunnelHandler::app_message`] and return its answer (iOS
+    /// `sendProviderMessage` → `handleAppMessage`; Android calls the
+    /// handler in-process). [`VpnError::NotRunning`] when no tunnel runs.
+    async fn send_message(&self, message: Vec<u8>) -> Result<Vec<u8>, VpnError>;
+
+    /// Messages the tunnel sends with [`Tunnel::send_to_app`], while it
+    /// runs. iOS has no push from a provider to its app: the backend keeps
+    /// one provider message pending that the tunnel answers when it has
+    /// something to say.
+    #[stream]
+    fn tunnel_messages(&self) -> Vec<u8>;
 }
 
 /// The running tunnel, hosted natively in the tunnel process: the
@@ -178,6 +198,33 @@ pub trait Tunnel {
     /// network is the VPN once it runs); iOS watches the provider's path.
     #[stream]
     fn underlay(&self) -> UnderlayPath;
+
+    /// Bind socket `fd` to the current underlay network, so it keeps using
+    /// that interface (Android 6+ `Network.bindSocket`; iOS
+    /// `IP_BOUND_IF` / `IPV6_BOUND_IF` to the path's interface).
+    /// [`TunnelError::Failed`] while offline.
+    async fn bind_to_underlay(&self, fd: i32) -> Result<(), TunnelError>;
+
+    /// The [`VpnProfile::provider_configuration`] bytes the app saved with
+    /// [`Vpn::prepare`]; empty when it saved none.
+    async fn provider_configuration(&self) -> Result<Vec<u8>, TunnelError>;
+
+    /// Android 10+ always-on and lockdown state of this service
+    /// ([`TunnelError::Unsupported`] before Android 10 and on iOS).
+    async fn always_on(&self) -> Result<AlwaysOn, TunnelError>;
+
+    /// Hand the app a message; it arrives on [`Vpn::tunnel_messages`].
+    /// Undelivered messages beyond a small queue are dropped, oldest
+    /// first.
+    async fn send_to_app(&self, message: Vec<u8>) -> Result<(), TunnelError>;
+
+    /// iOS: pump the provider's `packetFlow` through socket `fd` (one end
+    /// of a datagram socket pair; the native side owns it from then on and
+    /// closes it when the pump stops). Every datagram is one bare IP
+    /// packet. Used by `TunnelClient::open` when the provider's `utun`
+    /// descriptor cannot be found. Android always has a descriptor:
+    /// [`TunnelError::Unsupported`].
+    async fn attach_packet_flow(&self, fd: i32) -> Result<(), TunnelError>;
 }
 
 /// The tunnel's owner, implemented by the app in Rust and called by the
@@ -194,7 +241,7 @@ pub trait Tunnel {
 ///
 /// The native side encodes these calls by hand (no generated client), so
 /// argument types and order are part of the wire contract pinned by
-/// `tests/handler_wire.rs`.
+/// `tests/tunnel_flow.rs`.
 #[plugin(name = "istmo.vpn.handler", crate = "::istmo_core")]
 pub trait TunnelHandler {
     /// The OS starts the tunnel. Bring it up with `TunnelClient::open`
@@ -209,4 +256,11 @@ pub trait TunnelHandler {
     /// The tunnel is going down. Stop using the `TunDevice`; the OS tears
     /// the interface down after this returns.
     async fn stop(&self, reason: StopReason);
+
+    /// iOS sleep / wake. Sleep waits for this to return.
+    async fn lifecycle(&self, event: LifecycleEvent);
+
+    /// A message from the app ([`Vpn::send_message`]); the returned bytes
+    /// are its answer.
+    async fn app_message(&self, message: Vec<u8>) -> Result<Vec<u8>, TunnelError>;
 }

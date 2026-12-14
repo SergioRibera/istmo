@@ -26,32 +26,63 @@ public protocol VpnBackend: AnyObject {
     func remove_profile() async throws -> Void
     /// Throw `Vpn.VpnError` to surface a typed domain error.
     func open_settings() async throws -> Void
+    /// Throw `Vpn.VpnError` to surface a typed domain error.
+    func always_on() async throws -> Vpn.AlwaysOn
+    /// Throw `Vpn.VpnError` to surface a typed domain error.
+    func send_message(message: Data) async throws -> Data
+    func tunnel_messages() -> AsyncThrowingStream<Data, Error>
 }
 
 /// Reader / writer per `Named` type referenced by the `Vpn` contract.
 /// User provides one impl; each entry typically delegates to a
 /// helper on the type itself.
 public protocol VpnCodecs {
+    func readAlwaysOn(_ c: inout Bincode.Cursor) throws -> Vpn.AlwaysOn
+    func writeAlwaysOn(_ out: inout Data, _ value: Vpn.AlwaysOn)
+    func readAppFilter(_ c: inout Bincode.Cursor) throws -> Vpn.AppFilter
+    func writeAppFilter(_ out: inout Data, _ value: Vpn.AppFilter)
     func readConsent(_ c: inout Bincode.Cursor) throws -> Vpn.Consent
     func writeConsent(_ out: inout Data, _ value: Vpn.Consent)
     func readDisconnectCause(_ c: inout Bincode.Cursor) throws -> Vpn.DisconnectCause
     func writeDisconnectCause(_ out: inout Data, _ value: Vpn.DisconnectCause)
     func readDnsConfig(_ c: inout Bincode.Cursor) throws -> Vpn.DnsConfig
     func writeDnsConfig(_ out: inout Data, _ value: Vpn.DnsConfig)
+    func readDnsTransport(_ c: inout Bincode.Cursor) throws -> Vpn.DnsTransport
+    func writeDnsTransport(_ out: inout Data, _ value: Vpn.DnsTransport)
     func readEstablished(_ c: inout Bincode.Cursor) throws -> Vpn.Established
     func writeEstablished(_ out: inout Data, _ value: Vpn.Established)
+    func readEvaluateAction(_ c: inout Bincode.Cursor) throws -> Vpn.EvaluateAction
+    func writeEvaluateAction(_ out: inout Data, _ value: Vpn.EvaluateAction)
+    func readEvaluateConnectionRule(_ c: inout Bincode.Cursor) throws -> Vpn.EvaluateConnectionRule
+    func writeEvaluateConnectionRule(_ out: inout Data, _ value: Vpn.EvaluateConnectionRule)
     func readInterfaceMatch(_ c: inout Bincode.Cursor) throws -> Vpn.InterfaceMatch
     func writeInterfaceMatch(_ out: inout Data, _ value: Vpn.InterfaceMatch)
     func readIpAddress(_ c: inout Bincode.Cursor) throws -> Vpn.IpAddress
     func writeIpAddress(_ out: inout Data, _ value: Vpn.IpAddress)
+    func readIpFamily(_ c: inout Bincode.Cursor) throws -> Vpn.IpFamily
+    func writeIpFamily(_ out: inout Data, _ value: Vpn.IpFamily)
     func readIpNet(_ c: inout Bincode.Cursor) throws -> Vpn.IpNet
     func writeIpNet(_ out: inout Data, _ value: Vpn.IpNet)
+    func readLifecycleEvent(_ c: inout Bincode.Cursor) throws -> Vpn.LifecycleEvent
+    func writeLifecycleEvent(_ out: inout Data, _ value: Vpn.LifecycleEvent)
     func readOnDemand(_ c: inout Bincode.Cursor) throws -> Vpn.OnDemand
     func writeOnDemand(_ out: inout Data, _ value: Vpn.OnDemand)
     func readOnDemandAction(_ c: inout Bincode.Cursor) throws -> Vpn.OnDemandAction
     func writeOnDemandAction(_ out: inout Data, _ value: Vpn.OnDemandAction)
     func readOnDemandRule(_ c: inout Bincode.Cursor) throws -> Vpn.OnDemandRule
     func writeOnDemandRule(_ out: inout Data, _ value: Vpn.OnDemandRule)
+    func readProfileRouting(_ c: inout Bincode.Cursor) throws -> Vpn.ProfileRouting
+    func writeProfileRouting(_ out: inout Data, _ value: Vpn.ProfileRouting)
+    func readProxyConfig(_ c: inout Bincode.Cursor) throws -> Vpn.ProxyConfig
+    func writeProxyConfig(_ out: inout Data, _ value: Vpn.ProxyConfig)
+    func readProxyCredentials(_ c: inout Bincode.Cursor) throws -> Vpn.ProxyCredentials
+    func writeProxyCredentials(_ out: inout Data, _ value: Vpn.ProxyCredentials)
+    func readProxyMode(_ c: inout Bincode.Cursor) throws -> Vpn.ProxyMode
+    func writeProxyMode(_ out: inout Data, _ value: Vpn.ProxyMode)
+    func readProxyServer(_ c: inout Bincode.Cursor) throws -> Vpn.ProxyServer
+    func writeProxyServer(_ out: inout Data, _ value: Vpn.ProxyServer)
+    func readProxyServers(_ c: inout Bincode.Cursor) throws -> Vpn.ProxyServers
+    func writeProxyServers(_ out: inout Data, _ value: Vpn.ProxyServers)
     func readStartTrigger(_ c: inout Bincode.Cursor) throws -> Vpn.StartTrigger
     func writeStartTrigger(_ out: inout Data, _ value: Vpn.StartTrigger)
     func readStopReason(_ c: inout Bincode.Cursor) throws -> Vpn.StopReason
@@ -187,6 +218,36 @@ public final class VpnDispatcher: PluginHandler {
                 codecs.writeVpnError(&errOut, err)
                 throw PluginException(payload: errOut)
             }
+        case "always_on":
+            do {
+                let result = try await backend.always_on()
+                var out = Data()
+                codecs.writeAlwaysOn(&out, result)
+                return .unary(out)
+            } catch let err as Vpn.VpnError {
+                var errOut = Data()
+                codecs.writeVpnError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "send_message":
+            do {
+                var c = Bincode.Cursor(payload)
+                let message = try Bincode.readData(&c)
+                let result = try await backend.send_message(message: message)
+                var out = Data()
+                Bincode.writeData(&out, result)
+                return .unary(out)
+            } catch let err as Vpn.VpnError {
+                var errOut = Data()
+                codecs.writeVpnError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "tunnel_messages":
+            return PluginResult.encoding(backend.tunnel_messages(), encode: { item in
+                var out = Data()
+                Bincode.writeData(&out, item)
+                return out
+            })
         default:
             throw PluginRuntimeError.unknownMethod(plugin: "Vpn", method: method)
         }

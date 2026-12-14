@@ -17,32 +17,68 @@ public protocol TunnelBackend: AnyObject {
     /// Throw `Tunnel.TunnelError` to surface a typed domain error.
     func stop(error: Tunnel.TunnelError?) async throws -> Void
     func underlay() -> AsyncThrowingStream<Tunnel.UnderlayPath, Error>
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func bind_to_underlay(fd: Int32) async throws -> Void
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func provider_configuration() async throws -> Data
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func always_on() async throws -> Tunnel.AlwaysOn
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func send_to_app(message: Data) async throws -> Void
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func attach_packet_flow(fd: Int32) async throws -> Void
 }
 
 /// Reader / writer per `Named` type referenced by the `Tunnel` contract.
 /// User provides one impl; each entry typically delegates to a
 /// helper on the type itself.
 public protocol TunnelCodecs {
+    func readAlwaysOn(_ c: inout Bincode.Cursor) throws -> Tunnel.AlwaysOn
+    func writeAlwaysOn(_ out: inout Data, _ value: Tunnel.AlwaysOn)
+    func readAppFilter(_ c: inout Bincode.Cursor) throws -> Tunnel.AppFilter
+    func writeAppFilter(_ out: inout Data, _ value: Tunnel.AppFilter)
     func readConsent(_ c: inout Bincode.Cursor) throws -> Tunnel.Consent
     func writeConsent(_ out: inout Data, _ value: Tunnel.Consent)
     func readDisconnectCause(_ c: inout Bincode.Cursor) throws -> Tunnel.DisconnectCause
     func writeDisconnectCause(_ out: inout Data, _ value: Tunnel.DisconnectCause)
     func readDnsConfig(_ c: inout Bincode.Cursor) throws -> Tunnel.DnsConfig
     func writeDnsConfig(_ out: inout Data, _ value: Tunnel.DnsConfig)
+    func readDnsTransport(_ c: inout Bincode.Cursor) throws -> Tunnel.DnsTransport
+    func writeDnsTransport(_ out: inout Data, _ value: Tunnel.DnsTransport)
     func readEstablished(_ c: inout Bincode.Cursor) throws -> Tunnel.Established
     func writeEstablished(_ out: inout Data, _ value: Tunnel.Established)
+    func readEvaluateAction(_ c: inout Bincode.Cursor) throws -> Tunnel.EvaluateAction
+    func writeEvaluateAction(_ out: inout Data, _ value: Tunnel.EvaluateAction)
+    func readEvaluateConnectionRule(_ c: inout Bincode.Cursor) throws -> Tunnel.EvaluateConnectionRule
+    func writeEvaluateConnectionRule(_ out: inout Data, _ value: Tunnel.EvaluateConnectionRule)
     func readInterfaceMatch(_ c: inout Bincode.Cursor) throws -> Tunnel.InterfaceMatch
     func writeInterfaceMatch(_ out: inout Data, _ value: Tunnel.InterfaceMatch)
     func readIpAddress(_ c: inout Bincode.Cursor) throws -> Tunnel.IpAddress
     func writeIpAddress(_ out: inout Data, _ value: Tunnel.IpAddress)
+    func readIpFamily(_ c: inout Bincode.Cursor) throws -> Tunnel.IpFamily
+    func writeIpFamily(_ out: inout Data, _ value: Tunnel.IpFamily)
     func readIpNet(_ c: inout Bincode.Cursor) throws -> Tunnel.IpNet
     func writeIpNet(_ out: inout Data, _ value: Tunnel.IpNet)
+    func readLifecycleEvent(_ c: inout Bincode.Cursor) throws -> Tunnel.LifecycleEvent
+    func writeLifecycleEvent(_ out: inout Data, _ value: Tunnel.LifecycleEvent)
     func readOnDemand(_ c: inout Bincode.Cursor) throws -> Tunnel.OnDemand
     func writeOnDemand(_ out: inout Data, _ value: Tunnel.OnDemand)
     func readOnDemandAction(_ c: inout Bincode.Cursor) throws -> Tunnel.OnDemandAction
     func writeOnDemandAction(_ out: inout Data, _ value: Tunnel.OnDemandAction)
     func readOnDemandRule(_ c: inout Bincode.Cursor) throws -> Tunnel.OnDemandRule
     func writeOnDemandRule(_ out: inout Data, _ value: Tunnel.OnDemandRule)
+    func readProfileRouting(_ c: inout Bincode.Cursor) throws -> Tunnel.ProfileRouting
+    func writeProfileRouting(_ out: inout Data, _ value: Tunnel.ProfileRouting)
+    func readProxyConfig(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyConfig
+    func writeProxyConfig(_ out: inout Data, _ value: Tunnel.ProxyConfig)
+    func readProxyCredentials(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyCredentials
+    func writeProxyCredentials(_ out: inout Data, _ value: Tunnel.ProxyCredentials)
+    func readProxyMode(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyMode
+    func writeProxyMode(_ out: inout Data, _ value: Tunnel.ProxyMode)
+    func readProxyServer(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyServer
+    func writeProxyServer(_ out: inout Data, _ value: Tunnel.ProxyServer)
+    func readProxyServers(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyServers
+    func writeProxyServers(_ out: inout Data, _ value: Tunnel.ProxyServers)
     func readStartTrigger(_ c: inout Bincode.Cursor) throws -> Tunnel.StartTrigger
     func writeStartTrigger(_ out: inout Data, _ value: Tunnel.StartTrigger)
     func readStopReason(_ c: inout Bincode.Cursor) throws -> Tunnel.StopReason
@@ -135,6 +171,61 @@ public final class TunnelDispatcher: PluginHandler {
                 codecs.writeUnderlayPath(&out, item)
                 return out
             })
+        case "bind_to_underlay":
+            do {
+                var c = Bincode.Cursor(payload)
+                let fd = try Bincode.readVarintI32(&c)
+                try await backend.bind_to_underlay(fd: fd)
+                return .unary(Data())
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "provider_configuration":
+            do {
+                let result = try await backend.provider_configuration()
+                var out = Data()
+                Bincode.writeData(&out, result)
+                return .unary(out)
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "always_on":
+            do {
+                let result = try await backend.always_on()
+                var out = Data()
+                codecs.writeAlwaysOn(&out, result)
+                return .unary(out)
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "send_to_app":
+            do {
+                var c = Bincode.Cursor(payload)
+                let message = try Bincode.readData(&c)
+                try await backend.send_to_app(message: message)
+                return .unary(Data())
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "attach_packet_flow":
+            do {
+                var c = Bincode.Cursor(payload)
+                let fd = try Bincode.readVarintI32(&c)
+                try await backend.attach_packet_flow(fd: fd)
+                return .unary(Data())
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
         default:
             throw PluginRuntimeError.unknownMethod(plugin: "Tunnel", method: method)
         }

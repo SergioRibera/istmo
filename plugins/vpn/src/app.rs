@@ -5,8 +5,20 @@ use std::fmt;
 use istmo_core::IstmoError;
 use istmo_macros::message;
 
-/// The system VPN profile the app installs (iOS `NETunnelProviderManager`).
-/// Android has no profile and ignores it.
+mod on_demand;
+
+pub use on_demand::{
+    EvaluateAction, EvaluateConnectionRule, InterfaceMatch, OnDemand, OnDemandAction, OnDemandRule,
+};
+
+/// The system VPN profile the app installs (iOS `NETunnelProviderManager`
+/// with its `NETunnelProviderProtocol`).
+///
+/// Android has no profile: it only keeps
+/// [`provider_configuration`](Self::provider_configuration), so the
+/// tunnel reads the same bytes on both platforms
+/// ([`Tunnel::provider_configuration`](crate::Tunnel::provider_configuration)),
+/// and ignores everything else.
 #[message(crate = "::istmo_core")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnProfile {
@@ -18,6 +30,22 @@ pub struct VpnProfile {
     /// Bundle id of the packet tunnel extension. `None` uses
     /// `<app bundle id>.tunnel`.
     pub provider_bundle_id: Option<String>,
+    /// Opaque bytes the tunnel reads when the OS starts it without the
+    /// app (on-demand, always-on, the Settings toggle). iOS stores them in
+    /// `providerConfiguration`, Android in the app's private storage.
+    pub provider_configuration: Vec<u8>,
+    /// `username` of the protocol (iOS).
+    pub username: Option<String>,
+    /// Persistent keychain reference of the password item
+    /// (`passwordReference`, iOS).
+    pub password_reference: Option<Vec<u8>>,
+    /// Persistent keychain reference of the client identity
+    /// (`identityReference`, iOS).
+    pub identity_reference: Option<Vec<u8>>,
+    /// What the system sends through the tunnel (iOS).
+    pub routing: ProfileRouting,
+    /// Disconnect while the device sleeps (`disconnectOnSleep`, iOS).
+    pub disconnect_on_sleep: bool,
 }
 
 impl VpnProfile {
@@ -29,6 +57,12 @@ impl VpnProfile {
             name: name.into(),
             server: server.into(),
             provider_bundle_id: None,
+            provider_configuration: Vec::new(),
+            username: None,
+            password_reference: None,
+            identity_reference: None,
+            routing: ProfileRouting::default(),
+            disconnect_on_sleep: false,
         }
     }
 
@@ -38,6 +72,61 @@ impl VpnProfile {
         self.provider_bundle_id = Some(bundle_id.into());
         self
     }
+
+    /// Bytes the tunnel reads with
+    /// [`Tunnel::provider_configuration`](crate::Tunnel::provider_configuration).
+    #[must_use]
+    pub fn provider_configuration(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.provider_configuration = bytes.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn routing(mut self, routing: ProfileRouting) -> Self {
+        self.routing = routing;
+        self
+    }
+
+    #[must_use]
+    pub const fn disconnect_on_sleep(mut self, disconnect: bool) -> Self {
+        self.disconnect_on_sleep = disconnect;
+        self
+    }
+}
+
+/// `NEVPNProtocol` routing switches (iOS). `None` keeps the system
+/// default; a switch the running iOS does not have fails
+/// [`Vpn::prepare`](crate::Vpn::prepare) with
+/// [`VpnError::Unsupported`] when set.
+///
+/// | Field | iOS | Default |
+/// |---|---|---|
+/// | `include_all_networks` | 14.0 | off |
+/// | `exclude_local_networks` | 14.2 | on |
+/// | `enforce_routes` | 14.2 | off |
+/// | `exclude_cellular_services` | 16.4 | on |
+/// | `exclude_apns` | 16.4 | on |
+/// | `exclude_device_communication` | 17.4 | system |
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ProfileRouting {
+    /// Send nearly all traffic through the tunnel, apps cannot opt out
+    /// (`includeAllNetworks`).
+    pub include_all_networks: Option<bool>,
+    /// With `include_all_networks` or `enforce_routes`, keep LAN traffic
+    /// (`AirPlay`, `AirDrop`) out of the tunnel (`excludeLocalNetworks`).
+    pub exclude_local_networks: Option<bool>,
+    /// The tunnel's routes win over local routes (`enforceRoutes`).
+    pub enforce_routes: Option<bool>,
+    /// With `include_all_networks`, keep Wi-Fi Calling, MMS, SMS and
+    /// Visual Voicemail out (`excludeCellularServices`).
+    pub exclude_cellular_services: Option<bool>,
+    /// With `include_all_networks`, keep push notifications out
+    /// (`excludeAPNs`).
+    pub exclude_apns: Option<bool>,
+    /// With `include_all_networks`, keep traffic to paired devices out
+    /// (`excludeDeviceCommunication`).
+    pub exclude_device_communication: Option<bool>,
 }
 
 /// Whether the app may start the tunnel.
@@ -83,7 +172,7 @@ pub enum DisconnectCause {
     Failed(String),
 }
 
-/// [`VpnStatus`] plus why it last disconnected.
+/// [`VpnStatus`] plus why it last disconnected and since when it is up.
 #[message(crate = "::istmo_core")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VpnState {
@@ -91,9 +180,25 @@ pub struct VpnState {
     /// Set while disconnected, when the platform reports a cause (iOS 16+
     /// `fetchLastDisconnectError`; Android always).
     pub cause: Option<DisconnectCause>,
+    /// When the tunnel last became connected, in milliseconds since the
+    /// Unix epoch (iOS `connectedDate`; Android when the handler's start
+    /// returned). Set while connected or reasserting.
+    pub connected_since_ms: Option<u64>,
 }
 
-/// What the platform supports.
+/// Android always-on VPN state (`VpnService.isAlwaysOn` /
+/// `isLockdownEnabled`, Android 10+), as seen by the running tunnel.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlwaysOn {
+    /// The person picked this app as the always-on VPN.
+    pub enabled: bool,
+    /// "Block connections without VPN": nothing bypasses the tunnel, not
+    /// even while it is down.
+    pub lockdown: bool,
+}
+
+/// What the platform supports, at the OS version the app runs on.
 #[message(crate = "::istmo_core")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[expect(
@@ -105,6 +210,8 @@ pub struct VpnCapabilities {
     pub on_demand: bool,
     /// A system always-on setting the app can open (Android).
     pub always_on_settings: bool,
+    /// [`Vpn::always_on`](crate::Vpn::always_on) answers (Android 10+).
+    pub always_on_state: bool,
     /// [`TunnelConfigBuilder::exclude`](crate::TunnelConfigBuilder::exclude)
     /// is honoured (iOS; Android 13+).
     pub excluded_routes: bool,
@@ -112,84 +219,33 @@ pub struct VpnCapabilities {
     /// which names use the tunnel's resolvers (iOS). Android sends every
     /// query to them.
     pub split_dns: bool,
-}
-
-/// When an [`OnDemandRule`] applies.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InterfaceMatch {
-    Any,
-    Wifi,
-    Cellular,
-    Ethernet,
-}
-
-/// What an [`OnDemandRule`] does when it matches.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OnDemandAction {
-    Connect,
-    Disconnect,
-    /// Leave the tunnel as it is.
-    Ignore,
-}
-
-/// One iOS `NEOnDemandRule`; rules are evaluated in order, the first
-/// match wins.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OnDemandRule {
-    pub action: OnDemandAction,
-    pub interface: InterfaceMatch,
-    /// Wi-Fi network names the rule is limited to; empty matches any.
-    pub ssids: Vec<String>,
-    /// Search domains of the current network the rule is limited to;
-    /// empty matches any.
-    pub dns_domains: Vec<String>,
-}
-
-impl OnDemandRule {
-    /// A rule doing `action` on `interface`, for any network name.
-    #[must_use]
-    pub const fn new(action: OnDemandAction, interface: InterfaceMatch) -> Self {
-        Self {
-            action,
-            interface,
-            ssids: Vec::new(),
-            dns_domains: Vec::new(),
-        }
-    }
-}
-
-/// On-demand connection (iOS).
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OnDemand {
-    pub enabled: bool,
-    pub rules: Vec<OnDemandRule>,
-}
-
-impl OnDemand {
-    /// Keep the tunnel up on every network.
-    #[must_use]
-    pub fn always() -> Self {
-        Self {
-            enabled: true,
-            rules: vec![OnDemandRule::new(
-                OnDemandAction::Connect,
-                InterfaceMatch::Any,
-            )],
-        }
-    }
-
-    /// No on-demand connection.
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            rules: Vec::new(),
-        }
-    }
+    /// [`DnsTransport::Https`](crate::DnsTransport::Https) /
+    /// [`DnsTransport::Tls`](crate::DnsTransport::Tls) (iOS 14+).
+    pub encrypted_dns: bool,
+    /// [`TunnelConfigBuilder::apps`](crate::TunnelConfigBuilder::apps)
+    /// (Android).
+    pub per_app: bool,
+    /// [`TunnelConfigBuilder::proxy`](crate::TunnelConfigBuilder::proxy)
+    /// with fixed servers (iOS; Android 10+).
+    pub http_proxy: bool,
+    /// PAC proxies (iOS).
+    pub pac_proxy: bool,
+    /// [`TunnelConfigBuilder::metered`](crate::TunnelConfigBuilder::metered)
+    /// (Android 10+).
+    pub metered: bool,
+    /// [`ProfileRouting::include_all_networks`] (iOS 14+).
+    pub include_all_networks: bool,
+    /// [`ProfileRouting::exclude_local_networks`] and
+    /// [`ProfileRouting::enforce_routes`] (iOS 14.2+).
+    pub enforce_routes: bool,
+    /// [`ProfileRouting::exclude_cellular_services`] and
+    /// [`ProfileRouting::exclude_apns`] (iOS 16.4+).
+    pub exclude_cellular_services: bool,
+    /// [`ProfileRouting::exclude_device_communication`] (iOS 17.4+).
+    pub exclude_device_communication: bool,
+    /// [`VpnState::cause`] reports why the tunnel went down (Android; iOS
+    /// 16+).
+    pub disconnect_cause: bool,
 }
 
 /// Failures of the [`Vpn`](crate::Vpn) contract.
@@ -204,6 +260,8 @@ pub enum VpnError {
     /// iOS: no VPN profile is installed; call
     /// [`Vpn::prepare`](crate::Vpn::prepare).
     NotConfigured,
+    /// The call needs the running tunnel and none runs.
+    NotRunning,
     /// The platform has no such feature.
     Unsupported(String),
     /// The platform API failed.
@@ -216,6 +274,7 @@ impl fmt::Display for VpnError {
             Self::ConsentRequired => f.write_str("VPN consent has not been granted"),
             Self::NoActivity => f.write_str("no activity to show the VPN consent dialog"),
             Self::NotConfigured => f.write_str("no VPN profile is installed"),
+            Self::NotRunning => f.write_str("the VPN tunnel is not running"),
             Self::Unsupported(what) => write!(f, "unsupported on this platform: {what}"),
             Self::Platform(detail) => write!(f, "VPN platform error: {detail}"),
         }
