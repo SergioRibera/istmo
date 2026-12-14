@@ -7,11 +7,11 @@
 //! | Feature | Rust | iOS | Android |
 //! | ------- | ---- | --- | ------- |
 //! | `tunnel` (default) | crate root | `NEPacketTunnelProvider` extension, `packet-tunnel-provider` | `VpnService` (`IstmoVpnService`) |
-//! | `system-vpn` | [`system_vpn`] | `NEVPNManager` IKEv2 / IPsec, Personal VPN `allow-vpn` | `VpnManager` + `Ikev2VpnProfile` |
-//! | `relay` | [`relay`] | `NERelayManager`, `relay` | — |
-//! | `dns-settings` | [`dns_settings`] | `NEDNSSettingsManager`, `dns-settings` | — (reads Private DNS state) |
-//! | `app-proxy` | [`flow_proxy`] | `NEAppProxyProvider` extension, `app-proxy-provider` | — |
-//! | `dns-proxy` | [`flow_proxy`] | `NEDNSProxyProvider` extension, `dns-proxy` | — |
+//! | `system-vpn` | `system_vpn` | `NEVPNManager` IKEv2 / IPsec, Personal VPN `allow-vpn` | `VpnManager` + `Ikev2VpnProfile` |
+//! | `relay` | `relay` | `NERelayManager`, `relay` | — |
+//! | `dns-settings` | `dns_settings` | `NEDNSSettingsManager`, `dns-settings` | — (reads Private DNS state) |
+//! | `app-proxy` | `flow_proxy` | `NEAppProxyProvider` extension, `app-proxy-provider` | — |
+//! | `dns-proxy` | `flow_proxy` | `NEDNSProxyProvider` extension, `dns-proxy` | — |
 //!
 //! ```toml
 //! # Only system-wide encrypted DNS: no VpnService, no packet tunnel.

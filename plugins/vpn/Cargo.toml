@@ -12,6 +12,9 @@ keywords = ["istmo", "vpn", "tun", "vpnservice", "networkextension"]
 categories = ["network-programming", "api-bindings"]
 links = "istmo_vpn"
 
+[package.metadata.docs.rs]
+all-features = true
+
 # Each feature brings its Rust module and, through `istmo-build`, only its
 # own native pieces (istmo.toml entries, `native/features/<feature>/`).
 [features]

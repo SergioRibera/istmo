@@ -4,6 +4,39 @@
 
 ### Added
 
+- `istmo-vpn` plugin: mobile VPN and network extension points, one cargo
+  feature per OS capability. `tunnel` (default): Android `VpnService` and
+  iOS `NEPacketTunnelProvider`, with the tunnel descriptor (or a
+  `packetFlow` socket pair) handed to Rust, typed tunnel settings,
+  always-on / on-demand starts, app ↔ tunnel messages. `system-vpn`:
+  OS-run IKEv2 / IKEv1 through iOS `NEVPNManager` (including
+  `enforceRoutes`, `excludeCellularServices`, `excludeAPNs`,
+  `excludeDeviceCommunication`, certificate type, EAP-TLS versions,
+  post-quantum PPK on iOS 18) and Android `VpnManager` +
+  `Ikev2VpnProfile` (built from `IkeTunnelConnectionParams` on Android
+  13+: remote identity, DH groups, lifetimes, dead peer detection).
+  `relay`: iOS `NERelayManager`. `dns-settings`: iOS
+  `NEDNSSettingsManager`, Android Private DNS state. `app-proxy` /
+  `dns-proxy`: iOS `NEAppProxyProvider` / `NEDNSProxyProvider` flows
+  bridged to Rust sockets, on the iOS 18 `NWEndpoint` flow API with a
+  fallback, and the system resolvers for DNS proxies
+  (`ProxyProviderClient::system_dns`). On-demand rules and `StopReason`
+  are shared across features.
+- `istmo.toml` `features = [...]` on any table, and
+  `native/features/<feature>/{android,ios}/` directories: a plugin's
+  entries, Gradle / SwiftPM dependencies, iOS extensions, manifests,
+  entitlement fragments and native sources are handed to an app only
+  when one of the listed cargo features of the plugin crate is on (read
+  from `CARGO_FEATURE_*` by the plugin's build script; names are checked
+  against `Cargo.toml`). Contract extraction then honours
+  `#[cfg(feature = "…")]` per entry. `istmo_build::FeatureSet`,
+  `Manifest::parse_with_features`, `extract_contract_with_features`.
+  Manifests without `features` are unchanged.
+- iOS app extension targets generated from `[[app.ios_extension]]`
+  (`packet-tunnel`, `app-proxy`, `dns-proxy`): sources, generated
+  contract Swift, `Info.plist`, entitlements, the Rust build phase and
+  embedding in the app.
+
 - `istmo-notifications` plugin (`istmo.notifications`, local only), core
   and desktop host: one notification model for every target, with what a
   platform lacks simulated and reported per feature in `capabilities()`.

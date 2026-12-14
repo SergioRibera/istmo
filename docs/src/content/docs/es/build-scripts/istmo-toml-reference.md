@@ -23,6 +23,10 @@ fallar el build (ver [Errores](#errores)).
 | `[[remote_override]]`           | array de tablas | app         | Mueve un plugin al (o fuera del) proceso `:remote`   |
 | `[min_versions]`                | tabla           | plugin, app | Versiones mínimas del SO (requisitos / piso de la app) |
 | `[[windows_manifest_fragment]]` | array de tablas | plugin, app | Entradas del manifest de aplicación de Windows       |
+| `[[ios_extension]]`             | array de tablas | plugin      | Fuentes de un target de extensión de iOS ([abajo](#ios_extension-y-appios_extension)) |
+
+Toda tabla puede llevar `features = [...]` para atarla a features de Cargo
+del crate ([Activación por features de Cargo](#activación-por-features-de-cargo-features)).
 
 ---
 
@@ -681,6 +685,81 @@ plugin de Gradle `io.github.sergioribera.istmo` compara `android` con el
 `minSdk` resuelto de cada variante, y el `istmo-plugins.yml` generado
 agrega un script de pre-build en Xcode que compara el `ios` más estricto
 de los plugins con `IPHONEOS_DEPLOYMENT_TARGET`.
+
+## Activación por features de Cargo (`features`)
+
+Un crate de plugin con varias capacidades tras features de Cargo puede
+entregar las piezas nativas de cada una solo cuando la app la activa.
+Toda tabla de `istmo.toml` (`[[plugin]]`, `[[gradle]]`,
+`[[swift_package]]`, `[[ios_extension]]`, `[[assets]]`, entradas de
+`[app]`, …) acepta:
+
+| Clave | Tipo | Por defecto | Significado |
+|---|---|---|---|
+| `features` | array de strings | — (siempre se conserva) | Features de Cargo de este crate; la entrada se conserva si **alguna** está activa |
+
+```toml
+[[plugin]]
+id = "istmo.vpn.relay"
+client_type = "::istmo_vpn::relay::RelayClient"
+features = ["relay"]
+
+[[gradle]]
+group = "androidx.activity"
+artifact = "activity"
+version = "1.8.1"
+features = ["tunnel", "system-vpn"]
+```
+
+Los archivos nativos de una feature van en su propio directorio, enlazado
+igual que `native/<plataforma>/` (fuentes, `AndroidManifest.xml`, `res/`,
+fragmentos plist, fuentes de extensiones) cuando la feature está activa:
+
+```text
+native/android/                       siempre
+native/ios/
+native/features/<feature>/android/    con <feature> activa
+native/features/<feature>/ios/
+```
+
+El build script del plugin (`istmo_build::emit()`) lee sus propias
+`CARGO_FEATURE_*`, descarta las entradas cuyas features están todas
+inactivas, entrega los directorios de las features activas y comprueba
+cada nombre contra `[features]` de `Cargo.toml` (un error tipográfico
+rompe el build). Con `features` en uso, la extracción de contratos
+también respeta `#[cfg(feature = "…")]`: el contrato de una entrada
+`[[plugin]]` con features lleva los tipos de mensaje visibles con sus
+propias features activas. Las apps eligen piezas activando las features
+de la dependencia; nada va en el `istmo.toml` de la app. Los crates que
+no escriben `features` se comportan como antes.
+
+## `[[ios_extension]]` y `[[app.ios_extension]]`
+
+Targets de extensiones de app de iOS (un segundo proceso con su propia
+biblioteca estática de Rust). Un plugin aporta el Swift y nombra los
+contratos que necesita:
+
+| Clave | Tipo | Significado |
+|---|---|---|
+| `point` | string | `packet-tunnel`, `app-proxy` o `dns-proxy` |
+| `principal_class` | string | La clase del proveedor entre `sources` |
+| `sources` | array de strings | Archivos bajo los directorios `native/ios/` enlazados del plugin |
+| `contracts` | array de strings | Ids de plugin cuyo Swift generado usan las fuentes |
+
+La app pide el target:
+
+| Clave | Tipo | Por defecto | Significado |
+|---|---|---|---|
+| `point` | string | — | Punto de extensión |
+| `crate` | string | — | Directorio del crate `staticlib` de la extensión, relativo al crate de la app |
+| `name` | string | `<dir de app>PacketTunnel` / `AppProxy` / `DNSProxy` | Target de xcodegen |
+| `bundle_id_suffix` | string | `tunnel` / `app-proxy` / `dns-proxy` | `<id de app>.<sufijo>` |
+| `app_groups` | array de strings | `[]` | App Groups en la extensión y la app |
+| `principal_class` | string | la del plugin | Reemplaza la clase principal del plugin |
+| `sources` | array de strings | `[]` | Más Swift, relativo al crate de la app |
+
+`istmo-build` escribe el target en `istmo-plugins.yml`, su `Info.plist` y
+entitlements en `ios/.istmo/extensions/<nombre>/`, y lo embebe en la app.
 
 ## Fragmentos de manifiestos nativos
 

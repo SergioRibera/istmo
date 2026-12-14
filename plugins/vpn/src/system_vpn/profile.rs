@@ -353,9 +353,11 @@ impl Ikev2Config {
 pub struct Ikev2ConfigBuilder(Ikev2Config);
 
 impl Ikev2ConfigBuilder {
-    /// Local IKE identity. Android requires one: without it, the user name
+    /// Local IKE identity (an IP address, `user@domain`, an X.500 name
+    /// such as `CN=client` or a host name). Android requires one: without it, the user name
     /// of [`Ikev2Auth::UsernamePassword`] is used, and other methods fail
-    /// with [`ConfigError::MissingLocalId`] on Android only at install.
+    /// at install on Android with
+    /// [`SystemVpnError::InvalidProfile`](crate::system_vpn::SystemVpnError::InvalidProfile).
     pub fn local_id(mut self, id: impl Into<String>) -> Self {
         self.0.local_id = Some(id.into());
         self

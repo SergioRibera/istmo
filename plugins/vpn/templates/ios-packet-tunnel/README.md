@@ -72,7 +72,7 @@ The app's `build.rs` then writes, next to `istmo-plugins.yml`:
 
 The app's `project.yml` must declare the runtime package under the name
 `IstmoRuntime` (as every istmo app does) and include
-`istmo-plugins.yml`. The plugin's `App.entitlements.fragment` already
+`istmo-plugins.yml`. The `tunnel` feature's `App.entitlements.fragment` already
 adds the Network Extension entitlement to the app.
 
 Both bundle ids need the **Network Extensions** capability with *Packet
