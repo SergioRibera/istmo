@@ -45,7 +45,9 @@
 //!
 //! - `local_endpoint` — a per-user named endpoint between processes of
 //!   one user: one owner per name, request/reply messages
-//!   (`LocalEndpoint`, desktop targets only).
+//!   (`LocalEndpoint`, desktop targets only); and a system-scope endpoint
+//!   a privileged service serves to other users, with peer credentials
+//!   and an access policy (`SystemEndpoint`).
 
 #![doc(html_root_url = "https://docs.rs/istmo-plugins")]
 
@@ -137,7 +139,8 @@ pub use crate::lifecycle::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use crate::local_endpoint::{
-    EndpointClaim, EndpointError, EndpointName, LocalEndpoint, LocalServer, OwnedEndpoint,
+    AccessCheck, AccessPolicy, EndpointClaim, EndpointError, EndpointName, GroupId, LocalEndpoint,
+    LocalServer, OwnedEndpoint, PeerCredentials, SystemEndpoint, SystemServer, UserId,
 };
 pub use crate::network_state::{
     LinkKind, NETWORK_STATE_CHANNEL, NETWORK_STATE_PLUGIN_ID, NetworkState, NetworkStateClient,

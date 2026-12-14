@@ -53,6 +53,11 @@
 //! the pipe client's token) before reading a request. Other users never
 //! reach an endpoint; nothing here authenticates processes of the same
 //! user, which can reach each other's endpoints by design.
+//!
+//! [`SystemEndpoint`] is the machine-wide counterpart for a privileged
+//! service and the per-user processes it serves: one well-known name, an
+//! [`AccessPolicy`] that shapes the OS permissions and is checked against
+//! the [`PeerCredentials`] of every connection, and the same framing.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -60,10 +65,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod credentials;
+mod system;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+pub use credentials::{AccessCheck, AccessPolicy, GroupId, PeerCredentials, UserId};
+pub use system::{SystemEndpoint, SystemServer};
+
+use credentials::Gate;
 
 #[cfg(unix)]
 use unix as platform;
@@ -230,13 +242,15 @@ impl LocalEndpoint {
     /// [`EndpointError::Io`] when the OS objects of the endpoint cannot
     /// be created (no private runtime directory, pipe creation failed).
     pub fn claim(&self) -> Result<EndpointClaim, EndpointError> {
-        Ok(match platform::claim(&self.name)? {
-            platform::Claim::Owner(endpoint) => EndpointClaim::Owner(OwnedEndpoint {
-                endpoint,
-                limits: self.limits,
-            }),
-            platform::Claim::Taken => EndpointClaim::Taken,
-        })
+        Ok(
+            match platform::claim(platform::Location::user(&self.name)?)? {
+                platform::Claim::Owner(endpoint) => EndpointClaim::Owner(OwnedEndpoint {
+                    endpoint,
+                    limits: self.limits,
+                }),
+                platform::Claim::Taken => EndpointClaim::Taken,
+            },
+        )
     }
 
     /// Send `body` to the owner of the name and return its reply.
@@ -257,7 +271,7 @@ impl LocalEndpoint {
     ///   exchange failed.
     pub fn request(&self, body: &[u8]) -> Result<Vec<u8>, EndpointError> {
         check_len(body.len(), self.limits.max_message_len)?;
-        platform::request(&self.name, &self.limits, body)
+        platform::request(&platform::Location::user(&self.name)?, &self.limits, body)
     }
 }
 
@@ -280,9 +294,10 @@ pub struct OwnedEndpoint {
     limits: Limits,
 }
 
-/// What a server does with one request. `None` closes the connection
-/// without a reply; the requester gets [`EndpointError::NoReply`].
-type Handler = Arc<dyn Fn(Vec<u8>) -> Option<Vec<u8>> + Send + Sync>;
+/// What a server does with one request from an admitted peer. `None`
+/// closes the connection without a reply; the requester gets
+/// [`EndpointError::NoReply`].
+type Handler = Arc<dyn Fn(&PeerCredentials, Vec<u8>) -> Option<Vec<u8>> + Send + Sync>;
 
 impl OwnedEndpoint {
     /// Serve requests on background threads until the returned server
@@ -295,12 +310,19 @@ impl OwnedEndpoint {
     ///
     /// # Errors
     ///
-    /// [`EndpointError::Io`] when the server thread cannot be spawned.
+    /// [`EndpointError::Io`] when the server thread cannot be spawned or
+    /// the user of this process cannot be read.
     pub fn serve(
         self,
         handler: impl Fn(Vec<u8>) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Result<LocalServer, EndpointError> {
-        let server = platform::Server::spawn(self.endpoint, self.limits, Arc::new(handler))?;
+        let gate = Gate::exact_user(UserId::current()?);
+        let server = platform::Server::spawn(
+            self.endpoint,
+            self.limits,
+            Arc::new(move |_: &PeerCredentials, request| handler(request)),
+            gate,
+        )?;
         Ok(LocalServer(server))
     }
 }
@@ -348,6 +370,14 @@ pub enum EndpointError {
     },
     /// The peer broke the framing protocol.
     Protocol(&'static str),
+    /// Another process already serves the system endpoint (or holds its
+    /// name).
+    AlreadyServed,
+    /// The OS refused the connection: the endpoint's access policy does
+    /// not include this user.
+    AccessDenied,
+    /// No such group, or not a valid group identifier.
+    UnknownGroup(String),
 }
 
 impl fmt::Display for EndpointError {
@@ -365,6 +395,9 @@ impl fmt::Display for EndpointError {
                 write!(f, "message of {len} bytes exceeds the {max}-byte limit")
             }
             Self::Protocol(what) => write!(f, "local endpoint protocol: {what}"),
+            Self::AlreadyServed => f.write_str("another process already serves the endpoint"),
+            Self::AccessDenied => f.write_str("access to the endpoint was denied"),
+            Self::UnknownGroup(group) => write!(f, "unknown group `{group}`"),
         }
     }
 }
@@ -378,7 +411,10 @@ impl std::error::Error for EndpointError {
             | Self::NoReply
             | Self::ForeignOwner
             | Self::TooLarge { .. }
-            | Self::Protocol(_) => None,
+            | Self::Protocol(_)
+            | Self::AlreadyServed
+            | Self::AccessDenied
+            | Self::UnknownGroup(_) => None,
         }
     }
 }
@@ -457,24 +493,25 @@ fn read_frame(stream: &mut impl Read, max: u32) -> Result<Vec<u8>, EndpointError
     Ok(body)
 }
 
-/// Serve one connection: read the request, run the handler, reply.
+/// Answer one request of an admitted peer: run the handler, reply.
 /// `before_reply` runs between the handler and the reply (the Unix
 /// server re-arms its deadline there).
-fn handle_client<S: Read + Write>(
+fn answer<S: Write>(
     stream: &mut S,
     handler: &Handler,
+    peer: &PeerCredentials,
+    request: Vec<u8>,
     limits: &Limits,
     before_reply: impl FnOnce(&mut S),
 ) -> Result<(), EndpointError> {
-    let request = read_frame(stream, limits.max_message_len)?;
-    let Some(reply) = handler(request) else {
+    let Some(reply) = handler(peer, request) else {
         return Ok(());
     };
     before_reply(stream);
     write_frame(stream, &reply, limits.max_message_len)
 }
 
-/// Requester side of [`handle_client`].
+/// Requester side of [`answer`].
 fn exchange(
     stream: &mut (impl Read + Write),
     body: &[u8],

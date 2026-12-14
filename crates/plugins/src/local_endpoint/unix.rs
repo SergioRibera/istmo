@@ -21,9 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::credentials::Gate;
 use super::{
-    CONNECT_ATTEMPTS, CONNECT_BACKOFF, ClientSlots, EndpointError, EndpointName, Handler, Limits,
-    exchange, handle_client,
+    AccessPolicy, CONNECT_ATTEMPTS, CONNECT_BACKOFF, ClientSlots, EndpointError, EndpointName,
+    GroupId, Handler, Limits, PeerCredentials, UserId, answer, exchange, read_frame,
 };
 
 /// How often the accept loop wakes up when idle.
@@ -40,21 +41,145 @@ const STICKY_PRIVATE: u32 = if cfg!(target_os = "linux") {
     0o600
 };
 
-/// Files of one endpoint name inside the private runtime directory.
-#[derive(Debug, Clone)]
-struct Paths {
-    lock: PathBuf,
-    socket: PathBuf,
+/// Who an endpoint serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Processes of the current user, in its private runtime directory.
+    User,
+    /// Any local process the policy admits, in a system directory.
+    System,
 }
 
-impl Paths {
-    fn resolve(name: &EndpointName) -> Result<Self, EndpointError> {
+/// Files of one endpoint name and the permissions of its socket.
+#[derive(Debug, Clone)]
+pub(super) struct Location {
+    lock: PathBuf,
+    socket: PathBuf,
+    socket_mode: u32,
+    socket_group: Option<u32>,
+    scope: Scope,
+}
+
+impl Location {
+    /// The per-user endpoint `name`.
+    pub(super) fn user(name: &EndpointName) -> Result<Self, EndpointError> {
         let dir = private_dir().map_err(EndpointError::io("preparing the runtime directory"))?;
         let stem = name.stem();
         Ok(Self {
             lock: dir.join(format!("{stem}.lock")),
             socket: dir.join(format!("{stem}.sock")),
+            socket_mode: STICKY_PRIVATE,
+            socket_group: None,
+            scope: Scope::User,
         })
+    }
+
+    /// The system endpoint `name` in `dir`, its socket open to `policy`.
+    pub(super) fn system(
+        dir: &Path,
+        name: &EndpointName,
+        policy: &AccessPolicy,
+    ) -> Result<Self, EndpointError> {
+        check_system_dir(dir).map_err(EndpointError::io("checking the endpoint directory"))?;
+        let (socket_mode, socket_group) = match policy {
+            AccessPolicy::AnyUser | AccessPolicy::Custom(_) => (0o666, None),
+            AccessPolicy::Group(group) => (0o660, Some(group.gid())),
+            AccessPolicy::SameUser | AccessPolicy::AdminsOnly => (0o600, None),
+        };
+        Ok(Self {
+            lock: dir.join(format!("{name}.lock")),
+            socket: Self::system_socket(dir, name),
+            socket_mode,
+            socket_group,
+            scope: Scope::System,
+        })
+    }
+
+    pub(super) fn system_socket(dir: &Path, name: &EndpointName) -> PathBuf {
+        dir.join(format!("{name}.sock"))
+    }
+
+    const fn lock_mode(&self) -> u32 {
+        match self.scope {
+            Scope::User => STICKY_PRIVATE,
+            Scope::System => 0o600,
+        }
+    }
+}
+
+/// A system endpoint directory must be a directory owned by root or the
+/// current user that not everybody can write to, so no other user can
+/// plant the lock or the socket. Symlinks are followed: `/var/run` is
+/// one on macOS.
+fn check_system_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::metadata(dir)?;
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let trusted_owner = meta.uid() == 0 || meta.uid() == me;
+    if meta.is_dir() && trusted_owner && meta.mode() & 0o002 == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a directory of root or this user closed to other users",
+                dir.display()
+            ),
+        ))
+    }
+}
+
+/// Whether a server running as `uid` may answer a system endpoint
+/// request: root, or this user (who could run any server anyway).
+fn trusted_server(uid: u32) -> bool {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    uid == 0 || uid == unsafe { libc::geteuid() }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the Windows backend, where reading the token can fail"
+)]
+pub(super) fn current_user() -> Result<UserId, EndpointError> {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    Ok(UserId::from_uid(unsafe { libc::geteuid() }))
+}
+
+/// Group id of the group named `name` (`getgrnam_r`, so NSS sources
+/// count).
+pub(super) fn lookup_group(name: &str) -> Result<GroupId, EndpointError> {
+    let unknown = || EndpointError::UnknownGroup(name.to_owned());
+    let c_name = std::ffi::CString::new(name).map_err(|_| unknown())?;
+    let mut buffer = vec![0_u8; 1024];
+    loop {
+        // SAFETY: `group` is plain old data, valid when zeroed.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; `buffer` is
+        // writable for its length and only referenced by `group`, which
+        // is read before the buffer changes.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &raw mut group,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        match rc {
+            0 if found.is_null() => return Err(unknown()),
+            0 => return Ok(GroupId::from_gid(group.gr_gid)),
+            libc::ERANGE if buffer.len() < 1 << 20 => buffer.resize(buffer.len() * 4, 0),
+            libc::EINTR => {}
+            // POSIX lists these as "not found" spellings of some libcs.
+            libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return Err(unknown()),
+            code => {
+                return Err(EndpointError::io("looking up the group")(
+                    io::Error::from_raw_os_error(code),
+                ));
+            }
+        }
     }
 }
 
@@ -150,17 +275,24 @@ impl FileId {
 }
 
 /// Bind the socket (removing whatever holds its name: the caller owns
-/// the lock, so it is stale) and restrict it to the user.
-fn bind(path: &Path) -> Result<(UnixListener, FileId), EndpointError> {
+/// the lock, so it is stale) and give it the location's permissions.
+fn bind(location: &Location) -> Result<(UnixListener, FileId), EndpointError> {
+    let path = &location.socket;
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(EndpointError::io("removing a stale socket")(err)),
     }
     let listener = UnixListener::bind(path).map_err(EndpointError::io("binding the socket"))?;
-    // Until the chmod below the socket has umask permissions; that is
-    // harmless only because `private_dir` keeps everyone else out.
-    fs::set_permissions(path, fs::Permissions::from_mode(STICKY_PRIVATE))
+    // Until the chmod below the socket has umask permissions: harmless
+    // in the private directory (nobody else can enter it), and a system
+    // umask never grants other users write access, which connecting
+    // needs.
+    if let Some(gid) = location.socket_group {
+        std::os::unix::fs::chown(path, None, Some(gid))
+            .map_err(EndpointError::io("setting the socket group"))?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(location.socket_mode))
         .map_err(EndpointError::io("restricting the socket"))?;
     listener
         .set_nonblocking(true)
@@ -173,7 +305,7 @@ fn bind(path: &Path) -> Result<(UnixListener, FileId), EndpointError> {
 pub(super) struct Endpoint {
     listener: UnixListener,
     socket_id: FileId,
-    paths: Paths,
+    location: Location,
     lock: File,
 }
 
@@ -183,8 +315,7 @@ pub(super) enum Claim {
     Taken,
 }
 
-pub(super) fn claim(name: &EndpointName) -> Result<Claim, EndpointError> {
-    let paths = Paths::resolve(name)?;
+pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
     // std opens with `O_CLOEXEC`: child processes never inherit the lock.
     let lock = OpenOptions::new()
         .read(true)
@@ -194,38 +325,48 @@ pub(super) fn claim(name: &EndpointName) -> Result<Claim, EndpointError> {
         .mode(0o600)
         // A symlink planted under the lock's name must not redirect it.
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&paths.lock)
+        .open(&location.lock)
         .map_err(EndpointError::io("opening the endpoint lock"))?;
     if !try_lock(&lock).map_err(EndpointError::io("locking the endpoint lock"))? {
         return Ok(Claim::Taken);
     }
     // Through the descriptor (`fchmod`), never the path.
-    let _ = lock.set_permissions(fs::Permissions::from_mode(STICKY_PRIVATE));
-    let (listener, socket_id) = bind(&paths.socket)?;
+    let _ = lock.set_permissions(fs::Permissions::from_mode(location.lock_mode()));
+    let (listener, socket_id) = bind(&location)?;
     Ok(Claim::Owner(Endpoint {
         listener,
         socket_id,
-        paths,
+        location,
         lock,
     }))
 }
 
 pub(super) fn request(
-    name: &EndpointName,
+    location: &Location,
     limits: &Limits,
     body: &[u8],
 ) -> Result<Vec<u8>, EndpointError> {
-    let paths = Paths::resolve(name)?;
     for _ in 0..CONNECT_ATTEMPTS {
-        // Only talk to a socket this user created.
-        // SAFETY: `geteuid` takes no arguments and cannot fail.
-        let ours = fs::symlink_metadata(&paths.socket)
-            .map(|meta| meta.uid() == unsafe { libc::geteuid() });
-        if matches!(ours, Ok(false)) {
-            return Err(EndpointError::ForeignOwner);
+        if location.scope == Scope::User {
+            // Only talk to a socket this user created.
+            // SAFETY: `geteuid` takes no arguments and cannot fail.
+            let ours = fs::symlink_metadata(&location.socket)
+                .map(|meta| meta.uid() == unsafe { libc::geteuid() });
+            if matches!(ours, Ok(false)) {
+                return Err(EndpointError::ForeignOwner);
+            }
         }
-        match UnixStream::connect(&paths.socket) {
+        match UnixStream::connect(&location.socket) {
             Ok(mut stream) => {
+                if location.scope == Scope::System {
+                    // Whoever bound the socket answers: it must be root or
+                    // this user, never a squatter.
+                    let server = peer_credentials(&stream)
+                        .map_err(EndpointError::io("checking who serves the endpoint"))?;
+                    if !trusted_server(server.user().uid()) {
+                        return Err(EndpointError::ForeignOwner);
+                    }
+                }
                 stream
                     .set_write_timeout(Some(limits.request_budget))
                     .and_then(|()| stream.set_read_timeout(Some(limits.reply_wait)))
@@ -240,6 +381,9 @@ pub(super) fn request(
                 ) =>
             {
                 thread::sleep(CONNECT_BACKOFF);
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(EndpointError::AccessDenied);
             }
             Err(err) => {
                 return Err(EndpointError::io("connecting to the endpoint")(err));
@@ -302,6 +446,7 @@ struct Shared {
     slots: ClientSlots,
     limits: Limits,
     handler: Handler,
+    gate: Gate,
 }
 
 impl std::fmt::Debug for Shared {
@@ -311,6 +456,7 @@ impl std::fmt::Debug for Shared {
             .field("alive", &self.alive)
             .field("slots", &self.slots)
             .field("limits", &self.limits)
+            .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
 }
@@ -330,11 +476,12 @@ impl Server {
         endpoint: Endpoint,
         limits: Limits,
         handler: Handler,
+        gate: Gate,
     ) -> Result<Self, EndpointError> {
         let Endpoint {
             listener,
             socket_id,
-            paths,
+            location,
             lock,
         } = endpoint;
         let lock_id = lock
@@ -347,8 +494,9 @@ impl Server {
             slots: ClientSlots::new(limits.max_clients),
             limits,
             handler,
+            gate,
         });
-        let socket = paths.socket.clone();
+        let socket = location.socket.clone();
         let thread = thread::Builder::new()
             .name("istmo-endpoint".to_owned())
             .spawn({
@@ -358,7 +506,7 @@ impl Server {
                         listener,
                         socket_id,
                         lock_id,
-                        paths,
+                        location,
                     };
                     let owned = state.run(&shared);
                     shared.alive.store(false, Ordering::Release);
@@ -384,7 +532,7 @@ struct Serving {
     listener: UnixListener,
     socket_id: FileId,
     lock_id: FileId,
-    paths: Paths,
+    location: Location,
 }
 
 impl Serving {
@@ -422,19 +570,19 @@ impl Serving {
 
     /// `false` when another process may own the name now.
     fn endpoint_still_ours(&mut self) -> bool {
-        if FileId::at(&self.paths.lock) != Some(self.lock_id) {
+        if FileId::at(&self.location.lock) != Some(self.lock_id) {
             // A new lock file means another process could lock it and
             // own the name: two servers must not compete.
             tracing::error!(
                 target: "istmo.endpoint",
-                lock = %self.paths.lock.display(),
+                lock = %self.location.lock.display(),
                 "the endpoint lock was removed; no longer serving"
             );
             return false;
         }
-        if FileId::at(&self.paths.socket) != Some(self.socket_id) {
+        if FileId::at(&self.location.socket) != Some(self.socket_id) {
             tracing::warn!(target: "istmo.endpoint", "the socket was removed; binding it again");
-            match bind(&self.paths.socket) {
+            match bind(&self.location) {
                 Ok((listener, id)) => {
                     self.listener = listener;
                     self.socket_id = id;
@@ -450,19 +598,24 @@ impl Serving {
 }
 
 fn serve(stream: UnixStream, shared: &Arc<Shared>) {
-    // Defence in depth: the directory already keeps other users out.
-    match peer_uid(&stream) {
-        // SAFETY: `geteuid` takes no arguments and cannot fail.
-        Ok(uid) if uid == unsafe { libc::geteuid() } => {}
-        Ok(uid) => {
-            tracing::warn!(target: "istmo.endpoint", uid, "refused a request from another user");
+    // Defence in depth: the directory or the socket mode already keeps
+    // most unwanted peers out.
+    let peer = match peer_credentials(&stream) {
+        Ok(peer) if shared.gate.admits(&peer) => peer,
+        Ok(peer) => {
+            tracing::warn!(
+                target: "istmo.endpoint",
+                uid = peer.user().uid(),
+                pid = peer.pid(),
+                "refused a request the access policy does not admit"
+            );
             return;
         }
         Err(err) => {
             tracing::warn!(target: "istmo.endpoint", %err, "could not tell who connected");
             return;
         }
-    }
+    };
     let Some(slot) = shared.slots.take() else {
         tracing::warn!(target: "istmo.endpoint", "too many requests at once; dropping one");
         return;
@@ -487,9 +640,17 @@ fn serve(stream: UnixStream, shared: &Arc<Shared>) {
                 tracing::warn!(target: "istmo.endpoint", %err, "configuring a client socket");
                 return;
             }
-            let served = handle_client(&mut client, &shared.handler, &shared.limits, |client| {
-                client.until = Instant::now() + budget;
-            });
+            let served =
+                read_frame(&mut client, shared.limits.max_message_len).and_then(|request| {
+                    answer(
+                        &mut client,
+                        &shared.handler,
+                        &peer,
+                        request,
+                        &shared.limits,
+                        |client| client.until = Instant::now() + budget,
+                    )
+                });
             if let Err(err) = served {
                 tracing::warn!(target: "istmo.endpoint", %err, "rejected a request");
             }
@@ -499,9 +660,32 @@ fn serve(stream: UnixStream, shared: &Arc<Shared>) {
     }
 }
 
-/// Effective user id of the process on the other end of `stream`.
+/// The primary group first, then the supplementary ones, without
+/// duplicates.
+fn group_list(primary: u32, supplementary: impl IntoIterator<Item = u32>) -> Vec<GroupId> {
+    let mut groups = vec![GroupId::from_gid(primary)];
+    for gid in supplementary {
+        let group = GroupId::from_gid(gid);
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// `SO_PEERGROUPS` (Linux 4.13); the `libc` crate only exports it for
+/// its own use.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+const SO_PEERGROUPS: libc::c_int = if cfg!(target_arch = "sparc64") {
+    0x003d
+} else {
+    59
+};
+
+/// Credentials of the process on the other end of `stream`, as of
+/// `connect` / `listen`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -520,21 +704,118 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
             &raw mut len,
         )
     };
-    if rc == 0 {
-        Ok(cred.uid)
-    } else {
-        Err(io::Error::last_os_error())
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let supplementary = peer_groups(stream)?;
+    Ok(PeerCredentials::new(
+        UserId::from_uid(cred.uid),
+        group_list(cred.gid, supplementary),
+        u32::try_from(cred.pid).ok().filter(|&pid| pid != 0),
+    ))
+}
+
+/// Supplementary groups of the peer; empty on kernels without
+/// `SO_PEERGROUPS`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_groups(stream: &UnixStream) -> io::Result<Vec<u32>> {
+    let mut groups: Vec<libc::gid_t> = vec![0; 32];
+    loop {
+        let mut len = libc::socklen_t::try_from(groups.len() * size_of::<libc::gid_t>())
+            .map_err(|_| io::Error::other("group buffer size"))?;
+        // SAFETY: `groups` is writable for `len` bytes; the descriptor is
+        // owned by `stream`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERGROUPS,
+                groups.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        if rc == 0 {
+            groups.truncate(len as usize / size_of::<libc::gid_t>());
+            return Ok(groups);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            // `len` now holds the size needed (NGROUPS_MAX caps it).
+            Some(libc::ERANGE) if (len as usize) > groups.len() * size_of::<libc::gid_t>() => {
+                groups.resize((len as usize).div_ceil(size_of::<libc::gid_t>()), 0);
+            }
+            Some(libc::ENOPROTOOPT) => return Ok(Vec::new()),
+            _ => return Err(err),
+        }
     }
 }
 
-/// Effective user id of the process on the other end of `stream`.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+/// Credentials of the process on the other end of `stream`, as of
+/// `connect` / `listen`.
+#[cfg(target_vendor = "apple")]
+fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+    // SAFETY: `xucred` is plain old data, valid when zeroed.
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = libc::socklen_t::try_from(size_of::<libc::xucred>())
+        .map_err(|_| io::Error::other("xucred size"))?;
+    // SAFETY: `cred` and `len` are valid out-pointers sized for
+    // `LOCAL_PEERCRED`; the descriptor is owned by `stream`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if cred.cr_version != libc::XUCRED_VERSION {
+        return Err(io::Error::other("unknown xucred version"));
+    }
+    let count = usize::try_from(cred.cr_ngroups).unwrap_or(0);
+    let groups = cred.cr_groups.get(..count).unwrap_or(&cred.cr_groups);
+    let (&primary, supplementary) = groups
+        .split_first()
+        .ok_or_else(|| io::Error::other("peer credentials without a group"))?;
+
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::pid_t>())
+        .map_err(|_| io::Error::other("pid size"))?;
+    // SAFETY: `pid` and `len` are valid out-pointers sized for
+    // `LOCAL_PEERPID`; the descriptor is owned by `stream`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    };
+    let pid = (rc == 0).then(|| u32::try_from(pid).ok()).flatten();
+    Ok(PeerCredentials::new(
+        UserId::from_uid(cred.cr_uid),
+        group_list(primary, supplementary.iter().copied()),
+        pid,
+    ))
+}
+
+/// Credentials of the process on the other end of `stream`: user and
+/// primary group only.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: `uid` and `gid` are valid out-pointers; the descriptor is
     // owned by `stream`.
     if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) } == 0 {
-        Ok(uid)
+        Ok(PeerCredentials::new(
+            UserId::from_uid(uid),
+            group_list(gid, []),
+            None,
+        ))
     } else {
         Err(io::Error::last_os_error())
     }
@@ -568,8 +849,12 @@ mod tests {
             .unwrap()
     }
 
+    fn any_user() -> Gate {
+        Gate::new(AccessPolicy::AnyUser, current_user().unwrap())
+    }
+
     fn cleanup(name: &EndpointName) {
-        let paths = Paths::resolve(name).unwrap();
+        let paths = Location::user(name).unwrap();
         let _ = fs::remove_file(paths.lock);
         let _ = fs::remove_file(paths.socket);
     }
@@ -586,7 +871,7 @@ mod tests {
     #[test]
     fn socket_path_is_short() {
         let key = EndpointName::try_from("x".repeat(64).as_str()).unwrap();
-        let paths = Paths::resolve(&key).unwrap();
+        let paths = Location::user(&key).unwrap();
         let name = paths.socket.file_name().unwrap().len();
         assert_eq!(name, "istmo-0123456789abcdef.sock".len());
     }
@@ -594,12 +879,15 @@ mod tests {
     #[test]
     fn second_lock_is_refused() {
         let key = test_name("lock");
-        let Claim::Owner(endpoint) = claim(&key).unwrap() else {
+        let Claim::Owner(endpoint) = claim(Location::user(&key).unwrap()).unwrap() else {
             panic!("first claim must win");
         };
         // A second descriptor of the same file conflicts with the first
         // even inside one process: `flock` locks are per open file.
-        assert!(matches!(claim(&key).unwrap(), Claim::Taken));
+        assert!(matches!(
+            claim(Location::user(&key).unwrap()).unwrap(),
+            Claim::Taken
+        ));
         drop(endpoint);
         cleanup(&key);
     }
@@ -607,11 +895,17 @@ mod tests {
     #[test]
     fn removed_socket_is_bound_again_and_shutdown_does_not_hang() {
         let key = test_name("rebind");
-        let Claim::Owner(endpoint) = claim(&key).unwrap() else {
+        let Claim::Owner(endpoint) = claim(Location::user(&key).unwrap()).unwrap() else {
             panic!("first claim must win");
         };
-        let server = Server::spawn(endpoint, Limits::default(), Arc::new(|_| None)).unwrap();
-        let paths = Paths::resolve(&key).unwrap();
+        let server = Server::spawn(
+            endpoint,
+            Limits::default(),
+            Arc::new(|_: &PeerCredentials, _| None),
+            any_user(),
+        )
+        .unwrap();
+        let paths = Location::user(&key).unwrap();
         fs::remove_file(&paths.socket).unwrap();
         let rebound = Instant::now();
         while FileId::at(&paths.socket).is_none() {
@@ -638,11 +932,17 @@ mod tests {
     #[test]
     fn removed_lock_stops_serving() {
         let key = test_name("lostlock");
-        let Claim::Owner(endpoint) = claim(&key).unwrap() else {
+        let Claim::Owner(endpoint) = claim(Location::user(&key).unwrap()).unwrap() else {
             panic!("first claim must win");
         };
-        let server = Server::spawn(endpoint, Limits::default(), Arc::new(|_| None)).unwrap();
-        let paths = Paths::resolve(&key).unwrap();
+        let server = Server::spawn(
+            endpoint,
+            Limits::default(),
+            Arc::new(|_: &PeerCredentials, _| None),
+            any_user(),
+        )
+        .unwrap();
+        let paths = Location::user(&key).unwrap();
         fs::remove_file(&paths.lock).unwrap();
         let since = Instant::now();
         while server.is_alive() {
@@ -654,5 +954,69 @@ mod tests {
         }
         drop(server);
         cleanup(&key);
+    }
+
+    #[test]
+    fn peer_credentials_of_a_socket_pair_are_this_process() {
+        let (left, right) = UnixStream::pair().unwrap();
+        for end in [&left, &right] {
+            let peer = peer_credentials(end).unwrap();
+            // SAFETY: `geteuid` / `getegid` take no arguments and cannot fail.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            assert_eq!(peer.user().uid(), uid);
+            assert_eq!(peer.groups().first(), Some(&GroupId::from_gid(gid)));
+            assert!(!peer.is_admin() || uid == 0);
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            assert_eq!(peer.pid(), Some(std::process::id()));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn peer_credentials_carry_the_supplementary_groups() {
+        // SAFETY: a null list with size 0 asks for the count.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut own = vec![0; usize::try_from(count).unwrap()];
+        // SAFETY: `own` holds `count` writable entries.
+        let filled = unsafe { libc::getgroups(count, own.as_mut_ptr()) };
+        own.truncate(usize::try_from(filled).unwrap());
+        let (left, _right) = UnixStream::pair().unwrap();
+        let peer = peer_credentials(&left).unwrap();
+        for gid in own {
+            assert!(
+                peer.is_member_of(&GroupId::from_gid(gid)),
+                "missing group {gid}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_groups_are_reported() {
+        assert!(matches!(
+            lookup_group("istmo-no-such-group-x"),
+            Err(EndpointError::UnknownGroup(_))
+        ));
+        assert!(matches!(
+            lookup_group("bad\0name"),
+            Err(EndpointError::UnknownGroup(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_group_resolves() {
+        assert_eq!(lookup_group("root").unwrap(), GroupId::from_gid(0));
+    }
+
+    #[test]
+    fn system_directories_must_be_closed_to_other_users() {
+        let dir = std::env::temp_dir().join(format!("istmo-test-open-dir-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check_system_dir(&dir).is_err());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_system_dir(&dir).is_ok());
+        fs::remove_dir(&dir).unwrap();
+        assert!(check_system_dir(Path::new("/")).is_ok());
     }
 }
