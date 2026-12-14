@@ -599,4 +599,22 @@ features = ["tunnel"]
         assert_eq!(android, Vec::<PathBuf>::new());
         assert_eq!(all.len(), 3);
     }
+
+    #[test]
+    fn names_missing_from_cargo_features_are_reported() {
+        let root =
+            std::env::temp_dir().join(format!("istmo-features-cargo-{}", std::process::id()));
+        fs::create_dir_all(root.join("native/features/typo/ios")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n\n[features]\ntunnel = []\n\n[dependencies]\n\
+             extra = { version = \"1\", optional = true }\n",
+        )
+        .unwrap();
+        let declared = cargo_features(&root).unwrap();
+        let used: BTreeSet<String> = ["tunnel", "extra", "relay"].map(str::to_owned).into();
+        let unknown = undeclared(&declared, &used, &root);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(unknown, ["relay", "typo"]);
+    }
 }
