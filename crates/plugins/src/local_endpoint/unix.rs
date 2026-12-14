@@ -87,19 +87,21 @@ impl DirSpec {
     }
 }
 
-/// Default directory of system endpoints.
+/// Default directory of system endpoints: an `istmo` directory of root's
+/// inside the system runtime directory, never the runtime directory
+/// itself, so an endpoint name can never clash with another daemon's
+/// files there (`/run/docker.sock`, `/run/xtables.lock`). On macOS
+/// `/var/run` is also `root:daemon 0775`: not closed enough to hold the
+/// files itself.
 fn default_system_dir() -> DirSpec {
-    if cfg!(target_os = "linux") {
-        DirSpec::System(PathBuf::from("/run"))
-    } else if cfg!(target_os = "macos") {
-        // `/var/run` is `root:daemon 0775` on macOS: not closed enough to
-        // hold the files itself.
-        DirSpec::SystemSub {
-            parent: PathBuf::from("/var/run"),
-            leaf: "istmo",
-        }
+    let parent = if cfg!(target_os = "linux") {
+        "/run"
     } else {
-        DirSpec::System(PathBuf::from("/var/run"))
+        "/var/run"
+    };
+    DirSpec::SystemSub {
+        parent: PathBuf::from(parent),
+        leaf: "istmo",
     }
 }
 
@@ -1558,6 +1560,30 @@ mod tests {
             started.elapsed()
         );
         drop(stalled);
+    }
+
+    #[test]
+    fn system_endpoints_default_to_a_directory_of_their_own() {
+        let name = EndpointName::try_from("xtables").unwrap();
+        let location = Location::system(None, &name, &AccessPolicy::AnyUser, None);
+        let expected = if cfg!(target_os = "linux") {
+            "/run/istmo/xtables.sock"
+        } else {
+            "/var/run/istmo/xtables.sock"
+        };
+        assert_eq!(location.socket_path(), Path::new(expected));
+        assert_eq!(location.lock, "xtables.lock");
+    }
+
+    #[test]
+    fn a_created_system_subdirectory_is_checked_like_any_system_directory() {
+        let parent = ScratchDir::new("sub-parent", 0o755);
+        let dir = EndpointDir::open_or_create_system(&parent.0, "istmo").unwrap();
+        assert_eq!(dir.join("x"), parent.0.join("istmo").join("x"));
+        assert_eq!(mode_of(&parent.0.join("istmo")), 0o755);
+        // Someone made it writable for others: refused from then on.
+        fs::set_permissions(parent.0.join("istmo"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(EndpointDir::open_or_create_system(&parent.0, "istmo").is_err());
     }
 
     #[test]

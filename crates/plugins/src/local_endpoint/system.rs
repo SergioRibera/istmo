@@ -21,7 +21,7 @@ use super::{
 /// the name of a system endpoint is one OS object every user can find:
 ///
 /// - **Linux / macOS** — the Unix socket `<directory>/<name>.sock`
-///   (`/run` on Linux, `/var/run/istmo` on macOS; see
+///   (`/run/istmo` on Linux, `/var/run/istmo` on macOS; see
 ///   `with_directory`, Unix only), guarded by an `flock`ed
 ///   `<name>.lock` next to it. The socket's mode and group follow the
 ///   [`AccessPolicy`]: `0666` for any user, `0660` and the policy's
@@ -175,10 +175,11 @@ impl From<EndpointName> for SystemEndpoint {
 impl SystemEndpoint {
     limit_builders!();
 
-    /// Directory holding the socket and its lock file, instead of `/run`
-    /// (Linux) or `/var/run/istmo` (macOS, created `0755` by the server
-    /// when missing: `/var/run` itself is writable by the `daemon`
-    /// group there): e.g. a service's own runtime directory.
+    /// Directory holding the socket and its lock file, instead of
+    /// `/run/istmo` (Linux) or `/var/run/istmo` (macOS), which a root
+    /// server creates `0755` when missing (a server that is not root
+    /// needs it to exist and be its own, or a directory of its own here):
+    /// e.g. a service's own runtime directory.
     ///
     /// The server refuses a directory that is not owned by root (or, for
     /// a server that does not run as root, by its own user) or that its
@@ -272,7 +273,7 @@ impl SystemEndpoint {
     /// - [`EndpointError::AlreadyServed`] — another process serves or
     ///   holds the name.
     /// - [`EndpointError::Io`] — the directory is not trusted (Unix), the
-    ///   socket or pipe cannot be created (creating one in `/run` needs
+    ///   socket or pipe cannot be created (creating one in `/run/istmo` needs
     ///   root), or the server thread cannot be spawned.
     pub fn serve(
         &self,
@@ -451,7 +452,7 @@ mod tests {
     use super::*;
     use crate::local_endpoint::GroupId;
 
-    /// A fresh private directory standing in for `/run`.
+    /// A fresh private directory standing in for `/run/istmo`.
     struct TestDir(PathBuf);
 
     impl TestDir {
