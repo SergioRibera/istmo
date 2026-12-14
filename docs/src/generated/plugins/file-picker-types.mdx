@@ -132,3 +132,4 @@ Domain-level errors surfaced by every [`FilePicker`] method.
 | `UnsupportedOperation` | `String` | Backend does not implement the requested operation on this platform — for example [`FilePicker::path`] on Android when the underlying URI has no real filesystem path. |
 | `Io` | `String` | A lower-level I/O failure while opening or metadata-fetching. |
 | `Backend` | `String` | Any other backend failure. Message is the raw platform error. |
+| `InvalidName` | `String` | A name given to [`FilePicker::create_file`], [`FilePicker::create_folder`] or [`FilePicker::rename`] is not a single path component: empty, `.`, `..`, or containing `/` (or `\` on Windows) or NUL. |

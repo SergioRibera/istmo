@@ -51,6 +51,25 @@ if let Some(folder) = picker.pick_folder_owned(FolderPickConfig::default()).awai
 }
 ```
 
+Picked folders can be changed the same way on every platform:
+`create_file`, `create_folder`, `rename`, `move_to`, `copy_to` and
+`delete`. Android needs them (a tree is `content://`, so `std::fs`
+cannot reach it; they go through `DocumentsContract`), iOS needs them
+coordinated (`NSFileCoordinator`, which Apple requires for documents
+outside the app container), and on desktop they are plain `std::fs`,
+where `path()` works too. A taken name becomes `name (1).ext` instead
+of being replaced:
+
+```rust,ignore
+let file = std::sync::Arc::new(folder.create_file(&picker, "notes.txt", Some("text/plain")).await?);
+file.open_writer(&picker).await?.write_all(b"hello")?;
+let name = file.rename(&picker, "old-notes.txt").await?; // the name it got
+```
+
+On iOS a path from `path()` is only usable while its handle (or one
+listed from the same folder) is alive: the handle holds the security
+scope.
+
 Picked locations travel as `NativeHandle<FileRef>`s: the native side
 keeps SAF grants / security scope alive until the handle drops. Reads
 and writes go through file descriptors adopted into `std::fs::File`

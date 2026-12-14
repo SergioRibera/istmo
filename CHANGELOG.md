@@ -331,6 +331,17 @@
   `rfd` (`FOS_PICKFOLDERS`, `NSOpenPanel` directories, portal
   `directory: true`). `OwnedPickedFolder::list_files` / `list_folders` /
   `bookmark` and `FolderBookmark::restore` return `FilePickerError`.
+- `istmo-file-picker`: change picked folders. `create_file`,
+  `create_folder`, `rename`, `move_to`, `copy_file`, `copy_folder` and
+  `delete` on every backend (also as methods on `OwnedPickedFolder` /
+  `OwnedPickedFile`, plus `path()` on both); a taken name becomes
+  `name (1).ext` instead of being replaced, and a renamed or moved
+  entry's handle follows it. Android goes through `DocumentsContract`
+  after checking the document's `FLAG_SUPPORTS_*` /
+  `FLAG_DIR_SUPPORTS_CREATE` (copy and move: API 24, one provider), iOS
+  through `FileManager` inside `NSFileCoordinator` writes, desktop
+  through `std::fs`. New `FilePickerError::InvalidName`; custom
+  `FilePicker` impls must implement the new methods.
 
 ### Fixed
 
