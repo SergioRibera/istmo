@@ -60,4 +60,5 @@ sealed class FilePickerError {
     data class UnsupportedOperation(val value: String) : FilePickerError()
     data class Io(val value: String) : FilePickerError()
     data class Backend(val value: String) : FilePickerError()
+    data class InvalidName(val value: String) : FilePickerError()
 }

@@ -239,6 +239,117 @@ impl FilePicker for TempFileBackend {
     async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
         Ok(())
     }
+
+    async fn create_file(
+        &self,
+        folder: NativeHandleId,
+        name: String,
+        mime_type: Option<String>,
+    ) -> Result<PickedFile, FilePickerError> {
+        let path = self.lookup_folder(folder)?.join(checked(&name)?);
+        std::fs::File::create_new(&path).map_err(|e| FilePickerError::Io(e.to_string()))?;
+        Ok(PickedFile {
+            display_name: name,
+            mime_type,
+            size: Some(0),
+            handle: self.alloc(Held::File(path)),
+        })
+    }
+
+    async fn create_folder(
+        &self,
+        parent: NativeHandleId,
+        name: String,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let path = self.lookup_folder(parent)?.join(checked(&name)?);
+        std::fs::create_dir(&path).map_err(|e| FilePickerError::Io(e.to_string()))?;
+        Ok(self.folder(path))
+    }
+
+    async fn rename(&self, item: NativeHandleId, name: String) -> Result<String, FilePickerError> {
+        let held = self.lookup(item)?;
+        let (Held::File(from) | Held::Folder(from)) = &held;
+        let to = from.with_file_name(checked(&name)?);
+        self.relocate(item, &held, to)?;
+        Ok(name)
+    }
+
+    async fn move_to(
+        &self,
+        item: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<String, FilePickerError> {
+        let held = self.lookup(item)?;
+        let (Held::File(from) | Held::Folder(from)) = &held;
+        let name = name_of(from);
+        let to = self.lookup_folder(folder)?.join(&name);
+        self.relocate(item, &held, to)?;
+        Ok(name)
+    }
+
+    async fn copy_file(
+        &self,
+        file: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFile, FilePickerError> {
+        let from = self.lookup_file(file)?;
+        let to = self.lookup_folder(folder)?.join(name_of(&from));
+        let size = std::fs::copy(&from, &to).map_err(|e| FilePickerError::Io(e.to_string()))?;
+        Ok(PickedFile {
+            display_name: name_of(&to),
+            mime_type: None,
+            size: Some(size),
+            handle: self.alloc(Held::File(to)),
+        })
+    }
+
+    async fn copy_folder(
+        &self,
+        _source: NativeHandleId,
+        _folder: NativeHandleId,
+    ) -> Result<PickedFolder, FilePickerError> {
+        Err(FilePickerError::UnsupportedOperation(
+            "provider cannot copy folders".into(),
+        ))
+    }
+
+    async fn delete(&self, item: NativeHandleId) -> Result<(), FilePickerError> {
+        let res = match self.lookup(item)? {
+            Held::File(path) => std::fs::remove_file(path),
+            Held::Folder(path) => std::fs::remove_dir_all(path),
+        };
+        res.map_err(|e| FilePickerError::NotFound(e.to_string()))
+    }
+}
+
+/// `name` when it is one path component.
+fn checked(name: &str) -> Result<&str, FilePickerError> {
+    if name.is_empty() || name.contains('/') {
+        return Err(FilePickerError::InvalidName(name.to_owned()));
+    }
+    Ok(name)
+}
+
+impl TempFileBackend {
+    /// Move the entry behind `item` to `to` and point the handle there.
+    fn relocate(
+        &self,
+        item: NativeHandleId,
+        held: &Held,
+        to: PathBuf,
+    ) -> Result<(), FilePickerError> {
+        let (Held::File(from) | Held::Folder(from)) = held;
+        std::fs::rename(from, &to).map_err(|e| FilePickerError::Io(e.to_string()))?;
+        let moved = match held {
+            Held::File(_) => Held::File(to),
+            Held::Folder(_) => Held::Folder(to),
+        };
+        self.files
+            .lock()
+            .expect("files map")
+            .insert(item.get(), moved);
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -541,4 +652,74 @@ fn bookmark_restores_the_folder() {
         pollster::block_on(bookmark.restore(&picker)),
         Err(FilePickerError::NotFound(_))
     ));
+}
+
+#[test]
+fn folder_changes_round_trip() {
+    let dir = temp_folder("changes");
+    let (_rt, picker) = build_runtime(TempFileBackend::with_folder(
+        tmp("unused"),
+        b"",
+        dir.clone(),
+    ));
+    let folder = pollster::block_on(picker.pick_folder_owned(FolderPickConfig::default()))
+        .expect("pick_folder")
+        .expect("user did not cancel");
+    assert_eq!(
+        pollster::block_on(folder.path(&picker)).expect("path"),
+        Some(dir.clone())
+    );
+
+    // A created file takes the same reader / writer path as a picked one.
+    let created = Arc::new(
+        pollster::block_on(folder.create_file(&picker, "new.txt", Some("text/plain")))
+            .expect("create_file"),
+    );
+    assert_eq!(created.display_name, "new.txt");
+    let mut writer = pollster::block_on(created.open_writer(&picker)).expect("writer");
+    writer.write_all(b"created").expect("write");
+    drop(writer);
+    assert_eq!(
+        std::fs::read(dir.join("new.txt")).expect("read"),
+        b"created"
+    );
+
+    let sub = pollster::block_on(folder.create_folder(&picker, "made")).expect("create_folder");
+    assert!(dir.join("made").is_dir());
+
+    let copy = pollster::block_on(created.copy_to(&picker, &sub)).expect("copy");
+    assert_eq!(
+        std::fs::read(dir.join("made/new.txt")).expect("copy"),
+        b"created"
+    );
+
+    // The handle follows a rename and a move.
+    let renamed = pollster::block_on(created.rename(&picker, "renamed.txt")).expect("rename");
+    assert_eq!(renamed, "renamed.txt");
+    pollster::block_on(copy.delete(&picker)).expect("delete copy");
+    pollster::block_on(created.move_to(&picker, &sub)).expect("move");
+    assert_eq!(
+        pollster::block_on(created.path(&picker)).expect("path"),
+        Some(dir.join("made/renamed.txt"))
+    );
+    let mut text = String::new();
+    pollster::block_on(created.open_reader(&picker))
+        .expect("reader after move")
+        .read_to_string(&mut text)
+        .expect("read");
+    assert_eq!(text, "created");
+
+    // Typed errors come back through the convenience methods.
+    assert!(matches!(
+        pollster::block_on(folder.create_file(&picker, "a/b", None)),
+        Err(FilePickerError::InvalidName(name)) if name == "a/b"
+    ));
+    assert!(matches!(
+        pollster::block_on(sub.copy_to(&picker, &folder)),
+        Err(FilePickerError::UnsupportedOperation(_))
+    ));
+
+    pollster::block_on(sub.delete(&picker)).expect("delete folder");
+    assert!(!dir.join("made").exists());
+    std::fs::remove_dir_all(&dir).expect("cleanup");
 }

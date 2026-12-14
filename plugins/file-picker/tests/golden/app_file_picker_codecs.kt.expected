@@ -176,6 +176,11 @@ class FilePickerCodecsImpl : FilePickerCodecs {
                 val inner = d_inner.value
                 Bincode.Decoded(FilePickerError.Backend(inner) as FilePickerError, cursor)
             }
+            6 -> {
+                val d_inner = Bincode.readString(bytes, cursor); cursor = d_inner.consumed
+                val inner = d_inner.value
+                Bincode.Decoded(FilePickerError.InvalidName(inner) as FilePickerError, cursor)
+            }
             else -> throw Bincode.DecodeException("FilePickerError: unknown discriminant ${disc.value}")
         }
     }
@@ -201,6 +206,10 @@ class FilePickerCodecsImpl : FilePickerCodecs {
             }
             is FilePickerError.Backend -> {
                 Bincode.writeEnumDiscriminant(out, 5)
+                Bincode.writeString(out, value.value)
+            }
+            is FilePickerError.InvalidName -> {
+                Bincode.writeEnumDiscriminant(out, 6)
                 Bincode.writeString(out, value.value)
             }
         }

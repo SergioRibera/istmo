@@ -120,6 +120,7 @@ public final class FilePickerCodecsImpl: FilePickerCodecs {
         case 3: return .unsupportedOperation(try Bincode.readString(&c))
         case 4: return .io(try Bincode.readString(&c))
         case 5: return .backend(try Bincode.readString(&c))
+        case 6: return .invalidName(try Bincode.readString(&c))
         default: throw Bincode.DecodeError.invalidTag(UInt8(clamping: disc))
         }
     }
@@ -142,6 +143,9 @@ public final class FilePickerCodecsImpl: FilePickerCodecs {
             Bincode.writeString(&out, payload)
         case .backend(let payload):
             Bincode.writeVarintU32(&out, 5)
+            Bincode.writeString(&out, payload)
+        case .invalidName(let payload):
+            Bincode.writeVarintU32(&out, 6)
             Bincode.writeString(&out, payload)
         }
     }

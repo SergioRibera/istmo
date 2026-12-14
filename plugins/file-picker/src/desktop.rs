@@ -54,6 +54,11 @@
 //!   the folder as long as the path exists and the process may read it,
 //!   which a sandboxed macOS app is only allowed for paths it holds a
 //!   security-scoped bookmark for (not provided here).
+//! - **Changing folders**: the create / rename / move / copy / delete
+//!   methods are plain `std::fs` (see `folder_ops`); a desktop-only app
+//!   can equally take [`FilePicker::path`] and use `std::fs` itself. A
+//!   taken name becomes `name (1).ext` instead of being replaced. A move
+//!   across filesystems copies and then deletes the source.
 //!
 //! # Windows COM
 //!
@@ -63,6 +68,7 @@
 //! users take the implicit MTA through `CoIncrementMTAUsage`), so that
 //! initialisation succeeds.
 
+mod folder_ops;
 mod mime;
 
 use std::collections::HashMap;
@@ -76,6 +82,8 @@ use crate::{
     FileFilter, FilePicker, FilePickerError, FolderBookmark, FolderPickConfig, PickConfig,
     PickedFile, PickedFolder, RawFileHandle, SaveConfig,
 };
+
+use folder_ops::{Folder, Transfer};
 
 /// Reference `FilePicker` backend for desktop targets.
 ///
@@ -121,6 +129,14 @@ impl Held {
     const fn path(&self) -> &PathBuf {
         match self {
             Self::File(path) | Self::Folder(path) => path,
+        }
+    }
+
+    /// The same kind of entry at `path`.
+    const fn moved_to(&self, path: PathBuf) -> Self {
+        match self {
+            Self::File(_) => Self::File(path),
+            Self::Folder(_) => Self::Folder(path),
         }
     }
 }
@@ -196,6 +212,14 @@ impl DesktopFilePicker {
             .get(&id.get())
             .cloned()
             .ok_or_else(|| FilePickerError::NotFound(format!("handle {}", id.get())))
+    }
+
+    /// Point a live handle at the place its entry moved to; a handle
+    /// released meanwhile stays released.
+    fn rebind(&self, id: NativeHandleId, path: PathBuf) {
+        if let Some(held) = lock(&self.inner.files).get_mut(&id.get()) {
+            *held = held.moved_to(path);
+        }
     }
 
     fn lookup_file(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
@@ -600,6 +624,74 @@ impl FilePicker for DesktopFilePicker {
     async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
         // A path holds no system resource.
         Ok(())
+    }
+
+    async fn create_file(
+        &self,
+        folder: NativeHandleId,
+        name: String,
+        _mime_type: Option<String>,
+    ) -> Result<PickedFile, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).create_file(&name)?;
+        self.register_file(&path)
+    }
+
+    async fn create_folder(
+        &self,
+        parent: NativeHandleId,
+        name: String,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let dir = self.lookup_folder(parent)?;
+        let path = Folder(&dir).create_folder(&name)?;
+        self.register_folder(path)
+    }
+
+    async fn rename(&self, item: NativeHandleId, name: String) -> Result<String, FilePickerError> {
+        let held = self.lookup(item)?;
+        let path = folder_ops::rename(held.path(), &name)?;
+        let display = display_name(&path);
+        self.rebind(item, path);
+        Ok(display)
+    }
+
+    async fn move_to(
+        &self,
+        item: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<String, FilePickerError> {
+        let held = self.lookup(item)?;
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).receive(held.path(), &display_name(held.path()), Transfer::Move)?;
+        let display = display_name(&path);
+        self.rebind(item, path);
+        Ok(display)
+    }
+
+    async fn copy_file(
+        &self,
+        file: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFile, FilePickerError> {
+        let source = self.lookup_file(file)?;
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).receive(&source, &display_name(&source), Transfer::Copy)?;
+        self.register_file(&path)
+    }
+
+    async fn copy_folder(
+        &self,
+        source: NativeHandleId,
+        folder: NativeHandleId,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let source = self.lookup_folder(source)?;
+        let dir = self.lookup_folder(folder)?;
+        let path = Folder(&dir).receive(&source, &display_name(&source), Transfer::Copy)?;
+        self.register_folder(path)
+    }
+
+    async fn delete(&self, item: NativeHandleId) -> Result<(), FilePickerError> {
+        folder_ops::delete(self.lookup(item)?.path())
     }
 }
 

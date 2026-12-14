@@ -56,6 +56,27 @@ interface FilePickerBackend {
 
     // Throw BackendException(FilePickerError) for domain errors.
     suspend fun forget_folder(bookmark: FolderBookmark)
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun create_file(folder: NativeHandleId, name: String, mime_type: String?): PickedFile
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun create_folder(parent: NativeHandleId, name: String): PickedFolder
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun rename(item: NativeHandleId, name: String): String
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun move_to(item: NativeHandleId, folder: NativeHandleId): String
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun copy_file(file: NativeHandleId, folder: NativeHandleId): PickedFile
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun copy_folder(source: NativeHandleId, folder: NativeHandleId): PickedFolder
+
+    // Throw BackendException(FilePickerError) for domain errors.
+    suspend fun delete(item: NativeHandleId)
 }
 
 /// Reader / writer per `Named` type referenced by the `FilePicker` contract.
@@ -282,6 +303,122 @@ class FilePickerDispatcher(
                 try {
                     val bookmark = codecs.readFolderBookmark(payload, 0).value
                     backend.forget_folder(bookmark)
+                    PluginResult.Unary(ByteArray(0))
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "create_file" -> {
+                try {
+                    var cursor = 0
+                    val d_folder = codecs.readNativeHandleId(payload, cursor); cursor = d_folder.consumed
+                    val folder = d_folder.value
+                    val d_name = Bincode.readString(payload, cursor); cursor = d_name.consumed
+                    val name = d_name.value
+                    val mime_type = Bincode.readOption(payload, cursor) { b1, c1 -> Bincode.readString(b1, c1) }.value
+                    val result = backend.create_file(folder, name, mime_type)
+                    val out = IstmoBytesOut()
+                    codecs.writePickedFile(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "create_folder" -> {
+                try {
+                    var cursor = 0
+                    val d_parent = codecs.readNativeHandleId(payload, cursor); cursor = d_parent.consumed
+                    val parent = d_parent.value
+                    val name = Bincode.readString(payload, cursor).value
+                    val result = backend.create_folder(parent, name)
+                    val out = IstmoBytesOut()
+                    codecs.writePickedFolder(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "rename" -> {
+                try {
+                    var cursor = 0
+                    val d_item = codecs.readNativeHandleId(payload, cursor); cursor = d_item.consumed
+                    val item = d_item.value
+                    val name = Bincode.readString(payload, cursor).value
+                    val result = backend.rename(item, name)
+                    val out = IstmoBytesOut()
+                    Bincode.writeString(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "move_to" -> {
+                try {
+                    var cursor = 0
+                    val d_item = codecs.readNativeHandleId(payload, cursor); cursor = d_item.consumed
+                    val item = d_item.value
+                    val folder = codecs.readNativeHandleId(payload, cursor).value
+                    val result = backend.move_to(item, folder)
+                    val out = IstmoBytesOut()
+                    Bincode.writeString(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "copy_file" -> {
+                try {
+                    var cursor = 0
+                    val d_file = codecs.readNativeHandleId(payload, cursor); cursor = d_file.consumed
+                    val file = d_file.value
+                    val folder = codecs.readNativeHandleId(payload, cursor).value
+                    val result = backend.copy_file(file, folder)
+                    val out = IstmoBytesOut()
+                    codecs.writePickedFile(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "copy_folder" -> {
+                try {
+                    var cursor = 0
+                    val d_source = codecs.readNativeHandleId(payload, cursor); cursor = d_source.consumed
+                    val source = d_source.value
+                    val folder = codecs.readNativeHandleId(payload, cursor).value
+                    val result = backend.copy_folder(source, folder)
+                    val out = IstmoBytesOut()
+                    codecs.writePickedFolder(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? FilePickerError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeFilePickerError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "delete" -> {
+                try {
+                    val item = codecs.readNativeHandleId(payload, 0).value
+                    backend.delete(item)
                     PluginResult.Unary(ByteArray(0))
                 } catch (e: BackendException) {
                     val err = e.error as? FilePickerError ?: throw e

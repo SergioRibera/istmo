@@ -107,6 +107,63 @@ impl FilePicker for SafLikePicker {
     async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
         Ok(())
     }
+
+    async fn create_file(
+        &self,
+        _folder: NativeHandleId,
+        _name: String,
+        _mime_type: Option<String>,
+    ) -> Result<PickedFile, FilePickerError> {
+        Err(no_folders())
+    }
+
+    async fn create_folder(
+        &self,
+        _parent: NativeHandleId,
+        _name: String,
+    ) -> Result<PickedFolder, FilePickerError> {
+        Err(no_folders())
+    }
+
+    async fn rename(
+        &self,
+        _item: NativeHandleId,
+        _name: String,
+    ) -> Result<String, FilePickerError> {
+        Err(no_folders())
+    }
+
+    async fn move_to(
+        &self,
+        _item: NativeHandleId,
+        _folder: NativeHandleId,
+    ) -> Result<String, FilePickerError> {
+        Err(no_folders())
+    }
+
+    async fn copy_file(
+        &self,
+        _file: NativeHandleId,
+        _folder: NativeHandleId,
+    ) -> Result<PickedFile, FilePickerError> {
+        Err(no_folders())
+    }
+
+    async fn copy_folder(
+        &self,
+        _source: NativeHandleId,
+        _folder: NativeHandleId,
+    ) -> Result<PickedFolder, FilePickerError> {
+        Err(no_folders())
+    }
+
+    async fn delete(&self, _item: NativeHandleId) -> Result<(), FilePickerError> {
+        Err(no_folders())
+    }
+}
+
+fn no_folders() -> FilePickerError {
+    FilePickerError::UnsupportedOperation("no folders".to_owned())
 }
 
 #[derive(Debug, Clone)]
