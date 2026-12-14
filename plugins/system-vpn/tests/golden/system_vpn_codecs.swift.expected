@@ -30,7 +30,7 @@ public final class SystemVpnCodecsImpl: SystemVpnCodecs {
     public func readIdentity(_ c: inout Bincode.Cursor) throws -> SystemVpn.Identity {
         let disc = try Bincode.readVarintU32(&c)
         switch disc {
-        case 0: return .pkcs12(try self.readPkcs12(&c))
+        case 0: return .pkcs12(try self.readPkcs12Archive(&c))
         case 1: return .keychainRef(try Bincode.readData(&c))
         case 2: return .androidKeyChain(try Bincode.readString(&c))
         default: throw Bincode.DecodeError.invalidTag(UInt8(clamping: disc))
@@ -41,7 +41,7 @@ public final class SystemVpnCodecsImpl: SystemVpnCodecs {
         switch value {
         case .pkcs12(let payload):
             Bincode.writeVarintU32(&out, 0)
-            self.writePkcs12(&out, payload)
+            self.writePkcs12Archive(&out, payload)
         case .keychainRef(let payload):
             Bincode.writeVarintU32(&out, 1)
             Bincode.writeData(&out, payload)
@@ -51,13 +51,13 @@ public final class SystemVpnCodecsImpl: SystemVpnCodecs {
         }
     }
 
-    public func readPkcs12(_ c: inout Bincode.Cursor) throws -> SystemVpn.Pkcs12 {
+    public func readPkcs12Archive(_ c: inout Bincode.Cursor) throws -> SystemVpn.Pkcs12Archive {
         let data = try Bincode.readData(&c)
         let password = try Bincode.readString(&c)
-        return SystemVpn.Pkcs12(data: data, password: password)
+        return SystemVpn.Pkcs12Archive(data: data, password: password)
     }
 
-    public func writePkcs12(_ out: inout Data, _ value: SystemVpn.Pkcs12) {
+    public func writePkcs12Archive(_ out: inout Data, _ value: SystemVpn.Pkcs12Archive) {
         Bincode.writeData(&out, value.data)
         Bincode.writeString(&out, value.password)
     }

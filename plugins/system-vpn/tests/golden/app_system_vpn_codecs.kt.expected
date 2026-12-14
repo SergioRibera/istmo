@@ -46,7 +46,7 @@ class SystemVpnCodecsImpl : SystemVpnCodecs {
         cursor = disc.consumed
         return when (disc.value) {
             0 -> {
-                val d_inner = readPkcs12(bytes, cursor); cursor = d_inner.consumed
+                val d_inner = readPkcs12Archive(bytes, cursor); cursor = d_inner.consumed
                 val inner = d_inner.value
                 Bincode.Decoded(Identity.Pkcs12(inner) as Identity, cursor)
             }
@@ -68,7 +68,7 @@ class SystemVpnCodecsImpl : SystemVpnCodecs {
         when (value) {
             is Identity.Pkcs12 -> {
                 Bincode.writeEnumDiscriminant(out, 0)
-                writePkcs12(out, value.value)
+                writePkcs12Archive(out, value.value)
             }
             is Identity.KeychainRef -> {
                 Bincode.writeEnumDiscriminant(out, 1)
@@ -81,16 +81,16 @@ class SystemVpnCodecsImpl : SystemVpnCodecs {
         }
     }
 
-    override fun readPkcs12(bytes: ByteArray, offset: Int): Bincode.Decoded<Pkcs12> {
+    override fun readPkcs12Archive(bytes: ByteArray, offset: Int): Bincode.Decoded<Pkcs12Archive> {
         var cursor = offset
         val d_data = Bincode.readBytes(bytes, cursor); cursor = d_data.consumed
         val data = d_data.value
         val d_password = Bincode.readString(bytes, cursor); cursor = d_password.consumed
         val password = d_password.value
-        return Bincode.Decoded(Pkcs12(data = data, password = password), cursor)
+        return Bincode.Decoded(Pkcs12Archive(data = data, password = password), cursor)
     }
 
-    override fun writePkcs12(out: ByteArrayOutputStream, value: Pkcs12) {
+    override fun writePkcs12Archive(out: ByteArrayOutputStream, value: Pkcs12Archive) {
         Bincode.writeBytes(out, value.data)
         Bincode.writeString(out, value.password)
     }

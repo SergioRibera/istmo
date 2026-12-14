@@ -58,7 +58,7 @@ pub enum Identity {
     /// A PKCS#12 archive and its passphrase. iOS `identityData` +
     /// `identityDataPassword`; Android reads the first key entry through
     /// `KeyStore.getInstance("PKCS12")`.
-    Pkcs12(Pkcs12),
+    Pkcs12(Pkcs12Archive),
     /// iOS: persistent keychain reference of a `SecIdentity`
     /// (`identityReference`). Android answers `Unsupported`.
     KeychainRef(Vec<u8>),
@@ -71,15 +71,15 @@ pub enum Identity {
 /// A PKCS#12 archive (certificate and private key) and its passphrase.
 #[message(crate = "::istmo_core")]
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Pkcs12 {
+pub struct Pkcs12Archive {
     pub data: Vec<u8>,
     pub password: String,
 }
 
 /// Never prints key material.
-impl fmt::Debug for Pkcs12 {
+impl fmt::Debug for Pkcs12Archive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Pkcs12(..)")
+        f.write_str("Pkcs12Archive(..)")
     }
 }
 
@@ -125,7 +125,7 @@ impl fmt::Debug for Identity {
 impl Identity {
     fn is_empty(&self) -> bool {
         match self {
-            Self::Pkcs12(Pkcs12 { data, .. }) | Self::KeychainRef(data) => data.is_empty(),
+            Self::Pkcs12(Pkcs12Archive { data, .. }) | Self::KeychainRef(data) => data.is_empty(),
             Self::AndroidKeyChain(alias) => alias.is_empty(),
         }
     }
@@ -730,7 +730,7 @@ mod tests {
         assert!(!printed.contains("hunter2"));
         let printed = format!(
             "{:?}",
-            Identity::Pkcs12(Pkcs12 {
+            Identity::Pkcs12(Pkcs12Archive {
                 data: vec![1],
                 password: "pw".into()
             })

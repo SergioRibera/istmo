@@ -48,7 +48,8 @@ mod state;
 pub use profile::{
     ConfigError, Credentials, DeadPeerDetection, DhGroup, Encryption, Identity, Ikev2Auth,
     Ikev2Config, Ikev2ConfigBuilder, Integrity, IpSecAuth, IpSecConfig, IpSecConfigBuilder,
-    MIN_MTU, NetworkOptions, Pkcs12, Secret, SecurityAssociation, SystemVpnProfile, VpnProtocol,
+    MIN_MTU, NetworkOptions, Pkcs12Archive, Secret, SecurityAssociation, SystemVpnProfile,
+    VpnProtocol,
 };
 pub use state::{
     Consent, DisconnectCause, Failure, FailureKind, InterfaceMatch, OnDemand, OnDemandAction,

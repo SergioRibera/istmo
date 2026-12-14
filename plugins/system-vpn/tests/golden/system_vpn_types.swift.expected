@@ -13,12 +13,12 @@ extension SystemVpn {
     }
 
     public enum Identity: Sendable {
-        case pkcs12(Pkcs12)
+        case pkcs12(Pkcs12Archive)
         case keychainRef(Data)
         case androidKeyChain(String)
     }
 
-    public struct Pkcs12: Sendable {
+    public struct Pkcs12Archive: Sendable {
         public let data: Data
         public let password: String
 

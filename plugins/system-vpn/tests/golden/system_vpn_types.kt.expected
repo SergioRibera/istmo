@@ -7,12 +7,12 @@ sealed class Secret {
 }
 
 sealed class Identity {
-    data class Pkcs12(val value: Pkcs12) : Identity()
+    data class Pkcs12(val value: Pkcs12Archive) : Identity()
     data class KeychainRef(val value: ByteArray) : Identity()
     data class AndroidKeyChain(val value: String) : Identity()
 }
 
-data class Pkcs12(
+data class Pkcs12Archive(
     val data: ByteArray,
     val password: String
 )

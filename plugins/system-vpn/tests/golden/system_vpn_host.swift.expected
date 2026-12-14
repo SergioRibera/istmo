@@ -66,8 +66,8 @@ public protocol SystemVpnCodecs {
     func writeOnDemandAction(_ out: inout Data, _ value: SystemVpn.OnDemandAction)
     func readOnDemandRule(_ c: inout Bincode.Cursor) throws -> SystemVpn.OnDemandRule
     func writeOnDemandRule(_ out: inout Data, _ value: SystemVpn.OnDemandRule)
-    func readPkcs12(_ c: inout Bincode.Cursor) throws -> SystemVpn.Pkcs12
-    func writePkcs12(_ out: inout Data, _ value: SystemVpn.Pkcs12)
+    func readPkcs12Archive(_ c: inout Bincode.Cursor) throws -> SystemVpn.Pkcs12Archive
+    func writePkcs12Archive(_ out: inout Data, _ value: SystemVpn.Pkcs12Archive)
     func readSecret(_ c: inout Bincode.Cursor) throws -> SystemVpn.Secret
     func writeSecret(_ out: inout Data, _ value: SystemVpn.Secret)
     func readSecurityAssociation(_ c: inout Bincode.Cursor) throws -> SystemVpn.SecurityAssociation

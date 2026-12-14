@@ -9,6 +9,8 @@ targets = ["android", "ios"]
 # (events, Android 13+) is declared in `native/android/AndroidManifest.xml`.
 android_backend = "dev.istmo.plugins.systemvpn.SystemVpnBackendImpl"
 android_backend_arg = "activity"
+# `states()` re-reads the profile when a VPN network comes or goes.
+android_permissions = ["android.permission.ACCESS_NETWORK_STATE"]
 
 # `ComponentActivity.activityResultRegistry` for the consent dialog.
 [[gradle]]

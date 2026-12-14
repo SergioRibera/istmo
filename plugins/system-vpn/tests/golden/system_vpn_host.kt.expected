@@ -92,8 +92,8 @@ interface SystemVpnCodecs {
     fun readOnDemandRule(bytes: ByteArray, offset: Int): Bincode.Decoded<OnDemandRule>
     fun writeOnDemandRule(out: ByteArrayOutputStream, value: OnDemandRule)
 
-    fun readPkcs12(bytes: ByteArray, offset: Int): Bincode.Decoded<Pkcs12>
-    fun writePkcs12(out: ByteArrayOutputStream, value: Pkcs12)
+    fun readPkcs12Archive(bytes: ByteArray, offset: Int): Bincode.Decoded<Pkcs12Archive>
+    fun writePkcs12Archive(out: ByteArrayOutputStream, value: Pkcs12Archive)
 
     fun readSecret(bytes: ByteArray, offset: Int): Bincode.Decoded<Secret>
     fun writeSecret(out: ByteArrayOutputStream, value: Secret)
