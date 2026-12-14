@@ -1,0 +1,54 @@
+[package]
+name = "istmo-vpn"
+version = "0.1.1-alpha.10"
+description = "Mobile VPN entry points for the istmo framework: Android VpnService and iOS NEPacketTunnelProvider, with the tunnel file descriptor handed to Rust."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["istmo", "vpn", "tun", "vpnservice", "networkextension"]
+categories = ["network-programming", "api-bindings"]
+links = "istmo_vpn"
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+
+# Finding the provider's utun socket (`getpeername`, `CTLIOCGINFO`).
+[target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos"))'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+pollster = { workspace = true }
+flume = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[lints.rust]
+# Toolchains older than clippy 1.100 do not know `unused_async_trait_impl`.
+unknown_lints = { level = "allow", priority = -2 }
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+# The tunnel descriptor is adopted from a raw fd and the iOS utun is
+# found with `getpeername` / `ioctl`; every block carries a SAFETY note.
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+redundant_pub_crate = "allow"
+undocumented_unsafe_blocks = "deny"
+# Plugin traits are async; sync backends implement them with `async fn`
+# rather than hand-built `std::future::ready` futures.
+unused_async_trait_impl = "allow"

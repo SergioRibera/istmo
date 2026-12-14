@@ -1,0 +1,49 @@
+# App side: consent, the system VPN profile, start / stop, status.
+[[plugin]]
+id = "istmo.vpn"
+client_type = "::istmo_vpn::VpnClient"
+android_package = "dev.istmo.plugins.vpn"
+default_deployment = "local"
+targets = ["android", "ios"]
+# The consent dialog (`VpnService.prepare`) goes through the host
+# activity's `ActivityResultRegistry`.
+android_backend = "dev.istmo.plugins.vpn.VpnBackendImpl"
+android_backend_arg = "activity"
+# `IstmoVpnService` (`BIND_VPN_SERVICE`, `systemExempted` foreground
+# service type) is declared in `native/android/AndroidManifest.xml`.
+# The foreground permissions cover its optional ongoing notification;
+# `ACCESS_NETWORK_STATE` the underlay watch.
+android_permissions = [
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED",
+]
+
+# Tunnel side: hosted by `IstmoVpnService` on Android and by the packet
+# tunnel provider on iOS (`templates/ios-packet-tunnel`).
+[[plugin]]
+id = "istmo.vpn.tunnel"
+client_type = "::istmo_vpn::TunnelClient"
+# Its own package: the extractor puts every message type of the crate in
+# both contracts, so one package would declare each type twice.
+android_package = "dev.istmo.plugins.vpn.tunnel"
+default_deployment = "local"
+targets = ["android", "ios"]
+# Context-bound: also registered when the system starts the service
+# without an activity (always-on).
+android_backend = "dev.istmo.plugins.vpn.tunnel.TunnelBackendImpl"
+android_backend_arg = "context"
+
+# `ComponentActivity.activityResultRegistry` for the consent dialog.
+[[gradle]]
+group = "androidx.activity"
+artifact = "activity"
+version = "1.8.1"
+
+[min_versions]
+# VpnService.Builder.addDisallowedApplication / setBlocking (21);
+# excluded routes (33) and underlying networks (22) are gated at run
+# time. NETunnelProviderManager async API and NWPathMonitor need iOS 14
+# with the Swift runtime package.
+android = 21
+ios = "14.0"

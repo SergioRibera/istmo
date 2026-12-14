@@ -36,6 +36,7 @@ members = [
     "plugins/autostart",
     "plugins/launcher-actions",
     "plugins/notifications",
+    "plugins/vpn",
     "examples/camera-demo",
     "examples/data-store-demo",
     "examples/live-activity-demo",
