@@ -7,8 +7,17 @@
 //!   `\\.\pipe\istmo-<hash>-<user SID>-<session>`: the pipe namespace is
 //!   machine-wide; the SID (unlike `%USERNAME%`) is unique and cannot be
 //!   spoofed by the environment, and the session keeps the same user's
-//!   RDP and console desktops apart. System endpoints are
-//!   `\\.\pipe\<name>`, one name for every user.
+//!   RDP and console desktops apart. System endpoints live where only
+//!   the expected server account can create pipes:
+//!   `\\.\pipe\ProtectedPrefix\Administrators\<name>` for a server
+//!   running as `LocalSystem` or an administrator (the default),
+//!   `ProtectedPrefix\LocalService\` / `ProtectedPrefix\NetworkService\`
+//!   for those service accounts. No other user can create a pipe there,
+//!   so nobody can take the name before the service starts. A server of
+//!   any other configured account uses the unprotected
+//!   `\\.\pipe\<name>`, which another user could create first: clients
+//!   still refuse such a squatter (owner check), and the service logs
+//!   who holds the name.
 //! - **Trust** — the pipe gets an explicit DACL (the default one also
 //!   lets everyone read, enough to occupy the server) that denies
 //!   network logons outright: per-user endpoints grant the user and
@@ -94,6 +103,26 @@ const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 /// First ACE of every pipe DACL: no network logon gets any access, on
 /// top of `PIPE_REJECT_REMOTE_CLIENTS`.
 const DENY_NETWORK: &str = "(D;;GA;;;NU)";
+/// `NT AUTHORITY\LocalService`.
+const LOCAL_SERVICE_SID: &str = "S-1-5-19";
+/// `NT AUTHORITY\NetworkService`.
+const NETWORK_SERVICE_SID: &str = "S-1-5-20";
+
+/// Path of the system pipe `name` served by `server_user` (`None`:
+/// `LocalSystem` or an administrator): inside the `ProtectedPrefix`
+/// namespace only that account can create pipes in, when there is one.
+fn system_pipe_path(name: &EndpointName, server_user: Option<&UserId>) -> String {
+    let protected = match server_user.map(UserId::sid) {
+        None | Some(SYSTEM_SID) => Some("Administrators"),
+        Some(LOCAL_SERVICE_SID) => Some("LocalService"),
+        Some(NETWORK_SERVICE_SID) => Some("NetworkService"),
+        Some(_) => None,
+    };
+    protected.map_or_else(
+        || format!(r"\\.\pipe\{name}"),
+        |account| format!(r"\\.\pipe\ProtectedPrefix\{account}\{name}"),
+    )
+}
 
 /// Win32 error codes are `u32`; `io::Error` stores them as `i32`.
 fn is_os_error(err: &io::Error, code: u32) -> bool {
@@ -584,6 +613,8 @@ pub(super) struct Location {
     sddl: String,
     /// String SID of this process's user.
     me: String,
+    /// String SID of the configured server account, also trusted.
+    server_user: Option<String>,
     scope: Scope,
 }
 
@@ -600,17 +631,20 @@ impl Location {
             // else (`P` blocks inherited entries).
             sddl: format!("D:P{DENY_NETWORK}(A;;GA;;;{me})(A;;GA;;;SY)"),
             me,
+            server_user: None,
             scope: Scope::User,
         })
     }
 
-    /// The system endpoint `name`, open to `policy`.
+    /// The system endpoint `name` served by `server_user` (`None`:
+    /// `LocalSystem` or an administrator), open to `policy`.
     pub(super) fn system(
         name: &EndpointName,
         policy: &AccessPolicy,
+        server_user: Option<&UserId>,
     ) -> Result<Self, EndpointError> {
         let me = current_user_sid().map_err(EndpointError::io("reading the user SID"))?;
-        let path = format!(r"\\.\pipe\{name}");
+        let path = system_pipe_path(name, server_user);
         let client = match policy {
             // Authenticated users: every logged-on account, not anonymous.
             AccessPolicy::AnyUser | AccessPolicy::Custom(_) => Some("AU"),
@@ -626,6 +660,7 @@ impl Location {
             path,
             sddl,
             me,
+            server_user: server_user.map(|user| user.sid().to_owned()),
             scope: Scope::System,
         })
     }
@@ -651,11 +686,19 @@ impl Location {
     fn trusts_server(&self, pipe: &File) -> io::Result<bool> {
         match self.scope {
             Scope::User => server_runs_as(pipe, &self.me),
-            Scope::System => {
-                let owner = pipe_owner(pipe)?;
-                Ok(owner == SYSTEM_SID || owner == ADMINISTRATORS_SID || owner == self.me)
-            }
+            Scope::System => Ok(self.trusts_owner(&pipe_owner(pipe)?)),
         }
+    }
+
+    /// Whether a system pipe owned by `owner` may answer us: `SYSTEM`,
+    /// administrators, this user (who could run any server anyway) or
+    /// the configured server account. A non-administrator cannot make
+    /// anyone else the owner of a pipe it creates.
+    fn trusts_owner(&self, owner: &str) -> bool {
+        owner == SYSTEM_SID
+            || owner == ADMINISTRATORS_SID
+            || owner == self.me
+            || self.server_user.as_deref() == Some(owner)
     }
 }
 
@@ -992,8 +1035,44 @@ pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
             security,
             first,
         })),
-        Err(err) if is_os_error(&err, ERROR_ACCESS_DENIED) => Ok(Claim::Taken),
+        Err(err) if is_os_error(&err, ERROR_ACCESS_DENIED) => match location.scope {
+            Scope::User => Ok(Claim::Taken),
+            Scope::System => diagnose_taken(&location, err),
+        },
         Err(err) => Err(EndpointError::io("creating the pipe")(err)),
+    }
+}
+
+/// Why a system pipe could not be created: nobody serves it (then this
+/// process may not create pipes in its namespace), or someone does —
+/// another instance of the service, or a squatter, which is logged
+/// loudly with its owner since the service cannot start until it is gone.
+fn diagnose_taken(location: &Location, denied: io::Error) -> Result<Claim, EndpointError> {
+    match location.open_client() {
+        Err(err) if is_os_error(&err, ERROR_FILE_NOT_FOUND) => Err(EndpointError::Io {
+            op: "creating the pipe (its namespace takes LocalSystem, an administrator or the configured service account)",
+            source: denied,
+        }),
+        Ok(pipe) => {
+            match pipe_owner(&pipe) {
+                Ok(owner) if !location.trusts_owner(&owner) => tracing::error!(
+                    target: "istmo.endpoint",
+                    pipe = %location.path,
+                    %owner,
+                    "another account holds this endpoint's pipe name; clients refuse it, \
+                     and this service cannot serve until that process lets go"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(
+                    target: "istmo.endpoint",
+                    pipe = %location.path,
+                    %err,
+                    "the endpoint's pipe is taken and its owner could not be read"
+                ),
+            }
+            Ok(Claim::Taken)
+        }
+        Err(_) => Ok(Claim::Taken),
     }
 }
 
@@ -1149,11 +1228,14 @@ mod tests {
     #[test]
     fn dacls_deny_network_logons_and_never_let_clients_create_instances() {
         let name = EndpointName::try_from("rs.example.system").unwrap();
-        let any = Location::system(&name, &AccessPolicy::AnyUser).unwrap();
+        let any = Location::system(&name, &AccessPolicy::AnyUser, None).unwrap();
         assert!(any.sddl.starts_with("D:P(D;;GA;;;NU)"), "{}", any.sddl);
         assert!(any.sddl.ends_with("(A;;0x12008b;;;AU)"), "{}", any.sddl);
-        assert_eq!(any.path, r"\\.\pipe\rs.example.system");
-        let admins = Location::system(&name, &AccessPolicy::AdminsOnly).unwrap();
+        assert_eq!(
+            any.path,
+            r"\\.\pipe\ProtectedPrefix\Administrators\rs.example.system"
+        );
+        let admins = Location::system(&name, &AccessPolicy::AdminsOnly, None).unwrap();
         assert!(!admins.sddl.contains(";AU)"), "{}", admins.sddl);
         let user = Location::user(&name).unwrap();
         assert!(user.sddl.starts_with("D:P(D;;GA;;;NU)"), "{}", user.sddl);
@@ -1202,9 +1284,71 @@ mod tests {
         assert!(traits.is_full(), "{traits:?}");
     }
 
+    /// A system endpoint served by this (unprivileged) user, which
+    /// lives outside the protected namespaces.
     fn test_endpoint(tag: &str) -> SystemEndpoint {
         let name = format!("istmo-test-system-{tag}-{}", std::process::id());
         SystemEndpoint::from(EndpointName::try_from(name.as_str()).unwrap())
+            .with_server_user(UserId::current().unwrap())
+    }
+
+    fn test_location(endpoint: &SystemEndpoint) -> Location {
+        let me = UserId::current().unwrap();
+        Location::system(endpoint.name(), &AccessPolicy::AnyUser, Some(&me)).unwrap()
+    }
+
+    #[test]
+    fn system_pipes_live_where_only_the_server_account_can_create_them() {
+        let name = EndpointName::try_from("rs.example.system").unwrap();
+        let path = |user: Option<&str>| {
+            let user = user.map(|sid| UserId::from_canonical_sid(sid.to_owned()));
+            system_pipe_path(&name, user.as_ref())
+        };
+        let protected =
+            |account: &str| format!(r"\\.\pipe\ProtectedPrefix\{account}\rs.example.system");
+        assert_eq!(path(None), protected("Administrators"));
+        assert_eq!(path(Some(SYSTEM_SID)), protected("Administrators"));
+        assert_eq!(path(Some(LOCAL_SERVICE_SID)), protected("LocalService"));
+        assert_eq!(path(Some(NETWORK_SERVICE_SID)), protected("NetworkService"));
+        assert_eq!(
+            path(Some("S-1-5-80-1-2-3-4-5")),
+            r"\\.\pipe\rs.example.system"
+        );
+        let service = UserId::from_canonical_sid("S-1-5-80-1-2-3-4-5".to_owned());
+        let location = Location::system(&name, &AccessPolicy::AnyUser, Some(&service)).unwrap();
+        assert!(location.trusts_owner("S-1-5-80-1-2-3-4-5"));
+        assert!(location.trusts_owner(SYSTEM_SID) && location.trusts_owner(ADMINISTRATORS_SID));
+        assert!(!location.trusts_owner("S-1-5-21-9-9-9-1001"));
+    }
+
+    #[test]
+    fn an_unprivileged_default_server_is_told_why_it_cannot_serve() {
+        let me = UserId::current().unwrap();
+        let elevated = {
+            // SAFETY: pseudo-handle of this process; no closing needed.
+            let process = unsafe { GetCurrentProcess() };
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: `token` is a valid out-pointer.
+            assert_ne!(
+                unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) },
+                0
+            );
+            let token = owned(token).unwrap();
+            me.is_system()
+                || token_groups(token.as_raw_handle())
+                    .unwrap()
+                    .iter()
+                    .any(|sid| sid == ADMINISTRATORS_SID)
+        };
+        if elevated {
+            return;
+        }
+        let name = format!("istmo-test-protected-{}", std::process::id());
+        let endpoint = SystemEndpoint::from(EndpointName::try_from(name.as_str()).unwrap());
+        assert!(matches!(
+            endpoint.serve(AccessPolicy::AnyUser, |_, _| None),
+            Err(EndpointError::Io { .. })
+        ));
     }
 
     #[test]
@@ -1241,7 +1385,7 @@ mod tests {
         let _server = endpoint
             .serve(AccessPolicy::SameUser, |_, request| Some(request))
             .unwrap();
-        let location = Location::system(endpoint.name(), &AccessPolicy::AnyUser).unwrap();
+        let location = test_location(&endpoint);
         // More silent connections than there are handler slots: each is
         // dropped at the request budget instead of holding its slot.
         let silent: Vec<_> = (0..12)
@@ -1259,7 +1403,7 @@ mod tests {
         let _server = endpoint
             .serve(AccessPolicy::SameUser, |_, _| Some(vec![1; 512 * 1024]))
             .unwrap();
-        let location = Location::system(endpoint.name(), &AccessPolicy::AnyUser).unwrap();
+        let location = test_location(&endpoint);
         let limits = Limits::default();
         let mut pipe = connect(&location, client::connect_window()).unwrap();
         let frame = wire::encode(Kind::Message, b"go", limits.max_message_len).unwrap();

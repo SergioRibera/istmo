@@ -113,6 +113,8 @@ pub(super) struct Location {
     socket_mode: libc::mode_t,
     socket_group: Option<u32>,
     scope: Scope,
+    /// A user besides root and this one whose server a requester trusts.
+    server_user: Option<u32>,
 }
 
 impl Location {
@@ -129,12 +131,19 @@ impl Location {
             socket_mode: STICKY_PRIVATE_SOCKET,
             socket_group: None,
             scope: Scope::User,
+            server_user: None,
         })
     }
 
     /// The system endpoint `name` in `dir` (the default system directory
-    /// when `None`), its socket open to `policy`.
-    pub(super) fn system(dir: Option<&Path>, name: &EndpointName, policy: &AccessPolicy) -> Self {
+    /// when `None`), its socket open to `policy`; requesters also trust a
+    /// server running as `server_user`.
+    pub(super) fn system(
+        dir: Option<&Path>,
+        name: &EndpointName,
+        policy: &AccessPolicy,
+        server_user: Option<&UserId>,
+    ) -> Self {
         let (socket_mode, socket_group) = match policy {
             AccessPolicy::AnyUser | AccessPolicy::Custom(_) => (0o666, None),
             AccessPolicy::Group(group) => (0o660, Some(group.gid())),
@@ -150,6 +159,17 @@ impl Location {
             socket_mode,
             socket_group,
             scope: Scope::System,
+            server_user: server_user.map(UserId::uid),
+        }
+    }
+
+    /// Whether a server running as `uid` may answer requests: this user
+    /// only for a per-user endpoint; root, this user (who could run any
+    /// server anyway) or the configured server user for a system one.
+    fn trusts_server(&self, uid: u32) -> bool {
+        match self.scope {
+            Scope::User => uid == euid(),
+            Scope::System => uid == 0 || uid == euid() || self.server_user == Some(uid),
         }
     }
 
@@ -170,12 +190,6 @@ impl Location {
 fn euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
-}
-
-/// Whether a server running as `uid` may answer a system endpoint
-/// request: root, or this user (who could run any server anyway).
-fn trusted_server(uid: u32) -> bool {
-    uid == 0 || uid == euid()
 }
 
 #[expect(
@@ -579,18 +593,13 @@ fn connect_path(path: &Path, window: Instant) -> Result<UnixStream, EndpointErro
     }
 }
 
-/// Connect to the server of `location` and check who it is: only this
-/// user (per-user endpoint), or root and this user (system endpoint) may
-/// answer, never a squatter.
+/// Connect to the server of `location` and check who it is
+/// ([`Location::trusts_server`]): never a squatter.
 pub(super) fn connect(location: &Location, window: Instant) -> Result<Stream, EndpointError> {
     let stream = connect_path(&location.socket, window)?;
     let server =
         peer_uid(&stream).map_err(EndpointError::io("checking who serves the endpoint"))?;
-    let trusted = match location.scope {
-        Scope::User => server == euid(),
-        Scope::System => trusted_server(server),
-    };
-    if trusted {
+    if location.trusts_server(server) {
         Ok(Stream(stream))
     } else {
         Err(EndpointError::ForeignOwner)
@@ -1249,6 +1258,7 @@ mod tests {
                 Some(&self.0),
                 &EndpointName::try_from("rs.example.hardening").unwrap(),
                 policy,
+                None,
             )
         }
     }
@@ -1510,5 +1520,31 @@ mod tests {
             started.elapsed()
         );
         drop(stalled);
+    }
+
+    #[test]
+    fn requesters_trust_root_themselves_and_the_configured_server_user_only() {
+        let name = EndpointName::try_from("rs.example.trust").unwrap();
+        let me = euid();
+        let stranger = me.wrapping_add(4242).max(1);
+        let service = me.wrapping_add(777).max(1);
+        let default = Location::system(None, &name, &AccessPolicy::AnyUser, None);
+        assert!(default.trusts_server(0) && default.trusts_server(me));
+        assert!(!default.trusts_server(stranger) && !default.trusts_server(service));
+        let configured = Location::system(
+            None,
+            &name,
+            &AccessPolicy::AnyUser,
+            Some(&UserId::from_uid(service)),
+        );
+        assert!(configured.trusts_server(service));
+        assert!(configured.trusts_server(0) && configured.trusts_server(me));
+        assert!(!configured.trusts_server(stranger));
+        let user = Location::user(&name).unwrap();
+        assert!(user.trusts_server(me));
+        assert!(
+            me == 0 || !user.trusts_server(0),
+            "per-user endpoints trust only their user"
+        );
     }
 }

@@ -26,11 +26,16 @@ use super::{
 ///   `<name>.lock` next to it. The socket's mode and group follow the
 ///   [`AccessPolicy`]: `0666` for any user, `0660` and the policy's
 ///   group, `0600` for the server's user or administrators only.
-/// - **Windows** — the named pipe `\\.\pipe\<name>`, created with
-///   `FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS`
-///   and a DACL built from the policy. Clients get read/write access
-///   but never the right to create pipe instances, so nobody but the
-///   server's user, `SYSTEM` and administrators can serve the name.
+/// - **Windows** — the named pipe
+///   `\\.\pipe\ProtectedPrefix\Administrators\<name>` (a namespace
+///   only `LocalSystem` and administrators can create pipes in, so no
+///   other user can take the name before the service starts; see
+///   [`Self::with_server_user`] for other service accounts), created
+///   with `FILE_FLAG_FIRST_PIPE_INSTANCE` and
+///   `PIPE_REJECT_REMOTE_CLIENTS` and a DACL built from the policy that
+///   also denies network logons. Clients get read/write access but never
+///   the right to create pipe instances. Restricted, `AppContainer` and
+///   below-medium-integrity tokens are refused whatever the policy.
 ///
 /// Every connection is admitted against per-user and global caps
 /// ([`Self::with_max_clients_per_user`], [`Self::with_max_clients`],
@@ -38,7 +43,8 @@ use super::{
 /// [`PeerCredentials`] are then checked against the policy and handed
 /// to the handler. Every read and write on both ends has a deadline.
 /// Requesters trust only a server running as the system account, an
-/// administrator or themselves, so a squatter cannot answer in the
+/// administrator, themselves or the account named with
+/// [`Self::with_server_user`], so a squatter cannot answer in the
 /// service's place.
 ///
 /// # Per-request authorization
@@ -109,6 +115,17 @@ pub struct SystemEndpoint {
     /// `None`: the platform's default system directory.
     #[cfg(unix)]
     directory: Option<PathBuf>,
+    server_user: Option<ServerUser>,
+}
+
+/// The account a system endpoint's server runs as, besides the system
+/// account and administrators.
+#[derive(Debug, Clone)]
+enum ServerUser {
+    Id(UserId),
+    /// Resolved on every request, so an account whose id changes
+    /// between runs (a systemd `DynamicUser`) is followed.
+    Name(String),
 }
 
 impl From<EndpointName> for SystemEndpoint {
@@ -118,6 +135,7 @@ impl From<EndpointName> for SystemEndpoint {
             limits: Limits::default(),
             #[cfg(unix)]
             directory: None,
+            server_user: None,
         }
     }
 }
@@ -141,6 +159,38 @@ impl SystemEndpoint {
         self
     }
 
+    /// Also trust a server running as `user`, for a service that runs
+    /// as a dedicated account instead of root / `LocalSystem`. The
+    /// default (root, `LocalSystem`, administrators, or the requester
+    /// itself) stays trusted; set it on both ends.
+    ///
+    /// On Windows the account also picks where the pipe lives:
+    /// `NT AUTHORITY\LocalService` and `NetworkService` have protected
+    /// namespaces of their own (`\\.\pipe\ProtectedPrefix\LocalService\`
+    /// …); any other account (a virtual `NT SERVICE\…` account, a
+    /// regular user) serves the unprotected `\\.\pipe\<name>`, which
+    /// another user could create first. Requesters refuse such a
+    /// squatter, but the service cannot start until it is gone (it logs
+    /// the squatter's account).
+    #[must_use]
+    pub fn with_server_user(mut self, user: UserId) -> Self {
+        self.server_user = Some(ServerUser::Id(user));
+        self
+    }
+
+    /// [`Self::with_server_user`] by account name, resolved
+    /// ([`UserId::lookup`]) on every request and when serving: a systemd
+    /// `DynamicUser` gets a new uid on each start and only resolves while
+    /// its service runs. On Unix a name that does not resolve adds no
+    /// trust (the request then fails as if nobody served it); on Windows,
+    /// where it also names the pipe, it fails with
+    /// [`EndpointError::UnknownUser`].
+    #[must_use]
+    pub fn with_server_user_name(mut self, name: impl Into<String>) -> Self {
+        self.server_user = Some(ServerUser::Name(name.into()));
+        self
+    }
+
     /// The endpoint's name.
     #[must_use]
     pub const fn name(&self) -> &EndpointName {
@@ -155,6 +205,7 @@ impl SystemEndpoint {
             self.directory.as_deref(),
             &self.name,
             &AccessPolicy::AnyUser,
+            None,
         )
         .socket_path()
         .to_owned()
@@ -282,25 +333,43 @@ impl SystemEndpoint {
         self.location(&AccessPolicy::AnyUser)
     }
 
+    /// The configured server account, resolved now.
     #[cfg_attr(
         unix,
         expect(
             clippy::unnecessary_wraps,
-            reason = "naming the pipe reads the user's SID on Windows, which can fail"
+            reason = "an unresolved name only fails on Windows, where it names the pipe"
         )
     )]
+    fn server_user(&self) -> Result<Option<UserId>, EndpointError> {
+        match &self.server_user {
+            None => Ok(None),
+            Some(ServerUser::Id(user)) => Ok(Some(user.clone())),
+            #[cfg(unix)]
+            Some(ServerUser::Name(name)) => Ok(UserId::lookup(name)
+                .inspect_err(|err| {
+                    tracing::debug!(target: "istmo.endpoint", %err, "the server user does not resolve");
+                })
+                .ok()),
+            #[cfg(windows)]
+            Some(ServerUser::Name(name)) => UserId::lookup(name).map(Some),
+        }
+    }
+
     fn location(&self, policy: &AccessPolicy) -> Result<platform::Location, EndpointError> {
+        let server_user = self.server_user()?;
         #[cfg(unix)]
         {
             Ok(platform::Location::system(
                 self.directory.as_deref(),
                 &self.name,
                 policy,
+                server_user.as_ref(),
             ))
         }
         #[cfg(windows)]
         {
-            platform::Location::system(&self.name, policy)
+            platform::Location::system(&self.name, policy, server_user.as_ref())
         }
     }
 }
@@ -516,5 +585,28 @@ mod tests {
             None
         );
         assert_eq!(endpoint.request(b"ping").unwrap(), b"ping");
+    }
+
+    #[test]
+    fn server_user_names_resolve_per_request_and_unknown_ones_add_no_trust() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(UserId::lookup("root").unwrap(), UserId::from_uid(0));
+        assert!(matches!(
+            UserId::lookup("istmo-no-such-user-x"),
+            Err(EndpointError::UnknownUser(_))
+        ));
+        let dir = TestDir::new("server-user");
+        let endpoint = dir
+            .endpoint()
+            .with_server_user_name("istmo-no-such-user-x")
+            .with_reply_wait(Duration::from_millis(200));
+        assert!(matches!(
+            endpoint.request(b"anyone?"),
+            Err(EndpointError::NotListening)
+        ));
+        let _server = endpoint
+            .serve(AccessPolicy::SameUser, |_, request| Some(request))
+            .unwrap();
+        assert_eq!(endpoint.request(b"me").unwrap(), b"me");
     }
 }
