@@ -28,8 +28,9 @@
 //! 4. The handler calls `TunnelClient::open` with a validated
 //!    [`TunnelConfig`] and gets a `TunDevice`: on Android the descriptor
 //!    `Builder.establish()` returned, detached and owned by Rust; on iOS
-//!    the provider's `utun` socket, borrowed (see `TunDevice` for the
-//!    risk).
+//!    the provider's `utun` socket, borrowed, or (when it cannot be found,
+//!    or with `PacketPath::PacketFlow`) one end of a socket pair the
+//!    provider's `packetFlow` is pumped through.
 //! 5. The handler protects its underlay UDP socket with
 //!    `TunnelClient::protect_socket` (Android `VpnService.protect`; a
 //!    no-op on iOS, where the provider's own sockets never enter the
@@ -40,7 +41,23 @@
 //!    `setTunnelNetworkSettings` on the same interface).
 //! 7. The OS stops the tunnel through [`TunnelHandler::stop`] with a
 //!    [`StopReason`] (revoked, superseded, requested, …); the handler can
-//!    end it itself with [`Tunnel::stop`].
+//!    end it itself with [`Tunnel::stop`]. iOS sleep and wake arrive on
+//!    [`TunnelHandler::lifecycle`].
+//!
+//! The app and the tunnel talk both ways: [`Vpn::send_message`] →
+//! [`TunnelHandler::app_message`] (with an answer), [`Tunnel::send_to_app`]
+//! → [`Vpn::tunnel_messages`]. A tunnel the OS starts without the app reads
+//! the profile's bytes with [`Tunnel::provider_configuration`].
+//!
+//! # Platforms
+//!
+//! Every Android `VpnService` / `VpnService.Builder` option and every iOS
+//! `NEPacketTunnelNetworkSettings` / `NETunnelProviderProtocol` /
+//! `NEOnDemandRule` setting has a typed home here. What one platform
+//! cannot do fails with [`VpnError::Unsupported`] /
+//! [`TunnelError::Unsupported`], or is ignored when it is only a label;
+//! [`TunnelConfig`] and [`ProfileRouting`] list which, with the OS
+//! versions, and [`Vpn::capabilities`] answers at run time.
 //!
 //! # Wiring
 //!
@@ -54,7 +71,9 @@
 //! ```
 //!
 //! On iOS the app keeps `VpnClient` and the extension's static library
-//! wires `TunnelClient` + `hosts: [TunnelHandler => …]`; see
+//! wires `TunnelClient` + `hosts: [TunnelHandler => …]`. `istmo-build`
+//! generates the extension target from the app's
+//! `[[app.ios_extension]] point = "packet-tunnel"`; see
 //! `templates/ios-packet-tunnel/README.md`.
 
 #![doc(html_root_url = "https://docs.rs/istmo-vpn")]
