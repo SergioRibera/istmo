@@ -81,7 +81,7 @@ public extension String {
     }
 }
 
-public final class NSLock {
+public final class NSLock: @unchecked Sendable {
     public init() {}
     @available(*, noasync, message: "Use async-safe scoped locking instead")
     public func lock() {}

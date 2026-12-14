@@ -49,11 +49,7 @@ final class IstmoFlowPump: @unchecked Sendable {
                 let data = handle.availableData
                 pump.queue.async { pump.fromRust(data) }
             }
-            if let tcp = flow as? NEAppProxyTCPFlow {
-                pump.readTcp(tcp)
-            } else if let udp = flow as? NEAppProxyUDPFlow {
-                pump.readUdp(udp)
-            }
+            pump.read()
         }
         // iOS 18 moved flows to `Network.NWEndpoint`; the `NWHostEndpoint`
         // API stays for older systems.
@@ -66,6 +62,16 @@ final class IstmoFlowPump: @unchecked Sendable {
 
     // MARK: - App → Rust
 
+    /// Reads the next chunk (TCP) or batch of datagrams (UDP) from the flow.
+    /// The closures capture the pump only: the flow is reached through it.
+    private func read() {
+        if let tcp = flow as? NEAppProxyTCPFlow {
+            readTcp(tcp)
+        } else if let udp = flow as? NEAppProxyUDPFlow {
+            readUdp(udp)
+        }
+    }
+
     private func readTcp(_ flow: NEAppProxyTCPFlow) {
         flow.readData { data, error in
             if let error {
@@ -76,7 +82,7 @@ final class IstmoFlowPump: @unchecked Sendable {
             self.queue.async {
                 // An empty chunk is the app closing its write side.
                 guard self.send(chunk), !chunk.isEmpty else { return }
-                self.readTcp(flow)
+                self.read()
             }
         }
     }
@@ -92,13 +98,11 @@ final class IstmoFlowPump: @unchecked Sendable {
                     self.close(nil)
                     return
                 }
-                self.queue.async {
-                    for (payload, endpoint) in pairs {
-                        guard let (host, port) = IstmoFlowEndpoint.hostPort(endpoint) else { continue }
-                        guard self.send(Self.datagram(host: host, port: port, payload: payload)) else { return }
-                    }
-                    self.readUdp(flow)
+                let frames = pairs.compactMap { payload, endpoint -> Data? in
+                    guard let (host, port) = IstmoFlowEndpoint.hostPort(endpoint) else { return nil }
+                    return Self.datagram(host: host, port: port, payload: payload)
                 }
+                self.sendDatagrams(frames)
             }
             return
         }
@@ -112,13 +116,21 @@ final class IstmoFlowPump: @unchecked Sendable {
                 self.close(nil)
                 return
             }
-            self.queue.async {
-                for (payload, endpoint) in zip(datagrams, endpoints) {
-                    guard let host = endpoint as? NWHostEndpoint, let port = UInt16(host.port) else { continue }
-                    guard self.send(Self.datagram(host: host.hostname, port: port, payload: payload)) else { return }
-                }
-                self.readUdp(flow)
+            let frames = zip(datagrams, endpoints).compactMap { payload, endpoint -> Data? in
+                guard let host = endpoint as? NWHostEndpoint, let port = UInt16(host.port) else { return nil }
+                return Self.datagram(host: host.hostname, port: port, payload: payload)
             }
+            self.sendDatagrams(frames)
+        }
+    }
+
+    /// Frames one batch of datagrams into the socket, then reads the next.
+    private func sendDatagrams(_ frames: [Data]) {
+        queue.async {
+            for frame in frames {
+                guard self.send(frame) else { return }
+            }
+            self.read()
         }
     }
 
