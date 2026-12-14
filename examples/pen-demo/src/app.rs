@@ -187,6 +187,13 @@ pub struct DrawApp {
 }
 
 impl DrawApp {
+    #[cfg_attr(
+        target_os = "android",
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "only the Android field set is const-constructible"
+        )
+    )]
     pub fn new(ink: Arc<SharedInk>) -> Self {
         Self {
             ink,
@@ -306,6 +313,7 @@ impl eframe::App for DrawApp {
             )
             .show(ctx, |ui| {
                 let painter = ui.painter();
+                #[cfg(not(target_os = "android"))]
                 let rect = ui.max_rect();
 
                 #[cfg(not(target_os = "android"))]

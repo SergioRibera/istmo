@@ -42,9 +42,7 @@ pub(crate) fn main() {
     log::info!("rust-mobile-demo entry point running");
 
     #[cfg(target_os = "android")]
-    let event_loop_builder: Option<
-        Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>)>,
-    > = {
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = {
         let app = istmo::android::android_app()
             .expect("android_main should have stashed the AndroidApp handle before entering main");
         Some(Box::new(move |builder| {
@@ -53,9 +51,7 @@ pub(crate) fn main() {
         }))
     };
     #[cfg(not(target_os = "android"))]
-    let event_loop_builder: Option<
-        Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>)>,
-    > = None;
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = None;
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -185,8 +181,7 @@ impl DemoApp {
             };
             match pollster::block_on(AdMobClient::acquire_with(cfg)) {
                 Ok(client) => {
-                    let mut guard = admob.lock().expect("admob mutex");
-                    *guard = Some(Arc::new(client));
+                    *admob.lock().expect("admob mutex") = Some(Arc::new(client));
                     ctx_clone.request_repaint();
                 }
                 Err(err) => {
@@ -310,14 +305,15 @@ const FALLBACK_BOTTOM_INSET_PT: f32 = 0.0;
 const HORIZONTAL_INSET: f32 = 12.0;
 
 fn safe_area_margin(insets: Option<SafeAreaInsets>) -> egui::Margin {
-    let padding: EdgeInsets = insets
-        .map(SafeAreaInsets::view_padding)
-        .unwrap_or(EdgeInsets {
+    let padding: EdgeInsets = insets.map_or(
+        EdgeInsets {
             top: FALLBACK_TOP_INSET_PT,
             right: 0.0,
             bottom: FALLBACK_BOTTOM_INSET_PT,
             left: 0.0,
-        });
+        },
+        SafeAreaInsets::view_padding,
+    );
     egui::Margin {
         top: padding.top,
         right: padding.right,
@@ -335,12 +331,11 @@ impl eframe::App for DemoApp {
             target_os = "visionos",
         ))]
         {
-            if self.safe_area_publisher.is_none() {
-                if let Ok(rt) = istmo::Runtime::global() {
-                    if let Ok(p) = SafeAreaPublisher::install(&rt) {
-                        self.safe_area_publisher = Some(p);
-                    }
-                }
+            if self.safe_area_publisher.is_none()
+                && let Ok(rt) = istmo::Runtime::global()
+                && let Ok(p) = SafeAreaPublisher::install(&rt)
+            {
+                self.safe_area_publisher = Some(p);
             }
             if let Some(publisher) = self.safe_area_publisher.as_mut() {
                 publisher.tick();
@@ -430,6 +425,7 @@ impl DemoApp {
     }
 
     fn render_signed_in(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, account: &AccountView) {
+        const BANNER_EVERY: usize = 5;
         let admob = self.ensure_admob(ctx);
 
         card(ui, |ui| render_account(ui, account));
@@ -438,7 +434,6 @@ impl DemoApp {
         self.render_ads_actions_card(ui, ctx);
         ui.add_space(12.0);
 
-        const BANNER_EVERY: usize = 5;
         let px = ctx.pixels_per_point();
         let clip = ui.clip_rect();
         let feed_len = self.feed.len();
@@ -656,7 +651,7 @@ fn build_feed(count: usize) -> Vec<FeedItem> {
     (0..count)
         .map(|i| FeedItem {
             author: AUTHORS[i % AUTHORS.len()].to_owned(),
-            minutes_ago: (i as u32 * 11 % 240) + 1,
+            minutes_ago: u32::try_from(i * 11 % 240 + 1).unwrap_or(1),
             title: TITLES[(i * 3 + 1) % TITLES.len()].to_owned(),
             body: BODIES[(i * 5 + 2) % BODIES.len()].to_owned(),
         })

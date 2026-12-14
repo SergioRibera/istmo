@@ -44,11 +44,16 @@ fn main() -> Result<(), eframe::Error> {
     )
 }
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "visionos",
-    target_os = "watchos",
+/// Mobile builds start in the library's entry point; under `--test`
+/// the harness brings its own `main`.
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos",
+    )
 ))]
 fn main() {}

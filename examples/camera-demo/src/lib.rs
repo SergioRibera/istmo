@@ -141,9 +141,7 @@ fn mobile_main() {
 
     let android_app = istmo::android::android_app()
         .expect("android_main should have stashed the AndroidApp handle");
-    let event_loop_builder: Option<
-        Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>)>,
-    > = Some(Box::new(move |builder| {
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = Some(Box::new(move |builder| {
         use winit::platform::android::EventLoopBuilderExtAndroid;
         builder.with_android_app(android_app);
     }));
@@ -162,7 +160,8 @@ fn mobile_main() {
             // `acquire_with`. On a cold boot the handshake is a few
             // hundred ms; on warm starts it's immediate.
             let client = loop {
-                if let Some(c) = client_slot.lock().expect("client slot").clone() {
+                let slot = client_slot.lock().expect("client slot").clone();
+                if let Some(c) = slot {
                     break c;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(16));

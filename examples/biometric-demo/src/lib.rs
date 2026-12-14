@@ -29,9 +29,7 @@ fn mobile_main() {
     };
 
     #[cfg(target_os = "android")]
-    let event_loop_builder: Option<
-        Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>)>,
-    > = {
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = {
         let android_app = istmo::android::android_app()
             .expect("android_main should have stashed the AndroidApp handle before entering main");
         Some(Box::new(move |builder| {
@@ -40,9 +38,7 @@ fn mobile_main() {
         }))
     };
     #[cfg(not(target_os = "android"))]
-    let event_loop_builder: Option<
-        Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>)>,
-    > = None;
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = None;
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,

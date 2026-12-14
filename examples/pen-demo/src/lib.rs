@@ -161,9 +161,7 @@ fn mobile_main() {
 
     let android_app = istmo::android::android_app()
         .expect("android_main should have stashed the AndroidApp handle");
-    let event_loop_builder: Option<
-        Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<eframe::UserEvent>)>,
-    > = Some(Box::new(move |builder| {
+    let event_loop_builder: Option<eframe::EventLoopBuilderHook> = Some(Box::new(move |builder| {
         use winit::platform::android::EventLoopBuilderExtAndroid;
         builder.with_android_app(android_app);
     }));

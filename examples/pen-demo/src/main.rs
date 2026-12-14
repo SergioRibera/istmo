@@ -71,11 +71,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(any(
-    target_os = "android",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "visionos",
+/// Mobile builds start in the library's entry point; under `--test`
+/// the harness brings its own `main`.
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+    )
 ))]
 fn main() {}
