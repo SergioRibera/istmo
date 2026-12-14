@@ -5,15 +5,16 @@ import dev.istmo.runtime.IstmoBytesOut
 import dev.istmo.runtime.IstmoRuntime
 import dev.istmo.runtime.PluginException
 
-/** The Rust `TunnelHandler` refused to start, with its error. */
-class TunnelStartException(val error: TunnelError?) :
+/** The Rust `TunnelHandler` failed a call, with its error. */
+class TunnelHandlerException(val error: TunnelError?) :
     RuntimeException(error?.let(::describe) ?: "the tunnel handler failed")
 
 /**
  * Calls into the app's Rust `TunnelHandler` (`istmo.vpn.handler`). It has
  * no generated client: the arguments are written here with the
  * generated codecs, in the order of the Rust trait
- * (`start(trigger, options)`, `stop(reason)`).
+ * (`start(trigger, options)`, `stop(reason)`, `app_message(message)`).
+ * Android has no sleep / wake, so `lifecycle` is never called.
  */
 internal object IstmoTunnelHandler {
 
@@ -29,8 +30,24 @@ internal object IstmoTunnelHandler {
             IstmoRuntime.call(PLUGIN_ID, "start", out.toExactArray())
         } catch (e: PluginException) {
             val error = runCatching { codecs.readTunnelError(e.payload, 0).value }.getOrNull()
-            throw TunnelStartException(error)
+            throw TunnelHandlerException(error)
         }
+    }
+
+    /**
+     * `VpnClient::send_message`: the handler's answer, or a
+     * [TunnelHandlerException] carrying its error.
+     */
+    suspend fun appMessage(message: ByteArray): ByteArray {
+        val out = IstmoBytesOut()
+        Bincode.writeBytes(out, message)
+        val reply = try {
+            IstmoRuntime.call(PLUGIN_ID, "app_message", out.toExactArray())
+        } catch (e: PluginException) {
+            val error = runCatching { codecs.readTunnelError(e.payload, 0).value }.getOrNull()
+            throw TunnelHandlerException(error)
+        }
+        return Bincode.readBytes(reply, 0).value
     }
 
     /** Never throws: the tunnel goes down whatever the handler answers. */

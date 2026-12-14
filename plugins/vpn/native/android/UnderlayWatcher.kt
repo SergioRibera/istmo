@@ -2,6 +2,7 @@ package dev.istmo.plugins.vpn.tunnel
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -19,8 +20,11 @@ internal class UnderlayWatcher(
     private val connectivity =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    /** Guarded by itself. */
+    /** Guarded by [networks]. */
     private val networks = LinkedHashMap<Network, NetworkCapabilities>()
+
+    /** Interface names; guarded by [networks]. */
+    private val interfaces = HashMap<Network, String>()
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -28,8 +32,20 @@ internal class UnderlayWatcher(
             publish()
         }
 
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val name = linkProperties.interfaceName
+            val changed = synchronized(networks) {
+                val previous = if (name == null) interfaces.remove(network) else interfaces.put(network, name)
+                previous != name
+            }
+            if (changed) publish()
+        }
+
         override fun onLost(network: Network) {
-            synchronized(networks) { networks.remove(network) }
+            synchronized(networks) {
+                networks.remove(network)
+                interfaces.remove(network)
+            }
             publish()
         }
     }
@@ -52,9 +68,15 @@ internal class UnderlayWatcher(
     }
 
     private fun publish() {
-        val best = synchronized(networks) { networks.entries.maxByOrNull { score(it.value) } }
+        val (best, name) = synchronized(networks) {
+            val entry = networks.entries.maxByOrNull { score(it.value) }
+            entry to entry?.let { interfaces[it.key] }
+        }
         if (best == null) {
-            onChange(null, UnderlayPath(available = false, kind = UnderlayKind.Other, expensive = false))
+            onChange(
+                null,
+                UnderlayPath(available = false, kind = UnderlayKind.Other, expensive = false, `interface` = null),
+            )
             return
         }
         val caps = best.value
@@ -64,6 +86,7 @@ internal class UnderlayWatcher(
                 available = true,
                 kind = kind(caps),
                 expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                `interface` = name,
             ),
         )
     }

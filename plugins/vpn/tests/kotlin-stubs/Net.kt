@@ -6,6 +6,8 @@ open class VpnService : android.app.Service() {
     open fun onRevoke() {}
     fun protect(socket: Int): Boolean = true
     fun setUnderlyingNetworks(networks: Array<Network>?): Boolean = true
+    val isAlwaysOn: Boolean get() = false
+    val isLockdownEnabled: Boolean get() = false
 
     inner class Builder {
         fun setSession(session: String): Builder = this
@@ -16,6 +18,16 @@ open class VpnService : android.app.Service() {
         fun addDnsServer(address: java.net.InetAddress): Builder = this
         fun addSearchDomain(domain: String): Builder = this
         fun setUnderlyingNetworks(networks: Array<Network>?): Builder = this
+        @Throws(android.content.pm.PackageManager.NameNotFoundException::class)
+        fun addAllowedApplication(packageName: String): Builder = this
+        @Throws(android.content.pm.PackageManager.NameNotFoundException::class)
+        fun addDisallowedApplication(packageName: String): Builder = this
+        fun allowBypass(): Builder = this
+        fun allowFamily(family: Int): Builder = this
+        fun setBlocking(blocking: Boolean): Builder = this
+        fun setMetered(isMetered: Boolean): Builder = this
+        fun setHttpProxy(proxyInfo: ProxyInfo): Builder = this
+        fun setConfigureIntent(intent: android.app.PendingIntent): Builder = this
         fun establish(): android.os.ParcelFileDescriptor? = null
     }
 
@@ -27,7 +39,21 @@ open class VpnService : android.app.Service() {
 
 class IpPrefix(address: java.net.InetAddress, prefixLength: Int)
 
-class Network
+class Network {
+    @Throws(java.io.IOException::class)
+    fun bindSocket(fd: java.io.FileDescriptor) {}
+}
+
+class ProxyInfo {
+    companion object {
+        @JvmStatic
+        fun buildDirectProxy(host: String, port: Int, exclList: List<String>): ProxyInfo = ProxyInfo()
+    }
+}
+
+class LinkProperties {
+    val interfaceName: String? get() = null
+}
 
 class NetworkCapabilities {
     fun hasCapability(capability: Int): Boolean = false
@@ -54,6 +80,7 @@ class NetworkRequest {
 open class ConnectivityManager {
     open class NetworkCallback {
         open fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {}
+        open fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {}
         open fun onLost(network: Network) {}
     }
 

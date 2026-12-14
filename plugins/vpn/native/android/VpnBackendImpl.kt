@@ -10,6 +10,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import dev.istmo.plugins.vpn.tunnel.IstmoVpnService
+import dev.istmo.plugins.vpn.tunnel.TunnelHandlerException
+import dev.istmo.plugins.vpn.tunnel.describe
 import dev.istmo.runtime.BackendException
 import dev.istmo.runtime.IstmoActivityBound
 import java.lang.ref.WeakReference
@@ -82,17 +84,34 @@ class VpnBackendImpl(
         }
     }
 
-    override suspend fun capabilities(): VpnCapabilities = VpnCapabilities(
-        onDemand = false,
-        alwaysOnSettings = true,
-        excludedRoutes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
-        splitDns = false,
-    )
+    override suspend fun capabilities(): VpnCapabilities {
+        val q = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        return VpnCapabilities(
+            onDemand = false,
+            alwaysOnSettings = true,
+            alwaysOnState = q,
+            excludedRoutes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+            splitDns = false,
+            encryptedDns = false,
+            perApp = true,
+            httpProxy = q,
+            pacProxy = false,
+            metered = q,
+            includeAllNetworks = false,
+            enforceRoutes = false,
+            excludeCellularServices = false,
+            excludeDeviceCommunication = false,
+            disconnectCause = true,
+        )
+    }
 
     override suspend fun consent(): Consent =
         if (VpnService.prepare(context) == null) Consent.Granted else Consent.Required
 
     override suspend fun prepare(profile: VpnProfile): Consent {
+        // The only part of a profile Android keeps: what an always-on
+        // start reads through `Tunnel::provider_configuration`.
+        IstmoVpnProfileStore.save(context, profile.providerConfiguration)
         val intent = VpnService.prepare(context) ?: return Consent.Granted
         if (!consentMutex.tryLock()) {
             throw BackendException(VpnError.Platform("a VPN consent dialog is already showing"))
@@ -159,6 +178,25 @@ class VpnBackendImpl(
             }
         }
     }
+
+    override suspend fun always_on(): AlwaysOn {
+        val service = IstmoVpnService.current ?: throw BackendException(VpnError.NotRunning)
+        val state = service.alwaysOnState()
+            ?: throw BackendException(VpnError.Unsupported("always-on state needs Android 10"))
+        return AlwaysOn(enabled = state.enabled, lockdown = state.lockdown)
+    }
+
+    override suspend fun send_message(message: ByteArray): ByteArray {
+        val service = IstmoVpnService.current ?: throw BackendException(VpnError.NotRunning)
+        return try {
+            service.appMessage(message)
+        } catch (e: TunnelHandlerException) {
+            val detail = e.error?.let(::describe) ?: "the tunnel handler failed"
+            throw BackendException(VpnError.Platform(detail))
+        }
+    }
+
+    override fun tunnel_messages(): Flow<ByteArray> = IstmoVpnService.appMessages
 
     private companion object {
         const val CONSENT_KEY = "istmo.vpn.consent"

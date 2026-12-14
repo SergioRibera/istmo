@@ -1,24 +1,34 @@
 package dev.istmo.plugins.vpn.tunnel
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.IpPrefix
 import android.net.Network
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import dev.istmo.plugins.vpn.IstmoVpnStatus
 import dev.istmo.runtime.BackendException
 import dev.istmo.runtime.IstmoHost
+import java.io.IOException
 import java.net.InetAddress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -40,7 +50,12 @@ import kotlinx.coroutines.sync.withLock
  * want one (some vendors stop background services without it) set
  * [notificationFactory] before starting; the service then runs in the
  * foreground with the `systemExempted` type declared in the plugin
- * manifest.
+ * manifest (Android 14+ requires a type; earlier versions take none). A
+ * refused promotion (Android 12+ background limits, a missing
+ * permission) leaves the tunnel running in the background.
+ *
+ * The system VPN dialog's "configure" button opens [configureIntentFactory]'s
+ * activity, or the app's launcher activity when unset.
  */
 class IstmoVpnService : VpnService() {
 
@@ -60,10 +75,29 @@ class IstmoVpnService : VpnService() {
         @JvmStatic
         var notificationFactory: ((Service) -> Notification)? = null
 
+        /**
+         * The activity behind the VPN dialog's "configure" button
+         * (`Builder.setConfigureIntent`); `null` uses the launcher
+         * activity.
+         */
+        @Volatile
+        @JvmStatic
+        var configureIntentFactory: ((Context) -> PendingIntent?)? = null
+
         private val underlayFlow = MutableStateFlow<UnderlayPath?>(null)
 
         /** The physical network under the tunnel while the service runs. */
         val underlay: StateFlow<UnderlayPath?> = underlayFlow.asStateFlow()
+
+        private const val APP_MESSAGE_QUEUE = 64
+
+        private val appMessageFlow = MutableSharedFlow<ByteArray>(
+            extraBufferCapacity = APP_MESSAGE_QUEUE,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+
+        /** `Tunnel::send_to_app` messages, for `Vpn::tunnel_messages`. */
+        val appMessages: SharedFlow<ByteArray> = appMessageFlow.asSharedFlow()
 
         fun start(context: Context, options: ByteArray) {
             val intent = Intent(context, IstmoVpnService::class.java)
@@ -114,13 +148,7 @@ class IstmoVpnService : VpnService() {
     }
 
     private fun begin(trigger: StartTrigger, options: ByteArray) {
-        notificationFactory?.let { factory ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(NOTIFICATION_ID, factory(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-            } else {
-                startForeground(NOTIFICATION_ID, factory(this))
-            }
-        }
+        notificationFactory?.let { factory -> promote(factory(this)) }
         IstmoVpnStatus.connecting()
         try {
             // An always-on start may be the first thing this process runs.
@@ -150,6 +178,21 @@ class IstmoVpnService : VpnService() {
         }
     }
 
+    private fun promote(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: IllegalStateException) {
+            // Android 12+ `ForegroundServiceStartNotAllowedException`: the
+            // tunnel keeps running without the notification.
+        } catch (e: SecurityException) {
+            // The foreground service permission is missing from the manifest.
+        }
+    }
+
     /** Stop the handler (when it runs), publish the state, stop the service. */
     private suspend fun end(reason: StopReason, failure: String?) {
         val wasRunning = session.withLock {
@@ -171,6 +214,44 @@ class IstmoVpnService : VpnService() {
     fun stopFromRust(error: TunnelError?) {
         val reason = if (error == null) StopReason.Requested else StopReason.Failed
         scope.launch { end(reason, error?.let(::describe)) }
+    }
+
+    /** `Tunnel::send_to_app`; dropped when nobody reads and the queue is full. */
+    fun sendToApp(message: ByteArray) {
+        appMessageFlow.tryEmit(message)
+    }
+
+    /** `Vpn::send_message`: the handler's answer. */
+    suspend fun appMessage(message: ByteArray): ByteArray = IstmoTunnelHandler.appMessage(message)
+
+    /** Android 10+ `isAlwaysOn` / `isLockdownEnabled`. */
+    fun alwaysOnState(): AlwaysOn? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            AlwaysOn(enabled = isAlwaysOn, lockdown = isLockdownEnabled)
+        } else {
+            null
+        }
+
+    /** `Network.bindSocket` on the current underlying network (Android 6+). */
+    fun bindToUnderlay(fd: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            throw BackendException(TunnelError.Unsupported("binding a socket to a network needs Android 6"))
+        }
+        val network = underlying ?: throw BackendException(TunnelError.Failed("no underlying network"))
+        // A duplicate refers to the same socket: binding it binds the
+        // caller's descriptor, which stays the caller's to close.
+        val duplicate = try {
+            ParcelFileDescriptor.fromFd(fd)
+        } catch (e: IOException) {
+            throw BackendException(TunnelError.Failed(e.message ?: "invalid socket descriptor"))
+        }
+        try {
+            network.bindSocket(duplicate.fileDescriptor)
+        } catch (e: IOException) {
+            throw BackendException(TunnelError.Failed(e.message ?: "binding the socket failed"))
+        } finally {
+            duplicate.close()
+        }
     }
 
     /** Another VPN took over or consent was withdrawn. */
@@ -206,21 +287,52 @@ class IstmoVpnService : VpnService() {
         val builder = Builder()
             .setSession(config.session)
             .setMtu(config.mtu.toInt())
+            .setBlocking(config.blocking)
+        configureIntent()?.let { builder.setConfigureIntent(it) }
         try {
             for (net in config.addresses) builder.addAddress(net.address.inet(), net.prefix.toInt())
             for (net in config.routes) builder.addRoute(net.address.inet(), net.prefix.toInt())
             if (config.excludedRoutes.isNotEmpty()) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                    throw BackendException(TunnelError.Unsupported("excluded routes need Android 13"))
+                    throw unsupported("excluded routes need Android 13")
                 }
                 for (net in config.excludedRoutes) {
                     builder.excludeRoute(IpPrefix(net.address.inet(), net.prefix.toInt()))
                 }
             }
             config.dns?.let { dns ->
+                if (dns.transport !is DnsTransport.Plain) {
+                    throw unsupported("encrypted DNS cannot be set for a VPN on Android")
+                }
                 for (server in dns.servers) builder.addDnsServer(server.inet())
                 for (domain in dns.searchDomains) builder.addSearchDomain(domain)
             }
+            when (val apps = config.apps) {
+                AppFilter.All -> Unit
+                is AppFilter.Only -> for (app in apps.value) builder.addAllowedApplication(app)
+                is AppFilter.Except -> for (app in apps.value) builder.addDisallowedApplication(app)
+            }
+            if (config.allowBypass) builder.allowBypass()
+            for (family in config.allowedFamilies) {
+                builder.allowFamily(
+                    when (family) {
+                        IpFamily.V4 -> OsConstants.AF_INET
+                        IpFamily.V6 -> OsConstants.AF_INET6
+                    },
+                )
+            }
+            config.metered?.let { metered ->
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    throw unsupported("the metered flag needs Android 10")
+                }
+                builder.setMetered(metered)
+            }
+            config.proxy?.let { builder.setHttpProxy(proxyInfo(it)) }
+            if (config.tunnelOverhead != null) {
+                throw unsupported("tunnel overhead is iOS only; set the MTU")
+            }
+        } catch (e: PackageManager.NameNotFoundException) {
+            throw BackendException(TunnelError.InvalidConfig("app not installed: ${e.message}"))
         } catch (e: IllegalArgumentException) {
             throw BackendException(TunnelError.InvalidConfig(e.message ?: "rejected by VpnService.Builder"))
         }
@@ -236,6 +348,32 @@ class IstmoVpnService : VpnService() {
         } ?: throw BackendException(TunnelError.ConsentRequired)
         return interfaceFd.detachFd()
     }
+
+    private fun configureIntent(): PendingIntent? {
+        configureIntentFactory?.let { return it(this) }
+        val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        return PendingIntent.getActivity(this, 0, launch, flags)
+    }
+
+    /** Android 10+ `ProxyInfo`: one direct proxy and an exclusion list. */
+    private fun proxyInfo(proxy: ProxyConfig): ProxyInfo {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw unsupported("an HTTP proxy for a VPN needs Android 10")
+        }
+        if (proxy.excludeSimpleHostnames) throw unsupported("excluding simple host names from the proxy")
+        if (proxy.matchDomains.isNotEmpty()) throw unsupported("proxy match domains")
+        val servers = when (val mode = proxy.mode) {
+            is ProxyMode.Servers -> listOfNotNull(mode.value.http, mode.value.https).distinct()
+            // `VpnService.Builder.setHttpProxy`: "PAC proxies are not supported over VPNs".
+            is ProxyMode.PacUrl, is ProxyMode.PacScript -> throw unsupported("PAC proxies over a VPN")
+        }
+        val server = servers.singleOrNull() ?: throw unsupported("different HTTP and HTTPS proxies")
+        if (server.credentials != null) throw unsupported("proxy credentials")
+        return ProxyInfo.buildDirectProxy(server.host, server.port.toInt(), proxy.exceptions)
+    }
+
+    private fun unsupported(what: String) = BackendException(TunnelError.Unsupported(what))
 }
 
 private fun IpAddress.inet(): InetAddress = InetAddress.getByAddress(octets)

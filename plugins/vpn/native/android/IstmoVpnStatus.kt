@@ -13,13 +13,21 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object IstmoVpnStatus {
 
-    private val flow = MutableStateFlow(VpnState(status = VpnStatus.Disconnected, cause = null))
+    private val flow = MutableStateFlow(
+        VpnState(status = VpnStatus.Disconnected, cause = null, connectedSinceMs = null),
+    )
 
     val states: StateFlow<VpnState> = flow.asStateFlow()
 
     fun connecting() = set(VpnStatus.Connecting, null)
 
-    fun connected() = set(VpnStatus.Connected, null)
+    fun connected() {
+        flow.value = VpnState(
+            status = VpnStatus.Connected,
+            cause = null,
+            connectedSinceMs = System.currentTimeMillis().toULong(),
+        )
+    }
 
     fun disconnecting() = set(VpnStatus.Disconnecting, null)
 
@@ -44,6 +52,6 @@ object IstmoVpnStatus {
         }
 
     private fun set(status: VpnStatus, cause: DisconnectCause?) {
-        flow.value = VpnState(status = status, cause = cause)
+        flow.value = VpnState(status = status, cause = cause, connectedSinceMs = null)
     }
 }

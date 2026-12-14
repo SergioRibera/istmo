@@ -1,6 +1,7 @@
 package dev.istmo.plugins.vpn.tunnel
 
 import android.content.Context
+import dev.istmo.plugins.vpn.IstmoVpnProfileStore
 import dev.istmo.runtime.BackendException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.filterNotNull
@@ -13,9 +14,9 @@ import kotlinx.coroutines.flow.filterNotNull
  * Context-bound in the generated registry, so it is also registered when
  * the system starts the service for always-on without an activity.
  */
-class TunnelBackendImpl(
-    @Suppress("UNUSED_PARAMETER") context: Context,
-) : TunnelBackend {
+class TunnelBackendImpl(context: Context) : TunnelBackend {
+
+    private val context: Context = context.applicationContext
 
     override suspend fun establish(config: TunnelConfig): Established =
         Established(fd = service().establish(config))
@@ -32,6 +33,25 @@ class TunnelBackendImpl(
     }
 
     override fun underlay(): Flow<UnderlayPath> = IstmoVpnService.underlay.filterNotNull()
+
+    override suspend fun bind_to_underlay(fd: Int) {
+        service().bindToUnderlay(fd)
+    }
+
+    override suspend fun provider_configuration(): ByteArray = IstmoVpnProfileStore.load(context)
+
+    override suspend fun always_on(): AlwaysOn =
+        service().alwaysOnState()
+            ?: throw BackendException(TunnelError.Unsupported("always-on state needs Android 10"))
+
+    override suspend fun send_to_app(message: ByteArray) {
+        service().sendToApp(message)
+    }
+
+    // `establish` always hands over the interface descriptor.
+    override suspend fun attach_packet_flow(fd: Int) {
+        throw BackendException(TunnelError.Unsupported("packetFlow is iOS only"))
+    }
 
     private fun service(): IstmoVpnService =
         IstmoVpnService.current ?: throw BackendException(TunnelError.NotRunning)

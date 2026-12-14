@@ -58,10 +58,12 @@ open class Intent() {
 
 open class SharedPreferences {
     open fun getBoolean(key: String, defValue: Boolean): Boolean = defValue
+    open fun getString(key: String, defValue: String?): String? = defValue
     open fun edit(): Editor = Editor()
 
     open class Editor {
         open fun putBoolean(key: String, value: Boolean): Editor = this
+        open fun putString(key: String, value: String?): Editor = this
         open fun apply() {}
     }
 }

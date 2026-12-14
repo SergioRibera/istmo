@@ -69,5 +69,9 @@ class PendingIntent {
         @JvmStatic
         fun getService(context: android.content.Context, requestCode: Int, intent: android.content.Intent, flags: Int): PendingIntent =
             PendingIntent()
+
+        @JvmStatic
+        fun getActivity(context: android.content.Context, requestCode: Int, intent: android.content.Intent, flags: Int): PendingIntent =
+            PendingIntent()
     }
 }
