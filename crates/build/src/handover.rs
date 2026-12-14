@@ -343,15 +343,36 @@ impl NativePlatform {
     }
 }
 
-/// Every dependency's `native/<platform>/` directory as `(links, dir)`
-/// pairs sorted by `links` name so generated output is deterministic.
+/// Every dependency's linked native directories as `(links, dir)` pairs,
+/// sorted by `links` name so generated output is deterministic.
+///
+/// A crate hands over its `native/<platform>/` and those of its enabled
+/// features (`native/features/<f>/<platform>/`, see [`crate::features`]):
+/// it appears once per directory, base directory first.
 #[must_use]
 pub fn collect_dep_native_dirs(platform: NativePlatform) -> Vec<(String, PathBuf)> {
+    native_dirs_from(collect_env_payloads(platform.env_key()), platform)
+}
+
+/// [`collect_dep_native_dirs`] over explicit `(variable, value)` pairs.
+fn native_dirs_from(
+    vars: Vec<(String, String)>,
+    platform: NativePlatform,
+) -> Vec<(String, PathBuf)> {
     let key = platform.env_key();
-    let mut out: Vec<(String, PathBuf)> = collect_env_payloads(key)
+    let mut out: Vec<(String, PathBuf)> = vars
         .into_iter()
-        .map(|(var, dir)| (links_name(&var, key), PathBuf::from(dir)))
+        .flat_map(|(var, dirs)| {
+            let links = links_name(&var, key);
+            // One path list per crate (`std::env::join_paths`); a single
+            // directory reads back as itself.
+            std::env::split_paths(&dirs)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| (links.clone(), dir))
+                .collect::<Vec<_>>()
+        })
         .collect();
+    // Stable: a crate's directories keep their order.
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -492,6 +513,35 @@ mod tests {
     use super::*;
     use crate::contract::{Arg, Method, MethodKind, TypeRef};
     use crate::native_deps::{GradleCoord, GradleDep, GradleScope};
+
+    #[test]
+    fn a_crate_hands_over_its_base_and_feature_native_dirs() {
+        let list = std::env::join_paths(["/p/vpn/native/ios", "/p/vpn/native/features/relay/ios"])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let dirs = native_dirs_from(
+            vec![
+                ("DEP_ISTMO_VPN_ISTMO_NATIVE_IOS".to_owned(), list),
+                (
+                    "DEP_ISTMO_A_ISTMO_NATIVE_IOS".to_owned(),
+                    "/p/a/native/ios".to_owned(),
+                ),
+            ],
+            NativePlatform::Ios,
+        );
+        assert_eq!(
+            dirs,
+            [
+                ("ISTMO_A".to_owned(), PathBuf::from("/p/a/native/ios")),
+                ("ISTMO_VPN".to_owned(), PathBuf::from("/p/vpn/native/ios")),
+                (
+                    "ISTMO_VPN".to_owned(),
+                    PathBuf::from("/p/vpn/native/features/relay/ios")
+                ),
+            ]
+        );
+    }
 
     fn sample_contract() -> Contract {
         Contract {

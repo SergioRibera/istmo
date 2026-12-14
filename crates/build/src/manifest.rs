@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 use wincode::{SchemaRead, SchemaWrite};
 
+use crate::features::{FeatureSet, gate_document};
 use crate::min_versions::MinVersions;
 use crate::native_deps::NativeDeps;
 
@@ -22,7 +23,8 @@ pub use crate::emit::{
     emit_wiring_env, emit_with, resolve_wiring,
 };
 pub(crate) use parse::{
-    IstmoToml, expect_bool, expect_integer, expect_string, expect_table, parse_android_permissions,
+    IstmoToml, expect_array_of_tables, expect_bool, expect_integer, expect_string, expect_table,
+    parse_android_permissions,
 };
 pub use plist::{InfoPlistEntry, InfoPlistValue};
 
@@ -62,6 +64,7 @@ impl Default for PluginEntry {
             android_permissions: Vec::new(),
             android_queries: Vec::new(),
             targets: PluginTargets::default(),
+            features: Vec::new(),
         }
     }
 }
@@ -151,6 +154,12 @@ pub struct PluginEntry {
     /// Swift sources and registry entries for the plugin only on the
     /// mobile platforms listed here. Every target by default.
     pub targets: PluginTargets,
+
+    /// Cargo features of the plugin crate the entry belongs to
+    /// (`features = ["…"]`): handed over only when one of them is on,
+    /// and its contract carries the message types visible with them (see
+    /// [`crate::features`]). Empty: always handed over.
+    pub features: Vec<String>,
 }
 
 /// The `targets` a plugin's `istmo.toml` lists, or an `[[assets]]`
@@ -430,26 +439,56 @@ pub struct Manifest {
     /// `istmo::assets::plugin(id).read(...)`; the app addresses its own
     /// entries via `istmo::assets::read(...)`.
     pub assets: Vec<AssetEntry>,
+
+    /// `[[ios_extension]]`: what the crate contributes to iOS app
+    /// extension targets (see [`crate::ios_extension`]).
+    pub ios_extensions: Vec<crate::ios_extension::PluginExtension>,
 }
 
 impl Manifest {
+    /// Parse a manifest describing the whole crate: every
+    /// `features`-gated entry is kept.
     pub fn parse(source: &str) -> Result<Self, ManifestError> {
-        let doc: DocumentMut = source.parse().map_err(ManifestError::Parse)?;
+        Self::parse_with_features(source, &FeatureSet::All)
+    }
+
+    /// Parse a manifest as a build with `features` on sees it: entries
+    /// gated by features that are all off are dropped (see
+    /// [`crate::features`]).
+    pub fn parse_with_features(source: &str, features: &FeatureSet) -> Result<Self, ManifestError> {
+        let mut doc: DocumentMut = source.parse().map_err(ManifestError::Parse)?;
+        gate_document(&mut doc, features)?;
         Self::from_document(&doc)
     }
 
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ManifestError> {
+        Self::from_path_with_features(path, &FeatureSet::All)
+    }
+
+    /// [`Self::from_path`] with `features` on.
+    pub fn from_path_with_features(
+        path: impl AsRef<Path>,
+        features: &FeatureSet,
+    ) -> Result<Self, ManifestError> {
         let path = path.as_ref();
         let text = fs::read_to_string(path).map_err(|error| ManifestError::Io {
             path: path.to_path_buf(),
             error,
         })?;
-        Self::parse(&text)
+        Self::parse_with_features(&text, features)
     }
 
+    /// Id of the first plugin entry. A crate whose entries are all gated
+    /// off by features has none: this is then empty.
     #[must_use]
     pub fn primary_id(&self) -> &str {
-        &self.plugins[0].id
+        self.plugins.first().map_or("", |p| p.id.as_str())
+    }
+
+    /// Whether any entry is gated by cargo features.
+    #[must_use]
+    pub fn uses_features(&self) -> bool {
+        self.plugins.iter().any(|p| !p.features.is_empty())
     }
 
     pub fn plugin_ids(&self) -> impl Iterator<Item = &str> + '_ {
@@ -760,17 +799,22 @@ client_type = "::foo::Bar"
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("istmo.toml");
-        assert!(IstmoToml::read(&path).unwrap().manifest.is_none());
+        assert!(
+            IstmoToml::read(&path, &crate::features::FeatureSet::All)
+                .unwrap()
+                .manifest
+                .is_none()
+        );
         fs::write(
             &path,
             "[plugin]\nid = \"istmo.a\"\n\n[app]\nandroid = false\n",
         )
         .unwrap();
-        let toml = IstmoToml::read(&path).unwrap();
+        let toml = IstmoToml::read(&path, &crate::features::FeatureSet::All).unwrap();
         assert_eq!(toml.manifest.unwrap().primary_id(), "istmo.a");
         assert_eq!(toml.app.android, Some(false));
         fs::write(&path, "[plugin]\nid = \"\"\n").unwrap();
-        assert!(IstmoToml::read(&path).is_err());
+        assert!(IstmoToml::read(&path, &crate::features::FeatureSet::All).is_err());
     }
 
     #[test]

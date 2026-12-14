@@ -117,12 +117,27 @@ open class NSObject: NSObjectProtocol {
 open class NSValue: NSObject {}
 
 open class NSNumber: NSValue {
+    public override init() {}
+    public convenience init(value: UInt8) { self.init() }
+    public convenience init(value: UInt16) { self.init() }
+    public convenience init(value: Int32) { self.init() }
     public var intValue: Int { 0 }
     public var uint32Value: UInt32 { 0 }
     public var doubleValue: Double { 0 }
 }
 
 open class NSDictionary: NSObject {}
+
+open class NSData: NSObject {
+    public override init() {}
+    public convenience init(data: Data) { self.init() }
+}
+
+public extension Data {
+    init(referencing data: NSData) { self.init() }
+}
+
+public let NSLocalizedDescriptionKey = "NSLocalizedDescription"
 open class NSMutableDictionary: NSDictionary {
     open subscript(key: Any) -> Any? {
         get { nil }
@@ -131,6 +146,8 @@ open class NSMutableDictionary: NSDictionary {
 }
 
 open class NSError: NSObject, @unchecked Sendable, Error {
+    public override init() {}
+    public convenience init(domain: String, code: Int, userInfo: [String: Any]?) { self.init() }
     public var domain: String { "" }
     public var code: Int { 0 }
     public var localizedDescription: String { "" }
@@ -156,11 +173,13 @@ public final class NotificationCenter {
 }
 
 public extension DispatchQueue {
+    convenience init(label: String) { self.init(label: label, qos: .userInitiated) }
     static var main: DispatchQueue { DispatchQueue(label: "main", qos: .userInitiated) }
 }
 
 public final class Bundle {
     public static let main = Bundle()
+    public var bundleIdentifier: String? { nil }
     public func object(forInfoDictionaryKey key: String) -> Any? { nil }
 }
 

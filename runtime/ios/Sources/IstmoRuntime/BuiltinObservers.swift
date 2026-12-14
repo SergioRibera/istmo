@@ -36,6 +36,11 @@ import CoreTelephony
 
 /// One-shot `publishDeviceInfo` from `UIDevice` / `ProcessInfo` /
 /// `sysctl`.
+// `UIApplication.shared` is unavailable in app extensions; marking the
+// users keeps this module linkable into one (a packet tunnel provider).
+@available(iOSApplicationExtension, unavailable)
+@available(tvOSApplicationExtension, unavailable)
+@available(visionOSApplicationExtension, unavailable)
 public enum IstmoDeviceInfoObserver {
 
     public static func publishOnce(runtime: IstmoRuntime) {
@@ -385,6 +390,9 @@ public final class IstmoSystemInfoObserver {
 
 /// `publishThemePreference` on `UITraitCollection` + `UIAccessibility`
 /// notifications. No-op outside iOS/tvOS.
+@available(iOSApplicationExtension, unavailable)
+@available(tvOSApplicationExtension, unavailable)
+@available(visionOSApplicationExtension, unavailable)
 public final class IstmoThemePreferenceObserver {
 
     private weak var runtime: IstmoRuntime?
@@ -738,6 +746,9 @@ public enum IstmoStorageInfoObserver {
 /// Bundle: wires every observer at once. Keep a strong reference on
 /// your `AppDelegate`; call `registerAll` on launch and
 /// `unregisterAll` on terminate.
+@available(iOSApplicationExtension, unavailable)
+@available(tvOSApplicationExtension, unavailable)
+@available(visionOSApplicationExtension, unavailable)
 public final class IstmoBuiltinObservers {
 
     public let systemInfo: IstmoSystemInfoObserver

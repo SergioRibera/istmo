@@ -15,6 +15,7 @@ use crate::contract::{
     Arg, Contract, ContractError, EnumDef, EnumVariant, Field, Method, MethodKind, SharedTypes,
     StructDef, TypeDef, TypeRef,
 };
+use crate::features::FeatureSet;
 
 #[derive(Debug)]
 pub enum ExtractError {
@@ -81,7 +82,7 @@ pub fn extract_contract(
     let path = source_path.as_ref();
     let source = fs::read_to_string(path)?;
     let file: File = syn::parse_file(&source)?;
-    let contract = lower_contract(&file, trait_name, &ModuleDirs::of_file(path, false))?;
+    let contract = lower_contract(&file, trait_name, &ModuleDirs::of_file(path, false), None)?;
     contract.validate()?;
     Ok(contract)
 }
@@ -98,10 +99,32 @@ pub fn extract_contract_with_shared(
     trait_name: &str,
     shared: &[SharedTypes],
 ) -> Result<Contract, ExtractError> {
+    extract_contract_with_features(source_path, trait_name, shared, None)
+}
+
+/// [`extract_contract_with_shared`] honouring `#[cfg(feature = "…")]`
+/// on items and modules with `features` on (`None`: `cfg` ignored).
+/// Predicates on anything but features keep their item. See
+/// [`crate::features`].
+///
+/// # Errors
+/// As [`extract_contract_with_shared`]; a trait compiled out by
+/// `features` is not found.
+pub fn extract_contract_with_features(
+    source_path: impl AsRef<Path>,
+    trait_name: &str,
+    shared: &[SharedTypes],
+    features: Option<&FeatureSet>,
+) -> Result<Contract, ExtractError> {
     let path = source_path.as_ref();
     let source = fs::read_to_string(path)?;
     let file: File = syn::parse_file(&source)?;
-    let mut contract = lower_contract(&file, trait_name, &ModuleDirs::of_file(path, false))?;
+    let mut contract = lower_contract(
+        &file,
+        trait_name,
+        &ModuleDirs::of_file(path, false),
+        features,
+    )?;
     let used = contract.referenced_names();
     contract.shared = shared
         .iter()
@@ -127,7 +150,12 @@ pub fn extract_shared_types(
     let source = fs::read_to_string(path)?;
     let file: File = syn::parse_file(&source)?;
     let mut types = Vec::new();
-    collect_message_types(&file.items, &ModuleDirs::of_file(path, false), &mut types)?;
+    collect_message_types(
+        &file.items,
+        &ModuleDirs::of_file(path, false),
+        None,
+        &mut types,
+    )?;
     // Checked as a contract of its own: every reference resolves inside.
     Contract {
         plugin_id: group.to_owned(),
@@ -188,10 +216,11 @@ fn lower_contract(
     file: &File,
     trait_name: &str,
     dirs: &ModuleDirs,
+    cfg: Option<&FeatureSet>,
 ) -> Result<Contract, ExtractError> {
     // The trait may sit in a module of its own (`istmo-tray`'s `plugin`).
     let mut items = Vec::new();
-    flatten(file.items.clone(), dirs, &mut items)?;
+    flatten(file.items.clone(), dirs, cfg, &mut items)?;
     let (trait_def, attr_args) = find_plugin_trait(&items, trait_name)?
         .ok_or_else(|| ExtractError::TraitNotFound(trait_name.to_owned()))?;
     let plugin_id = attr_args.plugin_id.ok_or_else(|| {
@@ -206,7 +235,7 @@ fn lower_contract(
     }
 
     let mut types = Vec::new();
-    collect_message_types(&file.items, dirs, &mut types)?;
+    collect_message_types(&file.items, dirs, cfg, &mut types)?;
 
     Ok(Contract {
         plugin_id,
@@ -496,9 +525,13 @@ fn pat_name(pat: &syn::Pat) -> Option<String> {
 fn collect_message_types(
     items: &[Item],
     dirs: &ModuleDirs,
+    cfg: Option<&FeatureSet>,
     out: &mut Vec<TypeDef>,
 ) -> Result<(), ExtractError> {
     for item in items {
+        if cfg.is_some_and(|features| features.excludes(item_attrs(item))) {
+            continue;
+        }
         match item {
             Item::Struct(s) if has_message_attr(&s.attrs) => {
                 out.push(TypeDef::Struct(lower_struct(s)?));
@@ -506,7 +539,7 @@ fn collect_message_types(
             Item::Enum(e) if has_message_attr(&e.attrs) => {
                 out.push(TypeDef::Enum(lower_enum(e)?));
             }
-            Item::Mod(m) => collect_module(m, dirs, out)?,
+            Item::Mod(m) => collect_module(m, dirs, cfg, out)?,
             _ => {}
         }
     }
@@ -516,16 +549,17 @@ fn collect_message_types(
 fn collect_module(
     m: &ItemMod,
     dirs: &ModuleDirs,
+    cfg: Option<&FeatureSet>,
     out: &mut Vec<TypeDef>,
 ) -> Result<(), ExtractError> {
     if let Some((_, items)) = &m.content {
-        return collect_message_types(items, &dirs.inline(&ident(&m.ident)), out);
+        return collect_message_types(items, &dirs.inline(&ident(&m.ident)), cfg, out);
     }
     let Some((file_path, child)) = module_file(m, dirs) else {
         return Ok(());
     };
     let file = syn::parse_file(&fs::read_to_string(&file_path)?)?;
-    collect_message_types(&file.items, &child, out)
+    collect_message_types(&file.items, &child, cfg, out)
 }
 
 /// File of the out-of-line `mod name;` as rustc finds it (`#[path]`,
@@ -557,26 +591,57 @@ fn module_file(m: &ItemMod, dirs: &ModuleDirs) -> Option<(PathBuf, ModuleDirs)> 
 pub(crate) fn crate_items(path: &Path) -> Result<Vec<Item>, ExtractError> {
     let file = syn::parse_file(&fs::read_to_string(path)?)?;
     let mut out = Vec::new();
-    flatten(file.items, &ModuleDirs::of_file(path, false), &mut out)?;
+    flatten(
+        file.items,
+        &ModuleDirs::of_file(path, false),
+        None,
+        &mut out,
+    )?;
     Ok(out)
 }
 
 /// `items` and the items of the modules they declare (inline or in
 /// their own files), modules flattened away, in source order.
-fn flatten(items: Vec<Item>, dirs: &ModuleDirs, out: &mut Vec<Item>) -> Result<(), ExtractError> {
+/// With `cfg`, items it compiles out are left out.
+fn flatten(
+    items: Vec<Item>,
+    dirs: &ModuleDirs,
+    cfg: Option<&FeatureSet>,
+    out: &mut Vec<Item>,
+) -> Result<(), ExtractError> {
     for item in items {
+        if cfg.is_some_and(|features| features.excludes(item_attrs(&item))) {
+            continue;
+        }
         let Item::Mod(m) = item else {
             out.push(item);
             continue;
         };
         if let Some((_, inner)) = m.content {
-            flatten(inner, &dirs.inline(&ident(&m.ident)), out)?;
+            flatten(inner, &dirs.inline(&ident(&m.ident)), cfg, out)?;
         } else if let Some((file_path, child)) = module_file(&m, dirs) {
             let file = syn::parse_file(&fs::read_to_string(&file_path)?)?;
-            flatten(file.items, &child, out)?;
+            flatten(file.items, &child, cfg, out)?;
         }
     }
     Ok(())
+}
+
+/// Outer attributes of `item`; none for kinds `cfg` never gates here.
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Struct(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::Const(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        _ => &[],
+    }
 }
 
 fn path_attr(attrs: &[Attribute]) -> Option<String> {

@@ -11,6 +11,7 @@ use super::{
     InfoPlistEntry, IosBackgroundKindSpec, IosBackgroundSpec, IosContinuousModeSpec, Manifest,
     ManifestError, PluginEntry, PluginTargets, RemoteOverride, WindowsManifestFragment,
 };
+use crate::features::{FeatureSet, Gating, gate_document};
 use crate::min_versions::{MinVersions, OsVersion};
 use crate::native_deps::{GradleCoord, GradleDep, GradleScope, NativeDeps, SwiftPackageDep};
 
@@ -23,6 +24,7 @@ const KNOWN_KEYS: &[&str] = &[
     "min_versions",
     "app",
     "assets",
+    "ios_extension",
 ];
 
 const KNOWN_ASSET_KEYS: &[&str] = &["path", "targets"];
@@ -49,6 +51,7 @@ const KNOWN_PLUGIN_KEYS: &[&str] = &[
     "android_start_in_place",
     "ios_backend",
     "targets",
+    "features",
 ];
 
 const KNOWN_ANDROID_SERVICE_KEYS: &[&str] = &[
@@ -121,6 +124,7 @@ impl Manifest {
             windows_manifest_fragments,
             min_versions,
             assets,
+            ios_extensions: crate::ios_extension::PluginExtension::parse_all(doc)?,
         })
     }
 }
@@ -133,11 +137,14 @@ pub(crate) struct IstmoToml {
     pub(crate) manifest: Option<Manifest>,
     /// The `[app]` section; empty without one.
     pub(crate) app: crate::app_config::AppConfig,
+    /// The `features` keys the file uses.
+    pub(crate) gating: Gating,
 }
 
 impl IstmoToml {
-    /// Read `path`. A missing file is an empty configuration.
-    pub(crate) fn read(path: &Path) -> Result<Self, ManifestError> {
+    /// Read `path` with `features` on. A missing file is an empty
+    /// configuration.
+    pub(crate) fn read(path: &Path, features: &FeatureSet) -> Result<Self, ManifestError> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -150,17 +157,21 @@ impl IstmoToml {
                 });
             }
         };
-        let doc: DocumentMut = text.parse().map_err(ManifestError::Parse)?;
+        let mut doc: DocumentMut = text.parse().map_err(ManifestError::Parse)?;
+        let gating = gate_document(&mut doc, features)?;
         Ok(Self {
             manifest: Some(Manifest::from_document(&doc)?),
             app: crate::app_config::AppConfig::from_document(&doc)?,
+            gating,
         })
     }
 
-    /// [`Self::read`] for a build script: a malformed manifest is a user
-    /// error, so it fails the build naming the file.
+    /// [`Self::read`] for a build script, with the crate's own cargo
+    /// features on: a malformed manifest is a user error, so it fails
+    /// the build naming the file.
     pub(crate) fn load(path: &Path) -> Self {
-        Self::read(path).unwrap_or_else(|err| panic!("istmo-build: {}: {err}", path.display()))
+        Self::read(path, &FeatureSet::from_env())
+            .unwrap_or_else(|err| panic!("istmo-build: {}: {err}", path.display()))
     }
 }
 
@@ -211,17 +222,7 @@ fn parse_plugin_entry(
             });
         }
     }
-    let id_item = table
-        .get("id")
-        .ok_or(ManifestError::Missing { key: "plugin.id" })?;
-    let id = expect_string(id_item, "plugin.id")?.to_owned();
-    if !is_valid_plugin_id(&id) {
-        return Err(ManifestError::InvalidValue {
-            key: "plugin.id".to_owned(),
-            value: id,
-            expected: "a non-empty id of ASCII letters, digits, `.`, `_` or `-`",
-        });
-    }
+    let id = parse_plugin_id(table)?;
     let client_type = table
         .get("client_type")
         .map(parse_client_type)
@@ -303,7 +304,33 @@ fn parse_plugin_entry(
         android_permissions,
         android_queries,
         targets: parse_targets(table, "plugin.targets")?,
+        features: parse_entry_features(table)?,
     })
+}
+
+/// The entry's `id`, checked.
+fn parse_plugin_id(table: &Table) -> Result<String, ManifestError> {
+    let id_item = table
+        .get("id")
+        .ok_or(ManifestError::Missing { key: "plugin.id" })?;
+    let id = expect_string(id_item, "plugin.id")?.to_owned();
+    if !is_valid_plugin_id(&id) {
+        return Err(ManifestError::InvalidValue {
+            key: "plugin.id".to_owned(),
+            value: id,
+            expected: "a non-empty id of ASCII letters, digits, `.`, `_` or `-`",
+        });
+    }
+    Ok(id)
+}
+
+/// `features = ["…"]` of a `[[plugin]]` entry; empty when ungated.
+fn parse_entry_features(table: &Table) -> Result<Vec<String>, ManifestError> {
+    table
+        .get(crate::features::FEATURES_KEY)
+        .map(|item| crate::features::feature_list(item, "plugin.features"))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 /// `targets = ["android", "ios", "desktop", "web"]`: a non-empty list,

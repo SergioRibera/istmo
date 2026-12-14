@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- VpnManager events (Android 13+): the system starts a service of
+             the provisioning package with this action (`Vpn.java`
+             `startService` from system_server, identity cleared); a
+             receiver never gets them. Not exported: the system uid may
+             start unexported components (`ActivityManager
+             .checkComponentPermission`), and no other app should. -->
+        <service
+            android:name="dev.istmo.plugins.vpn.system.IstmoVpnManagerEventService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.net.action.VPN_MANAGER_EVENT" />
+                <category android:name="android.net.category.EVENT_IKE_ERROR" />
+                <category android:name="android.net.category.EVENT_NETWORK_ERROR" />
+                <category android:name="android.net.category.EVENT_DEACTIVATED_BY_USER" />
+                <category android:name="android.net.category.EVENT_ALWAYS_ON_STATE_CHANGED" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

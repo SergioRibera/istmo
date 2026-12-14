@@ -3,9 +3,10 @@
 //! `istmo::runtime!`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::assets::{AssetsPayload, resolve_assets};
+use crate::features::{FeatureSet, Gating};
 use crate::handover::{
     contracts_handover_line, emit_assets, emit_contracts, emit_manifest, emit_native_deps,
 };
@@ -24,14 +25,20 @@ use crate::manifest::{Deployment, IstmoToml, Manifest};
 /// not resolve — panicking is how a build script fails the build.
 pub fn emit_manifest_metadata(path: impl AsRef<Path>) -> Manifest {
     let path = path.as_ref();
-    let manifest = Manifest::from_path(path)
-        .unwrap_or_else(|err| panic!("istmo-build: {}: {err}", path.display()));
-    emit_plugin_metadata(path, manifest)
+    let toml = IstmoToml::load(path);
+    let manifest = toml.manifest.unwrap_or_else(|| {
+        panic!("istmo-build: {}: no such file", path.display());
+    });
+    emit_plugin_metadata(path, manifest, &toml.gating)
 }
 
-/// Plugin-side handover for an already parsed `istmo.toml` at `path`.
-fn emit_plugin_metadata(path: &Path, manifest: Manifest) -> Manifest {
+/// Plugin-side handover for an already parsed `istmo.toml` at `path`,
+/// read with the crate's cargo features on (`gating` is what its
+/// `features` keys named).
+fn emit_plugin_metadata(path: &Path, manifest: Manifest, gating: &Gating) -> Manifest {
     crate::directive::rerun_if_changed(path);
+    let crate_root = path.parent().unwrap_or_else(|| Path::new("."));
+    check_feature_names(crate_root, gating);
     if !manifest.native_deps.is_empty() {
         emit_native_deps(&manifest.native_deps);
     }
@@ -58,23 +65,61 @@ fn emit_plugin_metadata(path: &Path, manifest: Manifest) -> Manifest {
         emit_assets(&payload);
     }
 
-    // Advertise the plugin crate's `native/<platform>/` directories so
-    // consuming apps' `emit_app` can copy the reference Kotlin / Swift
-    // sources into the app tree without hand-copying them. Missing
-    // directories are silently skipped — mobile-only plugins ship
-    // Android + iOS files, native-hosted plugins may ship all three.
-    let crate_root = path.parent().unwrap_or_else(|| Path::new("."));
-    let native_root = crate_root.join("native");
+    // Advertise the plugin crate's `native/<platform>/` directories, and
+    // those of its enabled features (`native/features/<f>/<platform>/`),
+    // so consuming apps link their Kotlin / Swift sources, manifests and
+    // plist fragments. Missing directories are skipped — mobile-only
+    // plugins ship Android + iOS files, native-hosted plugins may ship
+    // all three. Cargo keeps one value per key: the directories travel
+    // as one path list.
+    let features = FeatureSet::from_env();
+    crate::directive::rerun_if_changed(&crate_root.join("native"));
     for (platform, env_suffix) in [("android", "ANDROID"), ("ios", "IOS"), ("macos", "MACOS")] {
-        let dir = native_root.join(platform);
-        if dir.is_dir() {
-            let display = fs::canonicalize(&dir).unwrap_or(dir);
-            crate::directive::rerun_if_changed(&display);
-            println!("cargo:ISTMO_NATIVE_{env_suffix}={}", display.display());
+        let dirs: Vec<PathBuf> = crate::features::native_dirs(crate_root, platform, &features)
+            .into_iter()
+            .map(|dir| fs::canonicalize(&dir).unwrap_or(dir))
+            .collect();
+        if dirs.is_empty() {
+            continue;
         }
+        for dir in &dirs {
+            crate::directive::rerun_if_changed(dir);
+        }
+        let joined = std::env::join_paths(&dirs).unwrap_or_else(|err| {
+            panic!(
+                "istmo-build: native directories of {}: {err}",
+                crate_root.display()
+            )
+        });
+        println!(
+            "cargo:ISTMO_NATIVE_{env_suffix}={}",
+            joined.to_string_lossy()
+        );
     }
 
     manifest
+}
+
+/// Fail the build when `istmo.toml` or `native/features/` names a
+/// feature the crate's `Cargo.toml` does not declare: the entry would
+/// silently never be handed over.
+fn check_feature_names(crate_root: &Path, gating: &Gating) {
+    let has_feature_dirs = !crate::features::native_feature_names(crate_root).is_empty();
+    if !gating.is_used() && !has_feature_dirs {
+        return;
+    }
+    let cargo_toml = crate_root.join("Cargo.toml");
+    crate::directive::rerun_if_changed(&cargo_toml);
+    let declared = crate::features::cargo_features(crate_root)
+        .unwrap_or_else(|err| panic!("istmo-build: {}: {err}", cargo_toml.display()));
+    let unknown = crate::features::undeclared(&declared, &gating.names, crate_root);
+    assert!(
+        unknown.is_empty(),
+        "istmo-build: {}: features {} are used by istmo.toml or native/features/ but not \
+         declared in [features]",
+        cargo_toml.display(),
+        unknown.join(", "),
+    );
 }
 
 /// [`emit_manifest_metadata`] plus a hand-built contract list, for a
@@ -133,8 +178,8 @@ pub fn emit_with(app: crate::emit_app::AppOpts) {
     let toml = IstmoToml::load(&manifest_path);
 
     if let Some(manifest) = toml.manifest.clone() {
-        let manifest = emit_plugin_metadata(&manifest_path, manifest);
-        emit_plugin_contracts(&manifest, &root.join("src/lib.rs"));
+        let manifest = emit_plugin_metadata(&manifest_path, manifest, &toml.gating);
+        emit_plugin_contracts(&manifest, &root.join("src/lib.rs"), toml.gating.is_used());
     }
     let dep_manifests = crate::handover::collect_dep_manifests();
     crate::min_versions::enforce_min_versions(&dep_manifests, toml.manifest.as_ref(), &root);
@@ -153,24 +198,36 @@ pub fn emit_with(app: crate::emit_app::AppOpts) {
 ///
 /// When the manifest is malformed or a contract cannot be extracted.
 pub fn emit_from(manifest_path: impl AsRef<Path>, source_path: impl AsRef<Path>) {
-    let manifest = emit_manifest_metadata(manifest_path);
-    emit_plugin_contracts(&manifest, source_path.as_ref());
+    let manifest_path = manifest_path.as_ref();
+    let toml = IstmoToml::load(manifest_path);
+    let manifest = toml.manifest.unwrap_or_else(|| {
+        panic!("istmo-build: {}: no such file", manifest_path.display());
+    });
+    let manifest = emit_plugin_metadata(manifest_path, manifest, &toml.gating);
+    emit_plugin_contracts(&manifest, source_path.as_ref(), toml.gating.is_used());
 }
 
 /// Extract the contract of every plugin entry that declares a
 /// `client_type` from the trait in `source_path`, and hand them over in
-/// one payload.
-fn emit_plugin_contracts(manifest: &Manifest, source_path: &Path) {
-    if let Some(line) = plugin_contracts_line(manifest, source_path) {
+/// one payload. `gated`: the manifest uses cargo features, so `cfg`s on
+/// features are honoured (see [`crate::features`]).
+fn emit_plugin_contracts(manifest: &Manifest, source_path: &Path, gated: bool) {
+    let cfg = gated.then(FeatureSet::from_env);
+    if let Some(line) = plugin_contracts_line(manifest, source_path, cfg.as_ref()) {
         crate::directive::rerun_if_changed(source_path);
         println!("{line}");
     }
 }
 
 /// The handover line [`emit_plugin_contracts`] prints, `None` when no
-/// plugin entry declares a `client_type`.
-fn plugin_contracts_line(manifest: &Manifest, source_path: &Path) -> Option<String> {
-    let contracts = plugin_contracts(manifest, source_path);
+/// plugin entry declares a `client_type`. `cfg`: the crate's enabled
+/// features when `cfg(feature)` is honoured.
+fn plugin_contracts_line(
+    manifest: &Manifest,
+    source_path: &Path,
+    cfg: Option<&FeatureSet>,
+) -> Option<String> {
+    let contracts = plugin_contracts(manifest, source_path, cfg);
     if contracts.is_empty() {
         return None;
     }
@@ -180,8 +237,13 @@ fn plugin_contracts_line(manifest: &Manifest, source_path: &Path) -> Option<Stri
 }
 
 /// Contracts of the plugin entries with a `client_type`, in manifest
-/// order.
-fn plugin_contracts(manifest: &Manifest, source_path: &Path) -> Vec<crate::Contract> {
+/// order. With `cfg`, a gated entry's contract is extracted with only
+/// its own (enabled) features on, an ungated one with all of `cfg`.
+fn plugin_contracts(
+    manifest: &Manifest,
+    source_path: &Path,
+    cfg: Option<&FeatureSet>,
+) -> Vec<crate::Contract> {
     // Types of shared crates (`istmo-media`) this plugin depends on.
     let shared = crate::handover::collect_dep_shared_types();
     manifest
@@ -190,10 +252,18 @@ fn plugin_contracts(manifest: &Manifest, source_path: &Path) -> Vec<crate::Contr
         .filter_map(|plugin| {
             let client_type = plugin.client_type.as_deref()?;
             let trait_name = trait_from_client_type(client_type);
-            let contract = crate::extract::extract_contract_with_shared(
+            let entry_cfg = cfg.map(|all| {
+                if plugin.features.is_empty() {
+                    all.clone()
+                } else {
+                    all.restrict(&plugin.features)
+                }
+            });
+            let contract = crate::extract::extract_contract_with_features(
                 source_path,
                 &trait_name,
                 &shared,
+                entry_cfg.as_ref(),
             )
             .unwrap_or_else(|err| {
                 panic!(
@@ -333,7 +403,8 @@ mod tests {
         )
         .unwrap();
 
-        let line = plugin_contracts_line(&manifest, &source).expect("two plugins have contracts");
+        let line =
+            plugin_contracts_line(&manifest, &source, None).expect("two plugins have contracts");
         let _ = fs::remove_dir_all(&root);
 
         // Cargo keeps one value per key: both contracts travel in one line.
@@ -359,9 +430,69 @@ mod tests {
     }
 
     #[test]
+    fn gated_entries_carry_the_types_of_their_own_features() {
+        let root = std::env::temp_dir().join(format!("istmo-emit-gated-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("lib.rs");
+        fs::write(
+            &source,
+            r#"
+            #[istmo::message]
+            pub enum Shared { A }
+
+            #[cfg(feature = "one")]
+            mod one {
+                #[istmo::message]
+                pub struct OneType { pub x: u32 }
+
+                #[istmo::plugin(name = "example.one")]
+                pub trait One {
+                    async fn get(&self) -> OneType;
+                }
+            }
+
+            #[cfg(feature = "two")]
+            mod two {
+                #[istmo::message]
+                pub struct TwoType { pub y: u32 }
+
+                #[istmo::plugin(name = "example.two")]
+                pub trait Two {
+                    async fn get(&self) -> TwoType;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let text = "[[plugin]]\nid = \"example.one\"\nclient_type = \"::example::OneClient\"\n\
+                    features = [\"one\"]\n\n[[plugin]]\nid = \"example.two\"\n\
+                    client_type = \"::example::TwoClient\"\nfeatures = [\"two\"]\n";
+        let names = |contract: &crate::Contract| -> Vec<String> {
+            contract.types.iter().map(|t| t.name().to_owned()).collect()
+        };
+
+        // Both features on: two contracts, each with its own types only.
+        let both = FeatureSet::only(["one", "two"]);
+        let manifest = Manifest::parse_with_features(text, &both).unwrap();
+        let contracts = plugin_contracts(&manifest, &source, Some(&both));
+        assert_eq!(contracts.len(), 2);
+        assert_eq!(names(&contracts[0]), ["Shared", "OneType"]);
+        assert_eq!(names(&contracts[1]), ["Shared", "TwoType"]);
+
+        // Only `two`: the `one` entry is not handed over at all.
+        let two = FeatureSet::only(["two"]);
+        let manifest = Manifest::parse_with_features(text, &two).unwrap();
+        let contracts = plugin_contracts(&manifest, &source, Some(&two));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts[0].plugin_id, "example.two");
+        assert_eq!(names(&contracts[0]), ["Shared", "TwoType"]);
+    }
+
+    #[test]
     fn a_crate_without_client_types_prints_no_contract_line() {
         let manifest = Manifest::parse("[plugin]\nid = \"example.native_only\"\n").unwrap();
         let source = std::env::temp_dir().join("istmo-emit-no-client-type-unread.rs");
-        assert_eq!(plugin_contracts_line(&manifest, &source), None);
+        assert_eq!(plugin_contracts_line(&manifest, &source, None), None);
     }
 }

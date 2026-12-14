@@ -238,6 +238,7 @@ check-generated-native:
     runtime/android/ci/compile-goldens.sh
     runtime/ios/ci/typecheck-goldens.sh
     scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
+    scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
     plugins/notifications/tests/native/android/check.sh
 
 # ---- Docs -----------------------------------------------------------
@@ -265,7 +266,8 @@ docs-types:
         web-auth=plugins/web-auth/src/lib.rs \
         tray=plugins/tray/src/lib.rs \
         autostart=plugins/autostart/src/lib.rs \
-        notifications=plugins/notifications/src/lib.rs
+        notifications=plugins/notifications/src/lib.rs \
+        vpn=plugins/vpn/src/lib.rs
 
 # Gen default keystore default
 # keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "C=US, O=Android, CN=Android Debug"

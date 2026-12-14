@@ -83,6 +83,31 @@ object IstmoHost {
     }
 
     /**
+     * Start the runtime and register the context-bound plugins from a
+     * component the system starts without an activity: a service bound by
+     * the OS (an always-on `VpnService`), a receiver. Activity-bound
+     * plugins wait for the first [onCreate]. No-op past the first call per
+     * process, so it is safe to call before or after an activity started.
+     *
+     * The library name comes from the launcher activity's
+     * `android.app.lib_name` meta-data unless [libraryName] is given.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun startHeadless(context: Context, libraryName: String? = null) {
+        val registerAll: Boolean
+        synchronized(this) {
+            if (!started) {
+                IstmoRuntime.start(libraryName ?: launcherLibraryName(context))
+                started = true
+            }
+            registerAll = !pluginsRegistered
+        }
+        if (registerAll) registerPlugins(context.applicationContext)
+        registerBuiltinObservers(context)
+    }
+
+    /**
      * Release what [activity] holds: activity-bound plugins move to the
      * most recent activity still alive, or are released when there is
      * none (a configuration change leaves them to the recreated activity).
@@ -186,6 +211,19 @@ object IstmoHost {
             }
         }
         registrant
+    }
+
+    private fun launcherLibraryName(context: Context): String {
+        val pm = context.packageManager
+        val launcher = pm.getLaunchIntentForPackage(context.packageName)?.component
+            ?: throw IllegalStateException("istmo: ${context.packageName} has no launcher activity naming the Rust library")
+        @Suppress("DEPRECATION")
+        val info = pm.getActivityInfo(launcher, PackageManager.GET_META_DATA)
+        return info.metaData?.getString(LIB_NAME_META_DATA)
+            ?: throw IllegalStateException(
+                "istmo: ${launcher.className} has no <meta-data android:name=\"$LIB_NAME_META_DATA\"> " +
+                    "naming the Rust library",
+            )
     }
 
     private fun libraryName(activity: Activity): String {

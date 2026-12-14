@@ -9,9 +9,10 @@ open class Service : android.content.Context() {
     open fun onDestroy() {}
     fun startForeground(id: Int, notification: Notification) {}
     fun startForeground(id: Int, notification: Notification, foregroundServiceType: Int) {}
+    fun stopForeground(notificationBehavior: Int) {}
+    fun stopForeground(removeNotification: Boolean) {}
     fun stopSelf() {}
     fun stopSelf(startId: Int) {}
-    fun stopForeground(flags: Int) {}
 
     companion object {
         const val START_STICKY: Int = 1
@@ -70,6 +71,10 @@ class PendingIntent {
 
         @JvmStatic
         fun getService(context: android.content.Context, requestCode: Int, intent: android.content.Intent, flags: Int): PendingIntent =
+            PendingIntent()
+
+        @JvmStatic
+        fun getActivity(context: android.content.Context, requestCode: Int, intent: android.content.Intent, flags: Int): PendingIntent =
             PendingIntent()
     }
 }

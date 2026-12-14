@@ -22,6 +22,10 @@ or an invalid value fails the build (see [Errors](#errors)).
 | `[[remote_override]]`           | array of tables | app         | Move a plugin to (or out of) the `:remote` process   |
 | `[min_versions]`                | table           | plugin, app | Minimum OS versions (requirements / app floor)       |
 | `[[windows_manifest_fragment]]` | array of tables | plugin, app | Entries of the Windows application manifest          |
+| `[[ios_extension]]`             | array of tables | plugin      | Sources of an iOS app extension target ([below](#ios_extension-and-appios_extension)) |
+
+Any table may carry `features = [...]` to tie it to cargo features of the
+crate ([Cargo feature gating](#cargo-feature-gating-features)).
 
 ---
 
@@ -663,6 +667,79 @@ The platform tools repeat the check on their own: the
 each variant's resolved `minSdk`, and the generated `istmo-plugins.yml`
 adds an Xcode pre-build script that compares the strictest plugin `ios`
 against `IPHONEOS_DEPLOYMENT_TARGET`.
+
+## Cargo feature gating (`features`)
+
+A plugin crate with several capabilities behind cargo features can hand
+each one's native pieces to the app only when the app enables it. Every
+table of `istmo.toml` (`[[plugin]]`, `[[gradle]]`, `[[swift_package]]`,
+`[[ios_extension]]`, `[[assets]]`, `[app]` entries, …) accepts:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `features` | array of strings | — (always kept) | Cargo features of this crate; the entry is kept when **any** of them is on |
+
+```toml
+[[plugin]]
+id = "istmo.vpn.relay"
+client_type = "::istmo_vpn::relay::RelayClient"
+features = ["relay"]
+
+[[gradle]]
+group = "androidx.activity"
+artifact = "activity"
+version = "1.8.1"
+features = ["tunnel", "system-vpn"]
+```
+
+Native files of a feature go in their own directory, linked exactly like
+`native/<platform>/` (sources, `AndroidManifest.xml`, `res/`, plist
+fragments, extension sources) when the feature is on:
+
+```text
+native/android/                       always
+native/ios/
+native/features/<feature>/android/    with <feature> on
+native/features/<feature>/ios/
+```
+
+The plugin's build script (`istmo_build::emit()`) reads its own
+`CARGO_FEATURE_*`, drops the entries whose features are all off, hands
+over the enabled feature directories, and checks every name against
+`Cargo.toml` `[features]` (a typo fails the build). With `features` in
+use, contract extraction also honours `#[cfg(feature = "…")]`: a gated
+`[[plugin]]` entry's contract carries the message types visible with its
+own features on. Apps select pieces by enabling the dependency's
+features; nothing goes in the app's `istmo.toml`. Crates that never write
+`features` behave as before.
+
+## `[[ios_extension]]` and `[[app.ios_extension]]`
+
+iOS app extension targets (a second process with its own Rust static
+library). A plugin ships the Swift and names the contracts it needs:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `point` | string | `packet-tunnel`, `app-proxy` or `dns-proxy` |
+| `principal_class` | string | The provider class among `sources` |
+| `sources` | array of strings | Files under the plugin's linked `native/ios/` directories |
+| `contracts` | array of strings | Plugin ids whose generated Swift the sources use |
+
+The app asks for the target:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `point` | string | — | Extension point |
+| `crate` | string | — | Directory of the extension's `staticlib` crate, relative to the app crate |
+| `name` | string | `<app dir>PacketTunnel` / `AppProxy` / `DNSProxy` | xcodegen target |
+| `bundle_id_suffix` | string | `tunnel` / `app-proxy` / `dns-proxy` | `<app id>.<suffix>` |
+| `app_groups` | array of strings | `[]` | App Groups on the extension and the app |
+| `principal_class` | string | the plugin's | Replaces the plugin's principal class |
+| `sources` | array of strings | `[]` | More Swift, relative to the app crate |
+
+`istmo-build` writes the target into `istmo-plugins.yml`, its
+`Info.plist` and entitlements under `ios/.istmo/extensions/<name>/`, and
+embeds it in the app.
 
 ## Native manifest fragments
 

@@ -57,6 +57,7 @@ const KNOWN_APP_KEYS: &[&str] = &[
     "autostart",
     "notifications",
     "notification_channel",
+    "ios_extension",
 ];
 
 const KNOWN_APP_PLUGIN_KEYS: &[&str] = &["id", "type", "role", "platforms", "auto_register"];
@@ -206,6 +207,9 @@ pub struct AppConfig {
     /// `[app.notifications]` and `[[app.notification_channel]]` for the
     /// `istmo-notifications` plugin (paths relative to the crate).
     pub notifications: AppNotifications,
+    /// `[[app.ios_extension]]`: iOS app extension targets the xcodegen
+    /// fragment adds (see [`crate::ios_extension`]).
+    pub ios_extensions: Vec<crate::ios_extension::AppExtension>,
 }
 
 impl AppConfig {
@@ -219,7 +223,8 @@ impl AppConfig {
     }
 
     pub fn parse(source: &str) -> Result<Self, ManifestError> {
-        let doc: DocumentMut = source.parse().map_err(ManifestError::Parse)?;
+        let mut doc: DocumentMut = source.parse().map_err(ManifestError::Parse)?;
+        crate::features::gate_document(&mut doc, &crate::features::FeatureSet::All)?;
         Self::from_document(&doc)
     }
 
@@ -321,6 +326,11 @@ impl AppConfig {
                 table.get("notifications"),
                 table.get("notification_channel"),
             )?,
+            ios_extensions: table
+                .get("ios_extension")
+                .map(crate::ios_extension::AppExtension::parse_all)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }

@@ -75,7 +75,9 @@ jobs:
       - name: Type-check generated Swift with warnings as errors
         run: runtime/ios/ci/typecheck-goldens.sh
       - name: Type-check plugin backends against their generated Swift
-        run: SKIP_KOTLIN=1 scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
+        run: |
+          SKIP_KOTLIN=1 scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
+          SKIP_KOTLIN=1 scripts/check-plugin-native.sh vpn
 
   kotlin-goldens:
     runs-on: ubuntu-latest
@@ -101,7 +103,11 @@ jobs:
       - name: Compile generated Kotlin with warnings as errors
         run: KOTLIN_CLASSPATH="$RUNNER_TEMP/coroutines.jar" runtime/android/ci/compile-goldens.sh
       - name: Compile plugin backends against their generated Kotlin
-        run: KOTLIN_CLASSPATH="$RUNNER_TEMP/coroutines.jar" SKIP_SWIFT=1 scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
+        run: |
+          export KOTLIN_CLASSPATH="$RUNNER_TEMP/coroutines.jar" SKIP_SWIFT=1
+          scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
+          scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel \
+            dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
       - name: Notifications Android backend (vectors, coalescer, android.jar compile)
         # ANDROID_HOME is preinstalled on the GitHub Ubuntu runners.
         run: KOTLIN_CLASSPATH="$RUNNER_TEMP/coroutines.jar" plugins/notifications/tests/native/android/check.sh

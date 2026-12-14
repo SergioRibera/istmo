@@ -534,7 +534,7 @@ fn emit_app_writes_ios_project_files() {
 
     let script = ios_root.join(".istmo/build-rust.sh");
     let body = fs::read_to_string(&script).unwrap();
-    assert!(body.contains("LIB_NAME=\"my_app\""));
+    assert!(body.contains("LIB_NAME=\"${ISTMO_RUST_LIB:-my_app}\""));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

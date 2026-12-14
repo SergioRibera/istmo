@@ -1,0 +1,329 @@
+# istmo-vpn
+
+Mobile VPN and network extension points for
+[istmo](https://github.com/SergioRibera/istmo), one cargo feature per OS
+capability. An app gets only the native pieces of the features it enables:
+entitlement values, `AndroidManifest.xml` services, permissions, Kotlin /
+Swift sources and generated iOS extension targets.
+
+| Feature | Rust | iOS | Android | Native pieces |
+|---|---|---|---|---|
+| `tunnel` (default) | crate root | `NEPacketTunnelProvider` | `VpnService` | `packet-tunnel-provider`, `IstmoVpnService`, packet tunnel extension |
+| `system-vpn` | `system_vpn` | `NEVPNManager` (IKEv2, IKEv1) | `VpnManager` + `Ikev2VpnProfile` (11+) | Personal VPN `allow-vpn`, `IstmoVpnManagerEventService` |
+| `relay` | `relay` | `NERelayManager` (17+) | — | `relay` |
+| `dns-settings` | `dns_settings` | `NEDNSSettingsManager` (14+) | Private DNS state (9+) | `dns-settings`, `ACCESS_NETWORK_STATE` |
+| `app-proxy` | `flow_proxy` | `NEAppProxyProvider` | — | `app-proxy-provider`, app proxy extension |
+| `dns-proxy` | `flow_proxy` | `NEDNSProxyProvider` | — | `dns-proxy`, DNS proxy extension |
+
+```toml
+[dependencies]
+# The packet tunnel only (the default).
+istmo-vpn = "0.1.1-alpha.10"
+# Only system-wide encrypted DNS: no VpnService, no packet tunnel entitlement.
+istmo-vpn = { version = "0.1.1-alpha.10", default-features = false, features = ["dns-settings"] }
+```
+
+`app-proxy` and `dns-proxy` both turn on `flow-proxy`, the contracts and
+flow bridge they share. `OnDemand` rules (connect, disconnect, ignore,
+evaluate connection) and `StopReason` are shared by the features that use
+them.
+
+How the selection reaches the app: the plugin's `istmo.toml` marks each
+entry with `features = [...]` and keeps each feature's native files in
+`native/features/<feature>/`; its build script hands over only what the
+enabled cargo features select (`istmo_build::features`). Nothing to set in
+the app beyond the features of this dependency.
+
+## Packet tunnel (`tunnel`)
+
+| Contract | Rust | Process | Android | iOS |
+|---|---|---|---|---|
+| `istmo.vpn` | `VpnClient` | app | `VpnService.prepare`, `IstmoVpnService` | `NETunnelProviderManager` |
+| `istmo.vpn.tunnel` | `TunnelClient` | tunnel | `VpnService.Builder`, `protect` | `setTunnelNetworkSettings`, `utun` / `packetFlow` |
+| `istmo.vpn.handler` | `TunnelHandler` (you implement) | tunnel | called by `IstmoVpnService` | called by `IstmoPacketTunnelProvider` |
+
+The tunnel process is the app process on Android and the packet tunnel
+extension on iOS, which `istmo-build` generates
+([`templates/ios-packet-tunnel`](templates/ios-packet-tunnel/README.md)).
+For apps whose data plane is Rust (a mesh or exit-node VPN over UDP).
+
+### Usage
+
+```rust
+use istmo_vpn::{
+    Consent, DnsConfig, IpNet, LifecycleEvent, StartTrigger, StopReason, TunDevice,
+    TunnelClient, TunnelConfig, TunnelError, TunnelHandler, VpnClient, VpnProfile,
+};
+
+// App process.
+let vpn = VpnClient::acquire()?;
+let profile = VpnProfile::new("Acme mesh", "coord.acme.example")
+    .provider_configuration(saved_session.clone());
+if vpn.prepare(profile).await? == Consent::Granted {
+    vpn.start(session_token.to_vec()).await?;
+}
+
+// Tunnel process.
+#[derive(Default)]
+struct MyTunnel { device: std::sync::Mutex<Option<TunDevice>> }
+
+impl TunnelHandler for MyTunnel {
+    async fn start(&self, trigger: StartTrigger, options: Vec<u8>) -> Result<(), TunnelError> {
+        let tunnel = TunnelClient::acquire().map_err(TunnelError::from)?;
+        // Always-on / on-demand starts carry no options: read the profile's.
+        let session = match trigger {
+            StartTrigger::App => options,
+            _ => tunnel.provider_configuration().await?,
+        };
+        let config = TunnelConfig::builder("acme")
+            .address("100.64.0.7/32".parse()?)
+            .route("100.64.0.0/10".parse()?)
+            .route(IpNet::default_v4()) // exit node
+            .dns(DnsConfig::new(["100.100.100.100".parse()?]).match_domains(["acme.internal"]))
+            .build()?;
+        let device = tunnel.open(config).await.map_err(|e| TunnelError::Failed(e.to_string()))?;
+        let underlay = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        tunnel.protect_socket(std::os::fd::AsFd::as_fd(&underlay)).await?;
+        // hand `device` (device.framing()) and `underlay` to the data plane
+        *self.device.lock().unwrap() = Some(device);
+        Ok(())
+    }
+
+    async fn stop(&self, _reason: StopReason) {
+        self.device.lock().unwrap().take();
+    }
+
+    async fn lifecycle(&self, _event: LifecycleEvent) {}
+
+    async fn app_message(&self, message: Vec<u8>) -> Result<Vec<u8>, TunnelError> {
+        Ok(message)
+    }
+}
+
+istmo::runtime!(
+    plugins: [istmo_vpn::VpnClient, istmo_vpn::TunnelClient],
+    hosts: [istmo_vpn::TunnelHandler => MyTunnel::default()],
+);
+```
+
+(Error conversions are abbreviated; `?` on parse / IO errors needs a
+`From` into your error type.)
+
+### What each platform does
+
+`Unsupported` means the call fails with `VpnError::Unsupported` /
+`TunnelError::Unsupported`; "ignored" means the setting is a label or a
+hint the platform has no place for. `VpnClient::capabilities` answers the
+same at run time, for the OS version the app runs on.
+
+#### Tunnel settings (`TunnelConfig`)
+
+| Setting | Android | iOS |
+|---|---|---|
+| addresses, routes, MTU, DNS servers, search domains | yes | yes |
+| excluded routes | 13+ (`excludeRoute`) | yes |
+| DNS match domains (split DNS), `match_domains_no_search` | ignored: every query uses the servers | yes |
+| DNS over HTTPS / TLS (`DnsTransport`) | unsupported | 14+ |
+| per-app include / exclude (`AppFilter`) | yes | unsupported (MDM `NEAppRule` only) |
+| `allow_bypass` | yes | unsupported |
+| `allow_family` | yes | ignored (iOS never blocks an unconfigured family) |
+| `blocking` descriptor | yes | unsupported |
+| `metered` | 10+ | unsupported |
+| HTTP proxy, one server | 10+ (`ProxyInfo.buildDirectProxy`) | yes |
+| HTTP proxy, separate HTTP / HTTPS servers, credentials, match domains, simple host names | unsupported | yes |
+| PAC proxy (URL or script) | unsupported (not over a VPN) | yes |
+| `remote_address` | ignored | `tunnelRemoteAddress` |
+| `tunnel_overhead` | unsupported | `tunnelOverheadBytes` |
+| session name | `setSession` | ignored |
+| configure intent | launcher activity, or `IstmoVpnService.configureIntentFactory` | n/a |
+| underlying networks | `setUnderlyingNetworks` (22+), automatic | n/a |
+
+#### Tunnel process (`TunnelClient`, `TunnelHandler`)
+
+| Feature | Android | iOS |
+|---|---|---|
+| packet path | detached `establish()` descriptor | provider `utun` descriptor, else `packetFlow` through a socket pair (`PacketPath`) |
+| `protect_socket` | `VpnService.protect` | no-op (provider sockets bypass the tunnel) |
+| `bind_socket_to_underlay` | 6+ `Network.bindSocket` | `IP_BOUND_IF` / `IPV6_BOUND_IF` |
+| `underlay` stream (with interface name) | non-VPN networks | `NWPathMonitor` without `.other` |
+| `provider_configuration` | saved by `prepare` in app storage | `providerConfiguration` |
+| `always_on` (always-on, lockdown) | 10+ | unsupported |
+| `set_reasserting` | no-op | `reasserting` |
+| `stop(error)` | stops the service | `cancelTunnelWithError` |
+| `send_to_app` → `VpnClient::tunnel_messages` | in-process flow | long-poll provider message |
+| `TunnelHandler::lifecycle` (sleep / wake) | never sent | `sleep` / `wake` |
+| `TunnelHandler::app_message` ← `VpnClient::send_message` | in-process call | `handleAppMessage` |
+| stop reasons | `onRevoke`, requested, failed, system | `NEProviderStopReason` |
+
+#### App process (`VpnClient`)
+
+| Feature | Android | iOS |
+|---|---|---|
+| consent / `prepare` | `VpnService.prepare` dialog | saving the profile (system prompt) |
+| profile: name, server, bundle id | ignored | `NETunnelProviderManager` / protocol |
+| profile: username, password / identity references, `disconnect_on_sleep` | ignored | yes |
+| `ProfileRouting` | ignored | `includeAllNetworks` 14.0, `excludeLocalNetworks` / `enforceRoutes` 14.2, `excludeCellularServices` / `excludeAPNs` 16.4, `excludeDeviceCommunication` 17.4 |
+| on-demand rules (connect, disconnect, ignore, evaluate connection; interface, SSID, DNS domain / server, probe URL) | unsupported (always-on is a system setting) | yes (Ethernet rules macOS only) |
+| `state` cause, `connected_since_ms` | yes | cause 16+ (`fetchLastDisconnectError`), `connectedDate` |
+| `always_on` | 10+, while the tunnel runs | unsupported |
+| `open_settings` | VPN settings screen | unsupported |
+| `remove_profile` | no-op | `removeFromPreferences` |
+
+### Platform notes
+
+**Android**
+
+* `IstmoVpnService` is declared by the feature's manifest
+  (`BIND_VPN_SERVICE`, `android.net.VpnService` action,
+  `SUPPORTS_ALWAYS_ON`, `systemExempted` foreground type). When the person
+  turns on always-on, the system starts it without the app: the runtime
+  starts headless (`IstmoHost.startHeadless`) and the handler gets
+  `StartTrigger::AlwaysOn` with no options.
+* The descriptor from `establish()` is detached and owned by the
+  `TunDevice`; packets are bare IP (`Framing::RawIp`). Calling `open`
+  again builds a new interface; drop the old device after switching.
+* Without an address, route or resolver of a family, Android blocks that
+  family unless `allow_family` lets it through.
+* An ongoing notification is optional: set
+  `IstmoVpnService.notificationFactory` from Kotlin to run in the
+  foreground (`systemExempted` on Android 14+). A refused promotion
+  leaves the tunnel running.
+
+**iOS**
+
+* The packet tunnel extension target is generated; see the extension
+  README.
+* `TunDevice` borrows the provider's `utun` (`Framing::AfPrefixed`) when
+  it finds it. The descriptor is not public API: if a future iOS hides
+  it, `open` falls back to `packetFlow` (owned socket, `Framing::RawIp`).
+  `open_with(config, PacketPath::PacketFlow)` forces the public path.
+
+## OS-run IKEv2 / IPsec (`system-vpn`)
+
+The app hands the OS a profile (server, identities, credentials,
+proposals) and the OS runs the tunnel: no packet path in the app, no
+extension, no `VpnService`. Both this and the packet tunnel can live in
+one app.
+
+| | iOS | Android |
+|---|---|---|
+| Profile | `NEVPNManager.shared()` (personal VPN) | `VpnManager.provisionVpnProfile` (11+) |
+| IKEv2 | `NEVPNProtocolIKEv2` | `Ikev2VpnProfile`: from `IkeTunnelConnectionParams` on 13+, the classic builder on 11–12 |
+| IKEv1 IPsec | `NEVPNProtocolIPSec` | `Unsupported` |
+| Start / stop | `startVPNTunnel` / `stopVPNTunnel` | `startProvisionedVpnProfileSession` (13+; `startProvisionedVpnProfile` on 11–12) / `stopProvisionedVpnProfile` |
+| State | `NEVPNStatusDidChange` | `getProvisionedVpnProfileState` (13+), `VPN_MANAGER_EVENT` (13+); `Unknown` on 11–12 |
+| Last failure | `fetchLastDisconnectError` (16+) | event categories and error codes (13+) |
+| On-demand | `onDemandRules` | `Unsupported` (always-on is a system setting) |
+
+```rust
+use istmo_vpn::system_vpn::{
+    Credentials, Ikev2Auth, Ikev2Config, NetworkOptions, Secret, SystemVpnClient, SystemVpnConsent,
+    SystemVpnProfile,
+};
+
+let ikev2 = Ikev2Config::builder(
+    "vpn.example.com",                  // server
+    "vpn.example.com",                  // remote identity
+    Ikev2Auth::UsernamePassword(Credentials::new("alice", Secret::text(password))),
+)
+.mtu(1400)
+.build()?;                              // ConfigError before anything reaches the OS
+
+let vpn = SystemVpnClient::acquire()?;
+let profile = SystemVpnProfile::new("Example VPN", ikev2.into())
+    .network(NetworkOptions { include_all_networks: true, ..NetworkOptions::default() });
+if vpn.install(profile).await? == SystemVpnConsent::Granted {
+    let session = vpn.start().await?;   // Some(key) on Android 13+
+}
+```
+
+| Option | iOS | Android |
+|---|---|---|
+| remote identity | yes | 13+ (11–12: the server address) |
+| proposals: encryption, integrity | yes | yes |
+| proposals: DH group, lifetime | yes | 13+ (MODP 2048 and Curve25519; ECP groups `Unsupported`) |
+| dead peer detection | yes | 13+ (off: 15+) |
+| PFS, MOBIKE | yes | 13+ (child DH group, `IKE_OPTION_MOBIKE`) |
+| certificate type, EAP-TLS versions, revocation (strict), redirect, internal subnet | yes (Ed25519 13+, RSA-PSS 17+) | ignored |
+| `enable_fallback` | 13+ | ignored |
+| post-quantum PPK | 18+ | `Unsupported` |
+| `include_all_networks`, `exclude_local_networks`, `enforce_routes` | 14.0, 14.2, 14.2 | local networks 13+ |
+| `exclude_cellular_services`, `exclude_apns` / `exclude_device_communication` | 16.4 / 17.4 | ignored |
+| bypassable, metered, internet validation | ignored | yes (validation 13+) |
+
+Credentials: `Secret::Value` is stored by the backend in the iOS keychain
+(the profile only takes persistent references) and passed as is on
+Android. `Identity::Pkcs12` works on both; `Identity::KeychainRef` is iOS
+only, `Identity::AndroidKeyChain` Android only. iOS cannot take a server
+root CA per profile: install it with a configuration profile.
+
+iOS needs the *Personal VPN* capability (`allow-vpn`, added by the
+feature). Android needs `FEATURE_IPSEC_TUNNELS`; the feature's manifest
+declares `IstmoVpnManagerEventService` (not exported: the system starts
+it with `VpnManager` events from its own uid) and no `VpnService`.
+
+## Relays (`relay`)
+
+`NERelayManager` (iOS 17+) routes traffic for chosen domains through
+HTTP/3 or HTTP/2 MASQUE relays. No VPN, no extension. Earlier iOS answers
+`Unsupported`; `last_errors` needs iOS 18. Android has no app API.
+
+```rust
+use istmo_vpn::relay::{RelayClient, RelayConfig, RelayServer};
+
+let config = RelayConfig::builder(
+    "Example relay",
+    RelayServer::http3("https://relay.example.com/")
+        .header("Proxy-Authorization", format!("Bearer {token}")),
+)
+.match_domain("internal.example.com")
+.build()?;
+RelayClient::acquire()?.install(config).await?;
+```
+
+## System DNS (`dns-settings`)
+
+iOS `NEDNSSettingsManager` (14+) installs a DNS-over-HTTPS or DNS-over-TLS
+resolver for the whole device; the person turns it on in Settings
+(`status().enabled` is read only). Android apps cannot set Private DNS
+(`WRITE_SECURE_SETTINGS` is privileged): configuration calls answer
+`Unsupported`, and `private_dns()` reads whether Private DNS is active on
+the default network and its strict-mode host name (9+).
+
+```rust
+use istmo_vpn::dns_settings::{DnsSettingsClient, DnsSettingsConfig, DnsSettingsTransport};
+
+let dns = DnsSettingsClient::acquire()?;
+if dns.capabilities().await?.encrypted_dns {
+    let config = DnsSettingsConfig::builder(
+        "Example DNS",
+        DnsSettingsTransport::Https("https://dns.example.com/dns-query".into()),
+    )
+    .server("192.0.2.53".parse()?)
+    .build()?;
+    dns.install(config).await?;
+} else {
+    let private = dns.private_dns().await?; // Android
+}
+```
+
+## Flow proxies (`app-proxy`, `dns-proxy`)
+
+`NEAppProxyProvider` (per-app VPN) and `NEDNSProxyProvider`: every TCP and
+UDP flow the system gives the provider reaches Rust as a `Flow`, a framed
+`UnixStream` read and written like a socket.
+
+| Provider | iOS | Configured by |
+|---|---|---|
+| App proxy | managed devices only | MDM (`com.apple.vpn.managed.applayer`); the app can only list it |
+| DNS proxy | 11+ supervised; 16+ per-app on managed devices | the app (`install_dns_proxy`) or MDM |
+
+Each provider is an app extension with its own Rust static library;
+`istmo-build` generates the target from `[[app.ios_extension]] point =
+"app-proxy"` / `"dns-proxy"`
+([`templates/ios-flow-proxy`](templates/ios-flow-proxy/README.md)). The
+pump uses the iOS 18 `Network.NWEndpoint` flow API, and the
+`NWHostEndpoint` one before. A DNS proxy reads the system resolvers to
+forward to with `ProxyProviderClient::system_dns`. Android has no such
+providers; use the packet tunnel there.
+

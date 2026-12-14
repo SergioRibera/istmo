@@ -1,0 +1,192 @@
+---
+title: VPN
+description: Packet tunnels, OS-run IKEv2 VPNs, relays, system DNS and flow proxies on Android and iOS, one cargo feature each, so an app only gets the entitlements and services it uses.
+sidebar:
+  order: 15
+---
+
+import PluginTypes from '../../../generated/plugins/vpn-types.mdx';
+
+`istmo-vpn` covers the network extension points of Android and iOS. Each
+OS capability is a cargo feature, and an app gets only the native pieces
+of the features it enables: entitlement values, `AndroidManifest.xml`
+services, permissions, Kotlin / Swift sources and generated iOS
+extension targets.
+
+| Feature | Rust | iOS | Android | Native pieces |
+| ------- | ---- | --- | ------- | ------------- |
+| `tunnel` (default) | crate root | `NEPacketTunnelProvider` | `VpnService` | `packet-tunnel-provider`, `IstmoVpnService`, packet tunnel extension |
+| `system-vpn` | `system_vpn` | `NEVPNManager` (IKEv2, IKEv1) | `VpnManager` + `Ikev2VpnProfile` (11+) | Personal VPN `allow-vpn`, `IstmoVpnManagerEventService` |
+| `relay` | `relay` | `NERelayManager` (17+) | — | `relay` |
+| `dns-settings` | `dns_settings` | `NEDNSSettingsManager` (14+) | Private DNS state (9+) | `dns-settings`, `ACCESS_NETWORK_STATE` |
+| `app-proxy` | `flow_proxy` | `NEAppProxyProvider` | — | `app-proxy-provider`, app proxy extension |
+| `dns-proxy` | `flow_proxy` | `NEDNSProxyProvider` | — | `dns-proxy`, DNS proxy extension |
+
+## Install
+
+```toml
+[dependencies]
+# The packet tunnel (default feature).
+istmo-vpn = "0.1.1-alpha.10"
+
+# Only system-wide encrypted DNS: no VpnService, no packet tunnel entitlement.
+# istmo-vpn = { version = "0.1.1-alpha.10", default-features = false, features = ["dns-settings"] }
+```
+
+Nothing else to configure: the plugin's build script reads its own
+enabled features and hands the app only their entries (see
+[feature-gated native pieces](#feature-gated-native-pieces)).
+
+## Packet tunnel (`tunnel`)
+
+Three contracts, one per process role:
+
+| Contract | Rust | Process | Android | iOS |
+| -------- | ---- | ------- | ------- | --- |
+| `istmo.vpn` | `VpnClient` | app | `VpnService.prepare` | `NETunnelProviderManager` |
+| `istmo.vpn.tunnel` | `TunnelClient` | tunnel | `VpnService.Builder`, `protect` | `setTunnelNetworkSettings`, `utun` / `packetFlow` |
+| `istmo.vpn.handler` | `TunnelHandler` (the app implements it) | tunnel | called by `IstmoVpnService` | called by `IstmoPacketTunnelProvider` |
+
+The tunnel process is the app process on Android (the plugin's
+`IstmoVpnService`, which always-on starts without the app) and a packet
+tunnel extension on iOS, with its own Rust static library.
+
+```rust
+use istmo_vpn::{
+    DnsConfig, StartTrigger, StopReason, TunnelClient, TunnelConfig, TunnelError, TunnelHandler,
+};
+
+#[derive(Default)]
+struct MyTunnel;
+
+impl TunnelHandler for MyTunnel {
+    async fn start(&self, trigger: StartTrigger, options: Vec<u8>) -> Result<(), TunnelError> {
+        let tunnel = TunnelClient::acquire().map_err(TunnelError::from)?;
+        let config = TunnelConfig::builder("acme")
+            .address("100.64.0.7/32".parse()?)
+            .route("100.64.0.0/10".parse()?)
+            .dns(DnsConfig::new(["100.100.100.100".parse()?]))
+            .build()?;
+        let device = tunnel.open(config).await.map_err(|e| TunnelError::Failed(e.to_string()))?;
+        // hand `device` and a protected UDP socket to the data plane
+        Ok(())
+    }
+    // stop, lifecycle, app_message …
+}
+```
+
+The iOS extension target is generated from the app's `istmo.toml`:
+
+```toml
+[[app.ios_extension]]
+point = "packet-tunnel"
+crate = "../tunnel"          # the extension's staticlib crate
+```
+
+Every `VpnService.Builder` and `NEPacketTunnelNetworkSettings` setting
+has a typed home in `TunnelConfig` and `ProfileRouting`; what a platform
+cannot apply answers `Unsupported`. The plugin README has the full
+per-platform tables.
+
+## OS-run IKEv2 / IPsec (`system-vpn`)
+
+The app hands the OS a profile and the OS runs the tunnel: no packet path
+in the app, no extension, no `VpnService`.
+
+```rust
+use istmo_vpn::system_vpn::{
+    Credentials, Ikev2Auth, Ikev2Config, Secret, SystemVpnClient, SystemVpnConsent,
+    SystemVpnProfile,
+};
+
+let ikev2 = Ikev2Config::builder(
+    "vpn.example.com",
+    "vpn.example.com",
+    Ikev2Auth::UsernamePassword(Credentials::new("alice", Secret::text(password))),
+)
+.build()?;
+let vpn = SystemVpnClient::acquire()?;
+if vpn.install(SystemVpnProfile::new("Example VPN", ikev2.into())).await? == SystemVpnConsent::Granted {
+    vpn.start().await?;
+}
+```
+
+| | iOS | Android |
+| --- | --- | ------- |
+| Profile | `NEVPNManager.shared()` | `VpnManager.provisionVpnProfile` (11+) |
+| IKEv2 | `NEVPNProtocolIKEv2` | `IkeTunnelConnectionParams` (13+: remote identity, DH groups, lifetimes, DPD), classic builder on 11–12 |
+| IKEv1 | `NEVPNProtocolIPSec` | `Unsupported` |
+| Post-quantum PPK | 18+ | `Unsupported` |
+| `enforce_routes`, `exclude_cellular_services`, `exclude_apns`, `exclude_device_communication` | 14.2, 16.4, 16.4, 17.4 | ignored |
+| Events | `NEVPNStatusDidChange` | `VPN_MANAGER_EVENT` (13+) to an unexported service |
+
+## Relays (`relay`)
+
+`NERelayManager` (iOS 17+) sends traffic for chosen domains through HTTP/3
+or HTTP/2 MASQUE relays, without a VPN or an extension.
+
+```rust
+use istmo_vpn::relay::{RelayClient, RelayConfig, RelayServer};
+
+let config = RelayConfig::builder("Example relay", RelayServer::http3("https://relay.example.com/"))
+    .match_domain("internal.example.com")
+    .build()?;
+RelayClient::acquire()?.install(config).await?;
+```
+
+## System DNS (`dns-settings`)
+
+iOS `NEDNSSettingsManager` installs a DNS-over-HTTPS or DNS-over-TLS
+resolver for the whole device; the person enables it in Settings. Android
+apps cannot set Private DNS, so `install` answers `Unsupported` there and
+`private_dns()` reports whether Private DNS is active on the default
+network and its strict-mode host name (Android 9+).
+
+## Flow proxies (`app-proxy`, `dns-proxy`)
+
+`NEAppProxyProvider` and `NEDNSProxyProvider` hand every TCP and UDP flow
+to Rust as a framed socket (`Flow`). Both run in their own extension,
+generated like the packet tunnel:
+
+```toml
+[[app.ios_extension]]
+point = "dns-proxy"          # or "app-proxy"
+crate = "../dns-proxy"
+```
+
+App proxies are managed-device only (MDM per-app VPN); DNS proxies need a
+supervised device, or iOS 16+ per-app on a managed one. A DNS proxy reads
+the resolvers to forward to with `ProxyProviderClient::system_dns`.
+
+## On-demand rules
+
+`OnDemand` / `OnDemandRule` are shared: the packet tunnel profile, the
+personal VPN, relays and DNS settings all take the same rules (connect,
+disconnect, ignore, evaluate connection; interface, SSID, DNS domain and
+server, probe URL). Android answers `Unsupported`: always-on is a system
+setting there.
+
+## Feature-gated native pieces
+
+The plugin's `istmo.toml` marks each entry with the cargo features that
+hand it over, and keeps each feature's native files apart:
+
+```toml
+[[plugin]]
+id = "istmo.vpn.dns_settings"
+client_type = "::istmo_vpn::dns_settings::DnsSettingsClient"
+features = ["dns-settings"]
+```
+
+```text
+native/features/<feature>/android/   Kotlin, AndroidManifest.xml, res/
+native/features/<feature>/ios/       Swift, App.entitlements.fragment, Info.plist.fragment
+```
+
+Its build script reads `CARGO_FEATURE_*` and hands the app only the
+enabled entries and directories. Any plugin can do the same; see the
+[`istmo.toml` reference](/istmo/build-scripts/istmo-toml-reference/).
+
+## Wire types
+
+<PluginTypes />
