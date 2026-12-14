@@ -1061,6 +1061,42 @@ fn coordinator_service() -> DesktopServiceContract {
     c
 }
 
+/// The services file of an app shipping the coordinator and the indexer:
+/// the format nix-bundle-app imports.
+#[test]
+fn desktop_services_json_matches_golden() {
+    let services = istmo_build::desktop::DesktopServices::from(vec![
+        coordinator_service(),
+        system_daemon_service(),
+    ]);
+    assert_matches(
+        "desktop_services",
+        "json",
+        &services.to_json().expect("valid services"),
+    );
+}
+
+#[test]
+fn emit_writes_the_desktop_services_file() {
+    let root = std::env::temp_dir().join(format!("istmo-desktop-services-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    istmo_build::emit_app_with(istmo_build::AppOpts {
+        root: Some(root.clone()),
+        android: Some(false),
+        ios: Some(false),
+        desktop_services: vec![coordinator_service(), system_daemon_service()],
+        ..istmo_build::AppOpts::default()
+    });
+    let written = fs::read_to_string(root.join(istmo_build::desktop::DESKTOP_SERVICES_FILE))
+        .expect("services file");
+    assert_eq!(
+        written,
+        fs::read_to_string(golden_dir().join("desktop_services.json.expected")).unwrap()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn coordinator_contract_is_valid() {
     assert_eq!(coordinator_service().validate(), Ok(()));

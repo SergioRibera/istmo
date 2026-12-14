@@ -23,7 +23,7 @@ pub enum ProcessType {
 }
 
 impl ProcessType {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Background => "Background",
             Self::Standard => "Standard",

@@ -102,6 +102,11 @@ pub struct AppOpts {
     /// service shims. Defaults to `CARGO_PKG_NAME` with hyphens folded
     /// to underscores — matches the Rust cdylib naming convention.
     pub lib_name: Option<String>,
+    /// The app's desktop services. When not empty, every run writes them
+    /// to [`DESKTOP_SERVICES_FILE`](crate::desktop::DESKTOP_SERVICES_FILE)
+    /// in the crate root, for installers that register them (commit the
+    /// file).
+    pub desktop_services: Vec<crate::DesktopServiceContract>,
 }
 
 pub fn emit_app() {
@@ -140,6 +145,7 @@ pub(crate) fn emit_app_from(opts: &AppOpts, root: &Path, toml: &IstmoToml) {
     // Every crate gets the env, plugin crates included: a crate that
     // calls `runtime!` without the env would wire nothing automatically.
     let wiring = crate::emit::emit_wiring_for(&dep_manifests, pass.app_manifest);
+    emit_desktop_services(&opts.desktop_services, &pass.root);
     // Plugin crates run `emit()` too: only apps (a native project, a
     // binary to ship, or a wasm32 `cdylib` a web bundler loads) get the
     // desktop icon, runtime env and assets.
@@ -208,6 +214,24 @@ pub(crate) fn emit_app_from(opts: &AppOpts, root: &Path, toml: &IstmoToml) {
             .map(|dir| (pass.ios_root.as_path(), dir)),
     )
     .report();
+}
+
+/// Write the app's desktop services file, when it declares services.
+///
+/// # Panics
+///
+/// When a contract is invalid or the file cannot be written.
+fn emit_desktop_services(services: &[crate::DesktopServiceContract], root: &Path) {
+    if services.is_empty() {
+        return;
+    }
+    let path = root.join(crate::desktop::DESKTOP_SERVICES_FILE);
+    if let Err(err) = crate::desktop::DesktopServices::from(services.to_vec()).write(&path) {
+        let cause = std::error::Error::source(&err)
+            .map(|source| format!(": {source}"))
+            .unwrap_or_default();
+        panic!("istmo-build: {err}{cause}");
+    }
 }
 
 /// Everything one app-side run resolves up front, shared by its steps.

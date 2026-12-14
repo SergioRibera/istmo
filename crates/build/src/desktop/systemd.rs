@@ -189,7 +189,7 @@ impl DeviceAccess {
         mknod: false,
     };
 
-    fn letters(self) -> String {
+    pub(super) fn letters(self) -> String {
         [(self.read, 'r'), (self.write, 'w'), (self.mknod, 'm')]
             .into_iter()
             .filter_map(|(on, letter)| on.then_some(letter))

@@ -5,14 +5,22 @@
 //! The renderers are plain functions returning text; packaging (a `.deb`,
 //! a `.pkg`, an installer) ships and registers the files.
 //! [`DesktopServiceContract::validate`] reports values a service manager
-//! would misread; call it before writing the files.
+//! would misread; call it before writing the files. [`DesktopServices`]
+//! writes the contracts as versioned JSON for installers that register
+//! the services themselves (nix-bundle-app).
 
 use std::fmt::{self, Write as _};
 use std::time::Duration;
 
+mod json;
 pub mod launchd;
 pub mod systemd;
 pub mod windows;
+
+pub use json::{
+    DESKTOP_SERVICES_FILE, DESKTOP_SERVICES_FORMAT, DESKTOP_SERVICES_VERSION, DesktopServices,
+    DesktopServicesError,
+};
 
 pub use launchd::{LaunchdOptions, ProcessType};
 pub use systemd::{
