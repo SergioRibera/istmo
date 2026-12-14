@@ -1,4 +1,5 @@
 //! The drop queue, cleanup of the copies, and the desktop backend.
+#![cfg(not(any(target_os = "android", target_os = "ios")))]
 
 use std::sync::Arc;
 

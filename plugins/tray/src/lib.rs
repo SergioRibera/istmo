@@ -70,10 +70,10 @@
 )]
 mod desktop;
 #[cfg_attr(
-    target_arch = "wasm32",
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
     allow(
         dead_code,
-        reason = "the favicon backend uses only the icon half of the engine"
+        reason = "the favicon backend uses only the icon half of the engine; targets without a tray use none of it"
     )
 )]
 #[expect(
@@ -84,6 +84,10 @@ mod engine;
 mod event;
 mod icon;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
+    allow(dead_code, reason = "only the desktop backends rasterise icons")
+)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "`pub(crate)` marks crate-internal items; plain `pub` in private modules trips `unreachable_pub`"
@@ -91,6 +95,19 @@ mod icon;
 mod image;
 pub mod menu;
 #[cfg(feature = "istmo")]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_arch = "wasm32"
+    )),
+    allow(
+        dead_code,
+        unused_macros,
+        reason = "the plugin's host adapter only runs where a tray backend exists"
+    )
+)]
 pub mod plugin;
 mod tray;
 mod types;
