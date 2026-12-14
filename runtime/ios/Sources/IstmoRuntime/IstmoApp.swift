@@ -6,6 +6,9 @@ import Foundation
 /// (`Plugins/IstmoMain.swift`) for crates with a `#[istmo::mobile_app]`
 /// entry point, so the app's `main.swift` is the single line
 /// `IstmoApp.run()`.
+@available(iOSApplicationExtension, unavailable)
+@available(tvOSApplicationExtension, unavailable)
+@available(visionOSApplicationExtension, unavailable)
 public enum IstmoApp {
     /// Held so the observer tokens outlive `run()`; the process exits
     /// before anything would read it back.
