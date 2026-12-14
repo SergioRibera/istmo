@@ -40,6 +40,7 @@ members = [
     "plugins/system-vpn",
     "plugins/relay",
     "plugins/dns-settings",
+    "plugins/flow-proxy",
     "examples/camera-demo",
     "examples/data-store-demo",
     "examples/live-activity-demo",
