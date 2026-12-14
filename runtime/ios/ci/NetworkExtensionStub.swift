@@ -13,14 +13,25 @@ public enum NEProviderStopReason: Int, Sendable {
     case connectionFailed, sleep, appUpdate, internalError
 }
 
-open class NEProvider: NSObject {}
+open class NEProvider: NSObject {
+    open func sleep(completionHandler: @escaping () -> Void) {}
+    open func wake() {}
+}
 
 open class NETunnelProvider: NEProvider {
     open var reasserting: Bool = false
+    open var protocolConfiguration: NEVPNProtocol { NEVPNProtocol() }
     open func setTunnelNetworkSettings(_ settings: NETunnelNetworkSettings?) async throws {}
+    open func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {}
+}
+
+open class NEPacketTunnelFlow: NSObject {
+    open func readPackets(completionHandler: @escaping ([Data], [NSNumber]) -> Void) {}
+    open func writePackets(_ packets: [Data], withProtocols protocols: [NSNumber]) -> Bool { true }
 }
 
 open class NEPacketTunnelProvider: NETunnelProvider {
+    open var packetFlow: NEPacketTunnelFlow { NEPacketTunnelFlow() }
     open func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {}
     open func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {}
     open func cancelTunnelWithError(_ error: Error?) {}
@@ -29,11 +40,13 @@ open class NEPacketTunnelProvider: NETunnelProvider {
 open class NETunnelNetworkSettings: NSObject {
     public init(tunnelRemoteAddress address: String) {}
     open var dnsSettings: NEDNSSettings?
+    open var proxySettings: NEProxySettings?
 }
 
 open class NEPacketTunnelNetworkSettings: NETunnelNetworkSettings {
     open var ipv4Settings: NEIPv4Settings?
     open var ipv6Settings: NEIPv6Settings?
+    open var tunnelOverheadBytes: NSNumber?
     open var mtu: NSNumber?
 }
 
@@ -63,6 +76,36 @@ open class NEDNSSettings: NSObject {
     public init(servers: [String]) {}
     open var searchDomains: [String]?
     open var matchDomains: [String]?
+    open var matchDomainsNoSearch: Bool = false
+}
+
+open class NEDNSOverHTTPSSettings: NEDNSSettings {
+    open var serverURL: URL?
+}
+
+open class NEDNSOverTLSSettings: NEDNSSettings {
+    open var serverName: String?
+}
+
+open class NEProxyServer: NSObject {
+    public init(address: String, port: Int) {}
+    open var authenticationRequired: Bool = false
+    open var username: String?
+    open var password: String?
+}
+
+open class NEProxySettings: NSObject {
+    public override init() {}
+    open var autoProxyConfigurationEnabled: Bool = false
+    open var proxyAutoConfigurationURL: URL?
+    open var proxyAutoConfigurationJavaScript: String?
+    open var httpEnabled: Bool = false
+    open var httpServer: NEProxyServer?
+    open var httpsEnabled: Bool = false
+    open var httpsServer: NEProxyServer?
+    open var excludeSimpleHostnames: Bool = false
+    open var exceptionList: [String]?
+    open var matchDomains: [String]?
 }
 
 // MARK: - Configuration (app process)
@@ -86,17 +129,33 @@ public extension Notification.Name {
 
 open class NEVPNConnection: NSObject {
     open var status: NEVPNStatus { .invalid }
+    open var connectedDate: Date? { nil }
     open func startVPNTunnel(options: [String: NSObject]?) throws {}
     open func stopVPNTunnel() {}
     open func fetchLastDisconnectError() async throws {}
 }
 
+open class NETunnelProviderSession: NEVPNConnection {
+    open func sendProviderMessage(_ messageData: Data, responseHandler: ((Data?) -> Void)?) throws {}
+}
+
 open class NEVPNProtocol: NSObject {
     open var serverAddress: String?
+    open var username: String?
+    open var passwordReference: Data?
+    open var identityReference: Data?
+    open var disconnectOnSleep: Bool = false
+    open var includeAllNetworks: Bool = false
+    open var excludeLocalNetworks: Bool = true
+    open var enforceRoutes: Bool = false
+    open var excludeCellularServices: Bool = true
+    open var excludeAPNs: Bool = true
+    open var excludeDeviceCommunication: Bool = true
 }
 
 open class NETunnelProviderProtocol: NEVPNProtocol {
     open var providerBundleIdentifier: String?
+    open var providerConfiguration: [String: Any]?
 }
 
 public enum NEOnDemandRuleInterfaceType: Int, Sendable {
@@ -104,14 +163,31 @@ public enum NEOnDemandRuleInterfaceType: Int, Sendable {
 }
 
 open class NEOnDemandRule: NSObject {
+    public override init() {}
     open var interfaceTypeMatch: NEOnDemandRuleInterfaceType = .any
     open var ssidMatch: [String]?
     open var dnsSearchDomainMatch: [String]?
+    open var dnsServerAddressMatch: [String]?
+    open var probeURL: URL?
 }
 
 open class NEOnDemandRuleConnect: NEOnDemandRule {}
 open class NEOnDemandRuleDisconnect: NEOnDemandRule {}
 open class NEOnDemandRuleIgnore: NEOnDemandRule {}
+
+open class NEOnDemandRuleEvaluateConnection: NEOnDemandRule {
+    open var connectionRules: [NEEvaluateConnectionRule]?
+}
+
+public enum NEEvaluateConnectionRuleAction: Int, Sendable {
+    case connectIfNeeded = 1, neverConnect
+}
+
+open class NEEvaluateConnectionRule: NSObject {
+    public init(matchDomains domains: [String], andAction action: NEEvaluateConnectionRuleAction) {}
+    open var useDNSServers: [String]?
+    open var probeURL: URL?
+}
 
 open class NEVPNManager: NSObject {
     open var protocolConfiguration: NEVPNProtocol?

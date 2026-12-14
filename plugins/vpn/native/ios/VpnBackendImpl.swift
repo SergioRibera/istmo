@@ -18,7 +18,31 @@ public final class VpnBackendImpl: VpnBackend {
     public init() {}
 
     public func capabilities() async throws -> Vpn.VpnCapabilities {
-        Vpn.VpnCapabilities(onDemand: true, alwaysOnSettings: false, excludedRoutes: true, splitDns: true)
+        var enforceRoutes = false
+        var excludeCellular = false
+        var excludeDevices = false
+        var disconnectCause = false
+        if #available(iOS 14.2, macOS 11.0, *) { enforceRoutes = true }
+        if #available(iOS 16.4, macOS 13.3, *) { excludeCellular = true }
+        if #available(iOS 17.4, macOS 14.4, *) { excludeDevices = true }
+        if #available(iOS 16.0, macOS 13.0, *) { disconnectCause = true }
+        return Vpn.VpnCapabilities(
+            onDemand: true,
+            alwaysOnSettings: false,
+            alwaysOnState: false,
+            excludedRoutes: true,
+            splitDns: true,
+            encryptedDns: true,
+            perApp: false,
+            httpProxy: true,
+            pacProxy: true,
+            metered: false,
+            includeAllNetworks: true,
+            enforceRoutes: enforceRoutes,
+            excludeCellularServices: excludeCellular,
+            excludeDeviceCommunication: excludeDevices,
+            disconnectCause: disconnectCause
+        )
     }
 
     public func consent() async throws -> Vpn.Consent {
@@ -32,6 +56,14 @@ public final class VpnBackendImpl: VpnBackend {
         let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
         proto.providerBundleIdentifier = bundleId
         proto.serverAddress = profile.server
+        proto.providerConfiguration = [
+            IstmoTunnelHandler.providerConfigurationKey: NSData(data: profile.providerConfiguration),
+        ]
+        proto.username = profile.username
+        proto.passwordReference = profile.passwordReference
+        proto.identityReference = profile.identityReference
+        proto.disconnectOnSleep = profile.disconnectOnSleep
+        try Self.apply(profile.routing, to: proto)
         manager.protocolConfiguration = proto
         manager.localizedDescription = profile.name
         manager.isEnabled = true
@@ -66,18 +98,23 @@ public final class VpnBackendImpl: VpnBackend {
 
     public func state() async throws -> Vpn.VpnState {
         guard let manager = try await manager() else {
-            return Vpn.VpnState(status: .invalid, cause: nil)
+            return Vpn.VpnState(status: .invalid, cause: nil, connectedSinceMs: nil)
         }
-        let status = Self.status(manager.connection.status)
+        let connection = manager.connection
+        let status = Self.status(connection.status)
         var cause: Vpn.DisconnectCause?
         if status == .disconnected, #available(iOS 16.0, macOS 13.0, *) {
             do {
-                try await manager.connection.fetchLastDisconnectError()
+                try await connection.fetchLastDisconnectError()
             } catch {
                 cause = .failed(error.localizedDescription)
             }
         }
-        return Vpn.VpnState(status: status, cause: cause)
+        var connectedSince: UInt64?
+        if status == .connected || status == .reasserting, let date = connection.connectedDate {
+            connectedSince = UInt64(max(0, date.timeIntervalSince1970 * 1000))
+        }
+        return Vpn.VpnState(status: status, cause: cause, connectedSinceMs: connectedSince)
     }
 
     public func states() -> AsyncThrowingStream<Vpn.VpnState, Error> {
@@ -118,6 +155,72 @@ public final class VpnBackendImpl: VpnBackend {
 
     public func open_settings() async throws {
         throw Vpn.VpnError.unsupported("iOS has no public link to the VPN settings")
+    }
+
+    public func always_on() async throws -> Vpn.AlwaysOn {
+        throw Vpn.VpnError.unsupported("always-on is an Android setting; iOS uses on-demand rules")
+    }
+
+    public func send_message(message: Data) async throws -> Data {
+        let session = try await runningSession()
+        let frame = IstmoProviderMessage.frame(IstmoProviderMessage.call, message)
+        guard let reply = try await Self.send(session, frame),
+              let (kind, body) = IstmoProviderMessage.split(reply)
+        else {
+            throw Vpn.VpnError.notRunning
+        }
+        guard kind == IstmoProviderMessage.ok else {
+            throw Vpn.VpnError.platform(String(data: body, encoding: .utf8) ?? "the tunnel handler failed")
+        }
+        return body
+    }
+
+    /// Keeps one `poll` pending while the tunnel runs; the provider
+    /// answers it with the next message or, after a while, nothing.
+    public func tunnel_messages() -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task { [weak self] in
+                let poll = IstmoProviderMessage.frame(IstmoProviderMessage.poll, Data())
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    guard let session = try? await self.runningSession(),
+                          let reply = try? await Self.send(session, poll)
+                    else {
+                        // Not running, or the provider went away: look again later.
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
+                    if let (kind, body) = IstmoProviderMessage.split(reply), kind == IstmoProviderMessage.ok {
+                        continuation.yield(body)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func runningSession() async throws -> NETunnelProviderSession {
+        guard let manager = try await manager() else { throw Vpn.VpnError.notConfigured }
+        switch manager.connection.status {
+        case .connected, .reasserting:
+            break
+        default:
+            throw Vpn.VpnError.notRunning
+        }
+        guard let session = manager.connection as? NETunnelProviderSession else {
+            throw Vpn.VpnError.platform("the VPN connection is not a tunnel provider session")
+        }
+        return session
+    }
+
+    private static func send(_ session: NETunnelProviderSession, _ frame: Data) async throws -> Data? {
+        try await withCheckedThrowingContinuation { continuation in
+            do {
+                try session.sendProviderMessage(frame) { continuation.resume(returning: $0) }
+            } catch {
+                continuation.resume(throwing: Vpn.VpnError.platform(error.localizedDescription))
+            }
+        }
     }
 
     // MARK: - Manager
@@ -186,12 +289,44 @@ public final class VpnBackendImpl: VpnBackend {
         }
     }
 
+    /// `NEVPNProtocol` routing switches, each behind the iOS release that
+    /// added it.
+    static func apply(_ routing: Vpn.ProfileRouting, to proto: NEVPNProtocol) throws {
+        if let include = routing.includeAllNetworks {
+            proto.includeAllNetworks = include
+        }
+        if routing.excludeLocalNetworks != nil || routing.enforceRoutes != nil {
+            guard #available(iOS 14.2, macOS 11.0, *) else {
+                throw Vpn.VpnError.unsupported("excludeLocalNetworks / enforceRoutes need iOS 14.2")
+            }
+            if let exclude = routing.excludeLocalNetworks { proto.excludeLocalNetworks = exclude }
+            if let enforce = routing.enforceRoutes { proto.enforceRoutes = enforce }
+        }
+        if routing.excludeCellularServices != nil || routing.excludeApns != nil {
+            guard #available(iOS 16.4, macOS 13.3, *) else {
+                throw Vpn.VpnError.unsupported("excludeCellularServices / excludeAPNs need iOS 16.4")
+            }
+            if let exclude = routing.excludeCellularServices { proto.excludeCellularServices = exclude }
+            if let exclude = routing.excludeApns { proto.excludeAPNs = exclude }
+        }
+        if let exclude = routing.excludeDeviceCommunication {
+            guard #available(iOS 17.4, macOS 14.4, *) else {
+                throw Vpn.VpnError.unsupported("excludeDeviceCommunication needs iOS 17.4")
+            }
+            proto.excludeDeviceCommunication = exclude
+        }
+    }
+
     static func rule(_ rule: Vpn.OnDemandRule) throws -> NEOnDemandRule {
         let made: NEOnDemandRule
         switch rule.action {
         case .connect: made = NEOnDemandRuleConnect()
         case .disconnect: made = NEOnDemandRuleDisconnect()
         case .ignore: made = NEOnDemandRuleIgnore()
+        case .evaluateConnection(let rules):
+            let evaluate = NEOnDemandRuleEvaluateConnection()
+            evaluate.connectionRules = try rules.map(Self.connectionRule)
+            made = evaluate
         }
         switch rule.interface {
         case .any: made.interfaceTypeMatch = .any
@@ -211,6 +346,27 @@ public final class VpnBackendImpl: VpnBackend {
         }
         made.ssidMatch = rule.ssids.isEmpty ? nil : rule.ssids
         made.dnsSearchDomainMatch = rule.dnsDomains.isEmpty ? nil : rule.dnsDomains
+        made.dnsServerAddressMatch = rule.dnsServers.isEmpty ? nil : rule.dnsServers
+        made.probeURL = try rule.probeUrl.map(Self.url)
         return made
+    }
+
+    static func connectionRule(_ rule: Vpn.EvaluateConnectionRule) throws -> NEEvaluateConnectionRule {
+        let action: NEEvaluateConnectionRuleAction
+        switch rule.action {
+        case .connectIfNeeded: action = .connectIfNeeded
+        case .neverConnect: action = .neverConnect
+        }
+        let made = NEEvaluateConnectionRule(matchDomains: rule.domains, andAction: action)
+        made.useDNSServers = rule.dnsServers.isEmpty ? nil : rule.dnsServers
+        made.probeURL = try rule.probeUrl.map(Self.url)
+        return made
+    }
+
+    private static func url(_ text: String) throws -> URL {
+        guard let url = URL(string: text) else {
+            throw Vpn.VpnError.platform("not a URL: \(text)")
+        }
+        return url
     }
 }

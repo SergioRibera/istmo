@@ -120,6 +120,7 @@ open class NSNumber: NSValue {
     public override init() {}
     public convenience init(value: UInt8) { self.init() }
     public convenience init(value: UInt16) { self.init() }
+    public convenience init(value: Int32) { self.init() }
     public var intValue: Int { 0 }
     public var uint32Value: UInt32 { 0 }
     public var doubleValue: Double { 0 }

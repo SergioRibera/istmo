@@ -7,12 +7,16 @@ public struct NWInterface: Sendable {
     public enum InterfaceType: Sendable {
         case other, wifi, cellular, wiredEthernet, loopback
     }
+    public let type: InterfaceType
+    public let name: String
+    public let index: Int
 }
 
 public struct NWPath: Sendable {
     public enum Status: Sendable { case satisfied, unsatisfied, requiresConnection }
     public let status: Status
     public let isExpensive: Bool
+    public let availableInterfaces: [NWInterface]
     public func usesInterfaceType(_ type: NWInterface.InterfaceType) -> Bool { false }
 }
 
