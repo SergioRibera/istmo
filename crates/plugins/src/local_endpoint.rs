@@ -54,6 +54,13 @@
 //! reach an endpoint; nothing here authenticates processes of the same
 //! user, which can reach each other's endpoints by design.
 //!
+//! Besides request/reply, a server pushes events to the processes that
+//! subscribed ([`LocalEndpoint::subscribe`], [`LocalServer::publisher`]).
+//! Every request and subscription also has an async form that works on
+//! any executor. Servers bound every read and write with a deadline,
+//! cap connections per user and in total, and drop a subscriber that
+//! falls behind instead of waiting for it.
+//!
 //! [`SystemEndpoint`] is the machine-wide counterpart for a privileged
 //! service and the per-user processes it serves: one well-known name, an
 //! [`AccessPolicy`] that shapes the OS permissions and is checked against

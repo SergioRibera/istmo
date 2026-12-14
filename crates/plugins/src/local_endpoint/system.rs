@@ -22,7 +22,7 @@ use super::{
 ///
 /// - **Linux / macOS** — the Unix socket `<directory>/<name>.sock`
 ///   (`/run` on Linux, `/var/run/istmo` on macOS; see
-///   [`Self::with_directory`]), guarded by an `flock`ed
+///   `with_directory`, Unix only), guarded by an `flock`ed
 ///   `<name>.lock` next to it. The socket's mode and group follow the
 ///   [`AccessPolicy`]: `0666` for any user, `0660` and the policy's
 ///   group, `0600` for the server's user or administrators only.
