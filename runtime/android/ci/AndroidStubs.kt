@@ -17,6 +17,7 @@ open class Context {
     open fun startService(service: Intent): ComponentName? = null
     open fun startForegroundService(service: Intent): ComponentName? = null
     open fun stopService(service: Intent): Boolean = false
+    open fun startActivity(intent: Intent) {}
 
     companion object {
         const val MODE_PRIVATE: Int = 0
@@ -24,6 +25,7 @@ open class Context {
         const val WINDOW_SERVICE: String = "window"
         const val MEDIA_PROJECTION_SERVICE: String = "media_projection"
         const val NOTIFICATION_SERVICE: String = "notification"
+        const val CONNECTIVITY_SERVICE: String = "connectivity"
     }
 }
 
@@ -34,11 +36,23 @@ open class Intent() {
 
     constructor(context: Context, cls: Class<*>) : this()
 
+    constructor(action: String?) : this() {
+        intentAction = action
+    }
+
+    fun addFlags(flags: Int): Intent = this
+    fun putExtra(name: String, value: ByteArray?): Intent = this
+    fun getByteArrayExtra(name: String): ByteArray? = null
+
     val action: String? get() = intentAction
 
     fun setAction(action: String?): Intent {
         intentAction = action
         return this
+    }
+
+    companion object {
+        const val FLAG_ACTIVITY_NEW_TASK: Int = 268435456
     }
 }
 

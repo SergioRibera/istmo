@@ -9,12 +9,15 @@ open class Service : android.content.Context() {
     open fun onDestroy() {}
     fun startForeground(id: Int, notification: Notification) {}
     fun startForeground(id: Int, notification: Notification, foregroundServiceType: Int) {}
+    fun stopForeground(notificationBehavior: Int) {}
+    fun stopForeground(removeNotification: Boolean) {}
     fun stopSelf() {}
     fun stopSelf(startId: Int) {}
 
     companion object {
         const val START_STICKY: Int = 1
         const val START_NOT_STICKY: Int = 2
+        const val STOP_FOREGROUND_REMOVE: Int = 1
     }
 }
 

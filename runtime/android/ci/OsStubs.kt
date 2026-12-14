@@ -6,6 +6,13 @@ object Build {
     object VERSION {
         const val SDK_INT: Int = 36
     }
+
+    object VERSION_CODES {
+        const val LOLLIPOP_MR1: Int = 22
+        const val N: Int = 24
+        const val TIRAMISU: Int = 33
+        const val UPSIDE_DOWN_CAKE: Int = 34
+    }
 }
 
 interface IBinder

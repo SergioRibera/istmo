@@ -8,17 +8,18 @@
 # without a device or an SDK. The Swift side also carries every other
 # plugin's generated Swift, as one app enabling them all would.
 #
-# usage: scripts/check-plugin-native.sh <plugin dir name> <kotlin package> <golden prefix>
+# usage: scripts/check-plugin-native.sh <plugin dir name> <kotlin package> <golden prefix> [<kotlin package> <golden prefix>]...
 #   e.g. scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
+#   A crate with several contracts passes one package / prefix pair each.
 #   KOTLINC / SWIFTC   compiler commands (default `kotlinc` / `swiftc`)
 #   KOTLIN_CLASSPATH   at least kotlinx-coroutines-core-jvm
 #   SKIP_KOTLIN / SKIP_SWIFT  set to skip one side
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+plugin_name=$1
 plugin=$root/plugins/$1
-package=$2
-prefix=$3
+shift
 golden=$plugin/tests/golden
 shared=$root/crates/media/tests/golden
 work=$(mktemp -d)
@@ -30,13 +31,18 @@ if [ -z "${SKIP_KOTLIN:-}" ]; then
     mkdir "$work/kt"
     # The files as an app receives them (`tests/golden/app_*`): package
     # line and the imports `istmo-build` writes, each shared type by name.
-    for part in types codecs host; do
-        app="$golden/app_${prefix}_$part.kt.expected"
-        if [ "$(head -n 1 "$app")" != "package $package" ]; then
-            echo "$app is not in package $package" >&2
-            exit 1
-        fi
-        cp "$app" "$work/kt/${prefix}_$part.kt"
+    while [ $# -ge 2 ]; do
+        package=$1
+        prefix=$2
+        shift 2
+        for part in types codecs host; do
+            app="$golden/app_${prefix}_$part.kt.expected"
+            if [ "$(head -n 1 "$app")" != "package $package" ]; then
+                echo "$app is not in package $package" >&2
+                exit 1
+            fi
+            cp "$app" "$work/kt/${prefix}_$part.kt"
+        done
     done
     # The shared media types, generated once per app in their package.
     { echo "package dev.istmo.media"; echo; cat "$shared/istmo_media_types.kt.expected"; } \
@@ -47,7 +53,7 @@ if [ -z "${SKIP_KOTLIN:-}" ]; then
     if [ -d "$plugin/tests/kotlin-stubs" ]; then
         stubs=$(find "$plugin/tests/kotlin-stubs" -name '*.kt' | sort)
     fi
-    echo "compiling $1 native/android against its generated Kotlin"
+    echo "compiling $plugin_name native/android against its generated Kotlin"
     # shellcheck disable=SC2086 # KOTLINC may carry its own arguments.
     ${KOTLINC:-kotlinc} -Werror ${KOTLIN_CLASSPATH:+-classpath "$KOTLIN_CLASSPATH"} -d "$work/kt-out" \
         "$runtime/Bincode.kt" "$runtime/PluginHandler.kt" "$runtime/IstmoFrameSender.kt" \
@@ -89,8 +95,8 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
         done
     done
     cp "$shared/istmo_media_types.swift.expected" "$work/swift/istmo_media_types.swift"
-    echo "type-checking $1 native/ios against the generated Swift of every plugin"
+    echo "type-checking $plugin_name native/ios against the generated Swift of every plugin"
     "$swiftc" -typecheck -warnings-as-errors -I "$work" -I "$ffi" -module-name App \
         "$work/swift"/*.swift "$plugin"/native/ios/*.swift
 fi
-echo "$1 native backends compile against the generated code"
+echo "$plugin_name native backends compile against the generated code"
