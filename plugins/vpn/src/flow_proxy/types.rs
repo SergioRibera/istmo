@@ -69,6 +69,23 @@ pub struct FlowInfo {
     pub source_app: Option<String>,
 }
 
+/// One resolver configuration of the system, as a DNS proxy sees it
+/// (`NEDNSProxyProvider.systemDNSSettings`, iOS 11+): where to forward the
+/// queries the proxy does not answer itself.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SystemDns {
+    /// Resolver addresses (`servers`).
+    pub servers: Vec<String>,
+    /// `searchDomains`.
+    pub search_domains: Vec<String>,
+    /// Domains these resolvers are limited to (`matchDomains`); empty for
+    /// the default resolvers.
+    pub match_domains: Vec<String>,
+    /// `domainName`.
+    pub domain_name: Option<String>,
+}
+
 /// The DNS proxy configuration the app installs
 /// (`NEDNSProxyManager.shared()`).
 #[message(crate = "::istmo_core")]

@@ -112,6 +112,20 @@ extension ProxyProvider {
         }
     }
 
+    public struct SystemDns: Sendable {
+        public let servers: [String]
+        public let searchDomains: [String]
+        public let matchDomains: [String]
+        public let domainName: String?
+
+        public init(servers: [String], searchDomains: [String], matchDomains: [String], domainName: String?) {
+            self.servers = servers
+            self.searchDomains = searchDomains
+            self.matchDomains = matchDomains
+            self.domainName = domainName
+        }
+    }
+
     public struct DnsProxyProfile: Sendable {
         public let name: String
         public let providerBundleId: String?

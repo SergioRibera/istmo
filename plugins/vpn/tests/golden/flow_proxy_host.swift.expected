@@ -55,6 +55,8 @@ public protocol FlowProxyCodecs {
     func writeProxyStatus(_ out: inout Data, _ value: FlowProxy.ProxyStatus)
     func readStopReason(_ c: inout Bincode.Cursor) throws -> FlowProxy.StopReason
     func writeStopReason(_ out: inout Data, _ value: FlowProxy.StopReason)
+    func readSystemDns(_ c: inout Bincode.Cursor) throws -> FlowProxy.SystemDns
+    func writeSystemDns(_ out: inout Data, _ value: FlowProxy.SystemDns)
 }
 
 /// Decodes wire calls, invokes `FlowProxyBackend`, encodes the response.

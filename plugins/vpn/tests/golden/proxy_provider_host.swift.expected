@@ -10,6 +10,8 @@ import IstmoRuntime
 public protocol ProxyProviderBackend: AnyObject {
     /// Throw `ProxyProvider.ProxyError` to surface a typed domain error.
     func stop(error: String?) async throws -> Void
+    /// Throw `ProxyProvider.ProxyError` to surface a typed domain error.
+    func system_dns() async throws -> [ProxyProvider.SystemDns]
 }
 
 /// Reader / writer per `Named` type referenced by the `ProxyProvider` contract.
@@ -48,6 +50,8 @@ public protocol ProxyProviderCodecs {
     func writeProxyStatus(_ out: inout Data, _ value: ProxyProvider.ProxyStatus)
     func readStopReason(_ c: inout Bincode.Cursor) throws -> ProxyProvider.StopReason
     func writeStopReason(_ out: inout Data, _ value: ProxyProvider.StopReason)
+    func readSystemDns(_ c: inout Bincode.Cursor) throws -> ProxyProvider.SystemDns
+    func writeSystemDns(_ out: inout Data, _ value: ProxyProvider.SystemDns)
 }
 
 /// Decodes wire calls, invokes `ProxyProviderBackend`, encodes the response.
@@ -71,6 +75,17 @@ public final class ProxyProviderDispatcher: PluginHandler {
                 let error = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
                 try await backend.stop(error: error)
                 return .unary(Data())
+            } catch let err as ProxyProvider.ProxyError {
+                var errOut = Data()
+                codecs.writeProxyError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "system_dns":
+            do {
+                let result = try await backend.system_dns()
+                var out = Data()
+                Bincode.writeVec(&out, result) { o1, v1 in codecs.writeSystemDns(&o1, v1) }
+                return .unary(out)
             } catch let err as ProxyProvider.ProxyError {
                 var errOut = Data()
                 codecs.writeProxyError(&errOut, err)

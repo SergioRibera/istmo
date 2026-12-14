@@ -1,5 +1,6 @@
 import Foundation
 import IstmoRuntime
+import Network
 import NetworkExtension
 
 /// The extension's istmo runtime, started once per process, with
@@ -60,7 +61,11 @@ enum IstmoProxyRuntime {
         let transport: ProxyProvider.FlowTransport
         if let tcp = flow as? NEAppProxyTCPFlow {
             transport = .tcp
-            if let host = tcp.remoteEndpoint as? NWHostEndpoint, let port = UInt16(host.port) {
+            if #available(iOS 18.0, macOS 15.0, *) {
+                if let (host, port) = IstmoFlowEndpoint.hostPort(tcp.remoteFlowEndpoint) {
+                    remote = ProxyProvider.FlowEndpoint(host: host, port: port)
+                }
+            } else if let host = tcp.remoteEndpoint as? NWHostEndpoint, let port = UInt16(host.port) {
                 remote = ProxyProvider.FlowEndpoint(host: host.hostname, port: port)
             }
         } else {
@@ -79,12 +84,10 @@ enum IstmoProxyRuntime {
     }
 }
 
-/// Base class of an app's app proxy provider (per-app VPN, MDM-configured).
-/// The extension's principal class is a one-line subclass:
-///
-/// ```swift
-/// final class AppProxyProvider: IstmoAppProxyProvider {}
-/// ```
+/// The app proxy provider (per-app VPN, MDM-configured): the principal
+/// class of the extension `istmo-build` generates for
+/// `[[app.ios_extension]] point = "app-proxy"`. Open, so an app may name a
+/// subclass as `principal_class` instead.
 ///
 /// Every flow goes to the Rust `FlowHandler` of the extension's static
 /// library through `FlowBridge`.
@@ -125,13 +128,10 @@ open class IstmoAppProxyProvider: NEAppProxyProvider {
     }
 }
 
-/// Base class of an app's DNS proxy provider (supervised devices; per-app
-/// on managed devices from iOS 16). The extension's principal class is a
-/// one-line subclass:
-///
-/// ```swift
-/// final class DNSProxyProvider: IstmoDNSProxyProvider {}
-/// ```
+/// The DNS proxy provider (supervised devices; per-app on managed devices
+/// from iOS 16): the principal class of the extension `istmo-build`
+/// generates for `[[app.ios_extension]] point = "dns-proxy"`. Open, so an
+/// app may name a subclass as `principal_class` instead.
 open class IstmoDNSProxyProvider: NEDNSProxyProvider {
 
     open override func startProxy(options: [String: Any]?, completionHandler: @escaping (Error?) -> Void) {
@@ -183,5 +183,17 @@ public final class ProxyProviderBackendImpl: ProxyProviderBackend {
         guard app != nil || dns != nil else { throw ProxyProvider.ProxyError.notInstalled }
         app?.cancelProxyWithError(failure)
         dns?.cancelProxyWithError(failure)
+    }
+
+    public func system_dns() async throws -> [ProxyProvider.SystemDns] {
+        guard let dns = IstmoProxyRuntime.providers().1 else { throw ProxyProvider.ProxyError.notInstalled }
+        return (dns.systemDNSSettings ?? []).map { settings in
+            ProxyProvider.SystemDns(
+                servers: settings.servers,
+                searchDomains: settings.searchDomains ?? [],
+                matchDomains: settings.matchDomains ?? [],
+                domainName: settings.domainName
+            )
+        }
     }
 }

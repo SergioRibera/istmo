@@ -73,7 +73,8 @@ open class NEIPv6Route: NSObject {
 }
 
 open class NEDNSSettings: NSObject {
-    public init(servers: [String]) {}
+    public init(servers: [String]) { self.servers = servers }
+    open var servers: [String]
     open var searchDomains: [String]?
     open var matchDomains: [String]?
     open var matchDomainsNoSearch: Bool = false

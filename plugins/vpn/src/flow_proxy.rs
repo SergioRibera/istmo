@@ -41,7 +41,7 @@ pub use flow::{
 };
 pub use types::{
     AppProxyInfo, DnsProxyProfile, FlowEndpoint, FlowInfo, FlowProxyCapabilities, FlowTransport,
-    ProxyError, ProxyKind, ProxyStatus,
+    ProxyError, ProxyKind, ProxyStatus, SystemDns,
 };
 
 use istmo_macros::plugin;
@@ -86,6 +86,13 @@ pub trait ProxyProvider {
     /// Stop the provider from inside (`cancelProxyWithError`). The handler
     /// still gets [`FlowHandler::stop`].
     async fn stop(&self, error: Option<String>) -> Result<(), ProxyError>;
+
+    /// The system's resolvers, for a DNS proxy forwarding upstream
+    /// (`NEDNSProxyProvider.systemDNSSettings`). They change with the
+    /// network: read them again when a forward fails.
+    /// [`ProxyError::NotInstalled`] when no DNS proxy runs in this process
+    /// (an app proxy has no such setting).
+    async fn system_dns(&self) -> Result<Vec<SystemDns>, ProxyError>;
 }
 
 /// The provider's owner, implemented in Rust (through [`FlowBridge`]) and

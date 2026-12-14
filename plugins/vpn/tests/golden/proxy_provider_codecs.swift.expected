@@ -165,6 +165,21 @@ public final class ProxyProviderCodecsImpl: ProxyProviderCodecs {
         Bincode.writeOption(&out, value.sourceApp) { o1, v1 in Bincode.writeString(&o1, v1) }
     }
 
+    public func readSystemDns(_ c: inout Bincode.Cursor) throws -> ProxyProvider.SystemDns {
+        let servers = try Bincode.readVec(&c) { c1 in try Bincode.readString(&c1) }
+        let searchDomains = try Bincode.readVec(&c) { c1 in try Bincode.readString(&c1) }
+        let matchDomains = try Bincode.readVec(&c) { c1 in try Bincode.readString(&c1) }
+        let domainName = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        return ProxyProvider.SystemDns(servers: servers, searchDomains: searchDomains, matchDomains: matchDomains, domainName: domainName)
+    }
+
+    public func writeSystemDns(_ out: inout Data, _ value: ProxyProvider.SystemDns) {
+        Bincode.writeVec(&out, value.servers) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeVec(&out, value.searchDomains) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeVec(&out, value.matchDomains) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.domainName) { o1, v1 in Bincode.writeString(&o1, v1) }
+    }
+
     public func readDnsProxyProfile(_ c: inout Bincode.Cursor) throws -> ProxyProvider.DnsProxyProfile {
         let name = try Bincode.readString(&c)
         let providerBundleId = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }

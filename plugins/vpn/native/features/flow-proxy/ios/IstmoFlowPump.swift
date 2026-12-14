@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 /// Pumps one `NEAppProxyFlow` through the native end of the socket pair
@@ -39,7 +40,7 @@ final class IstmoFlowPump: @unchecked Sendable {
         lock.lock()
         live[ObjectIdentifier(pump)] = pump
         lock.unlock()
-        flow.open(withLocalEndpoint: nil) { error in
+        let opened: @Sendable (Error?) -> Void = { error in
             if let error {
                 pump.close(error)
                 return
@@ -53,6 +54,13 @@ final class IstmoFlowPump: @unchecked Sendable {
             } else if let udp = flow as? NEAppProxyUDPFlow {
                 pump.readUdp(udp)
             }
+        }
+        // iOS 18 moved flows to `Network.NWEndpoint`; the `NWHostEndpoint`
+        // API stays for older systems.
+        if #available(iOS 18.0, macOS 15.0, *) {
+            flow.open(withLocalFlowEndpoint: nil, completionHandler: opened)
+        } else {
+            flow.open(withLocalEndpoint: nil, completionHandler: opened)
         }
     }
 
@@ -74,6 +82,26 @@ final class IstmoFlowPump: @unchecked Sendable {
     }
 
     private func readUdp(_ flow: NEAppProxyUDPFlow) {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            flow.readDatagrams { pairs, error in
+                if let error {
+                    self.close(error)
+                    return
+                }
+                guard let pairs, !pairs.isEmpty else {
+                    self.close(nil)
+                    return
+                }
+                self.queue.async {
+                    for (payload, endpoint) in pairs {
+                        guard let (host, port) = IstmoFlowEndpoint.hostPort(endpoint) else { continue }
+                        guard self.send(Self.datagram(host: host, port: port, payload: payload)) else { return }
+                    }
+                    self.readUdp(flow)
+                }
+            }
+            return
+        }
         flow.readDatagrams { datagrams, endpoints, error in
             if let error {
                 self.close(error)
@@ -141,9 +169,15 @@ final class IstmoFlowPump: @unchecked Sendable {
             }
         } else if let udp = flow as? NEAppProxyUDPFlow {
             guard let (host, port, payload) = Self.parseDatagram(body) else { return }
-            let endpoint = NWHostEndpoint(hostname: host, port: String(port))
-            udp.writeDatagrams([payload], sentBy: [endpoint]) { error in
+            let written: @Sendable (Error?) -> Void = { error in
                 if let error { self.queue.async { self.close(error) } }
+            }
+            if #available(iOS 18.0, macOS 15.0, *) {
+                guard let endpoint = IstmoFlowEndpoint.endpoint(host: host, port: port) else { return }
+                udp.writeDatagrams([(payload, endpoint)], completionHandler: written)
+            } else {
+                let endpoint = NWHostEndpoint(hostname: host, port: String(port))
+                udp.writeDatagrams([payload], sentBy: [endpoint], completionHandler: written)
             }
         }
     }
@@ -193,5 +227,27 @@ final class IstmoFlowPump: @unchecked Sendable {
         let portAt = start + hostLength
         let port = (UInt16(body[portAt]) << 8) | UInt16(body[portAt + 1])
         return (host, port, body.subdata(in: (portAt + 2) ..< body.endIndex))
+    }
+}
+
+/// `Network.NWEndpoint` ↔ the bridge's host and port (iOS 18 flow API).
+enum IstmoFlowEndpoint {
+    /// Host text and port of a `.hostPort` endpoint; `nil` for any other
+    /// kind (a flow endpoint is always host and port).
+    static func hostPort(_ endpoint: Network.NWEndpoint) -> (String, UInt16)? {
+        guard case let .hostPort(host, port) = endpoint else { return nil }
+        let text: String
+        switch host {
+        case .name(let name, _): text = name
+        case .ipv4(let address): text = "\(address)"
+        case .ipv6(let address): text = "\(address)"
+        @unknown default: text = "\(host)"
+        }
+        return (text, port.rawValue)
+    }
+
+    static func endpoint(host: String, port: UInt16) -> Network.NWEndpoint? {
+        guard let port = Network.NWEndpoint.Port(rawValue: port) else { return nil }
+        return .hostPort(host: Network.NWEndpoint.Host(host), port: port)
     }
 }
