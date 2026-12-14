@@ -5,7 +5,7 @@
 //!
 //! * Serve [`SERVICE_WORKER_JS`] as [`SERVICE_WORKER_FILE`] next to the
 //!   app's page (same origin, `Content-Type: text/javascript`), so its
-//!   default scope covers the page. [`crate::WebNotifications`] registers
+//!   default scope covers the page. `WebNotifications` (`wasm32`) registers
 //!   it at that relative URL unless configured otherwise.
 //! * Apps with their own service worker add
 //!   `importScripts("istmo-notifications-sw.js")` to it instead and
