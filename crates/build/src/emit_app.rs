@@ -662,15 +662,20 @@ impl<'a> AppPass<'a> {
             .map(|(links, manifest)| (links.as_str(), manifest))
             .chain(extra)
             .filter_map(|(key, manifest)| {
-                let (_, dir) = native_dirs.iter().find(|(name, _)| name == key)?;
-                Some((dir, manifest))
+                // Base `native/ios/` first, then the enabled features'.
+                let dirs: Vec<&Path> = native_dirs
+                    .iter()
+                    .filter(|(name, _)| name == key)
+                    .map(|(_, dir)| dir.as_path())
+                    .collect();
+                (!dirs.is_empty()).then_some((dirs, manifest))
             })
-            .flat_map(|(dir, manifest)| {
+            .flat_map(|(dirs, manifest)| {
                 manifest
                     .ios_extensions
                     .iter()
                     .map(move |extension| PluginExtensionDir {
-                        native_dir: dir,
+                        native_dirs: dirs.clone(),
                         extension,
                     })
             })

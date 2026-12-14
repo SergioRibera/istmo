@@ -223,7 +223,8 @@ impl AppConfig {
     }
 
     pub fn parse(source: &str) -> Result<Self, ManifestError> {
-        let doc: DocumentMut = source.parse().map_err(ManifestError::Parse)?;
+        let mut doc: DocumentMut = source.parse().map_err(ManifestError::Parse)?;
+        crate::features::gate_document(&mut doc, &crate::features::FeatureSet::All)?;
         Self::from_document(&doc)
     }
 

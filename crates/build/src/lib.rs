@@ -92,6 +92,7 @@ mod emit;
 pub mod emit_app;
 pub mod entitlements;
 pub mod extract;
+pub mod features;
 mod fsx;
 pub mod handover;
 pub mod ios;
@@ -144,8 +145,10 @@ pub use crate::emit_app::{
 };
 pub use crate::entitlements::{EntitlementValue, IosEntitlements};
 pub use crate::extract::{
-    ExtractError, extract_contract, extract_contract_with_shared, extract_shared_types,
+    ExtractError, extract_contract, extract_contract_with_features, extract_contract_with_shared,
+    extract_shared_types,
 };
+pub use crate::features::FeatureSet;
 pub use crate::handover::{
     ASSETS_KEY, CONTRACTS_FORMAT, CONTRACTS_KEY, HandoverError, MANIFEST_KEY, NATIVE_DEPS_KEY,
     NativePlatform, SHARED_TYPES_KEY, collect_contracts_from, collect_dep_assets,

@@ -61,16 +61,22 @@ const KNOWN_APP_KEYS: &[&str] = &[
 pub enum ExtensionPoint {
     /// `com.apple.networkextension.packet-tunnel`.
     PacketTunnel,
+    /// `com.apple.networkextension.app-proxy`.
+    AppProxy,
+    /// `com.apple.networkextension.dns-proxy`.
+    DnsProxy,
 }
 
 impl ExtensionPoint {
-    const ALL: [Self; 1] = [Self::PacketTunnel];
+    const ALL: [Self; 3] = [Self::PacketTunnel, Self::AppProxy, Self::DnsProxy];
 
     /// The `point = "…"` spelling.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::PacketTunnel => "packet-tunnel",
+            Self::AppProxy => "app-proxy",
+            Self::DnsProxy => "dns-proxy",
         }
     }
 
@@ -83,6 +89,8 @@ impl ExtensionPoint {
     pub const fn identifier(self) -> &'static str {
         match self {
             Self::PacketTunnel => "com.apple.networkextension.packet-tunnel",
+            Self::AppProxy => "com.apple.networkextension.app-proxy",
+            Self::DnsProxy => "com.apple.networkextension.dns-proxy",
         }
     }
 
@@ -90,6 +98,8 @@ impl ExtensionPoint {
     const fn default_bundle_suffix(self) -> &'static str {
         match self {
             Self::PacketTunnel => "tunnel",
+            Self::AppProxy => "app-proxy",
+            Self::DnsProxy => "dns-proxy",
         }
     }
 
@@ -97,27 +107,33 @@ impl ExtensionPoint {
     const fn default_target_suffix(self) -> &'static str {
         match self {
             Self::PacketTunnel => "PacketTunnel",
+            Self::AppProxy => "AppProxy",
+            Self::DnsProxy => "DNSProxy",
         }
     }
 
     /// The entitlement the extension (and the app) must carry.
     const fn entitlement(self) -> (&'static str, &'static str) {
         match self {
-            Self::PacketTunnel => (
-                "com.apple.developer.networking.networkextension",
-                "packet-tunnel-provider",
-            ),
+            Self::PacketTunnel => (NETWORK_EXTENSION_KEY, "packet-tunnel-provider"),
+            Self::AppProxy => (NETWORK_EXTENSION_KEY, "app-proxy-provider"),
+            Self::DnsProxy => (NETWORK_EXTENSION_KEY, "dns-proxy"),
         }
     }
 
     const fn frameworks(self) -> &'static [&'static str] {
         match self {
-            Self::PacketTunnel => &["NetworkExtension.framework"],
+            Self::PacketTunnel | Self::AppProxy | Self::DnsProxy => &["NetworkExtension.framework"],
         }
     }
 }
 
-const EXPECTED_POINTS: &str = "an extension point istmo-build knows: `packet-tunnel`";
+const EXPECTED_POINTS: &str =
+    "an extension point istmo-build knows: `packet-tunnel`, `app-proxy` or `dns-proxy`";
+
+/// The Network Extension entitlement key; its array names the provider
+/// kinds a target may host.
+const NETWORK_EXTENSION_KEY: &str = "com.apple.developer.networking.networkextension";
 
 /// A plugin's `[[ios_extension]]`: what it contributes to an extension
 /// target of `point`.
@@ -126,7 +142,8 @@ pub struct PluginExtension {
     pub point: ExtensionPoint,
     /// The extension's principal class, defined in [`Self::sources`].
     pub principal_class: Option<String>,
-    /// Files under the plugin's `native/ios/`.
+    /// Files under one of the plugin's linked `native/ios/` directories
+    /// (`native/ios/` or an enabled `native/features/<f>/ios/`).
     pub sources: Vec<String>,
     /// Plugin ids whose generated Swift the sources use.
     pub contracts: Vec<String>,
@@ -328,11 +345,25 @@ pub struct ResolvedExtension {
     pub rust: ExtensionCrate,
 }
 
-/// The plugin side of one extension, with the plugin's `native/ios/`.
-#[derive(Debug, Clone, Copy)]
+/// The plugin side of one extension, with the plugin crate's linked
+/// `native/ios/` directories (base first, then enabled features).
+#[derive(Debug, Clone)]
 pub struct PluginExtensionDir<'a> {
-    pub native_dir: &'a Path,
+    pub native_dirs: Vec<&'a Path>,
     pub extension: &'a PluginExtension,
+}
+
+impl PluginExtensionDir<'_> {
+    /// `source` in the first directory holding it; under the first
+    /// directory when none does (the build then names the missing file).
+    fn source(&self, source: &str) -> PathBuf {
+        self.native_dirs
+            .iter()
+            .map(|dir| dir.join(source))
+            .find(|path| path.exists())
+            .or_else(|| self.native_dirs.first().map(|dir| dir.join(source)))
+            .unwrap_or_else(|| PathBuf::from(source))
+    }
 }
 
 impl ResolvedExtension {
@@ -376,7 +407,7 @@ impl ResolvedExtension {
                     .extension
                     .sources
                     .iter()
-                    .map(|s| provider.native_dir.join(s)),
+                    .map(|s| provider.source(s)),
             );
             for id in &provider.extension.contracts {
                 let dir = generated_dir(id)
@@ -751,7 +782,7 @@ mod tests {
             Some("dev.demo"),
             &root,
             &[PluginExtensionDir {
-                native_dir: &native,
+                native_dirs: vec![&native],
                 extension: &shipped,
             }],
             |id| {
@@ -784,5 +815,68 @@ mod tests {
         let none = ResolvedExtension::resolve(&app, "Demo", None, &root, &[], |_| None);
         assert!(matches!(none, Err(ExtensionError::NoProvider { .. })));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_proxy_extensions_with_sources_across_feature_dirs() {
+        let root = scratch("proxy");
+        let shared = root.join("vpn/native/features/flow-proxy/ios");
+        let dns = root.join("vpn/native/features/dns-proxy/ios");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&dns).unwrap();
+        fs::write(shared.join("Pump.swift"), "").unwrap();
+        fs::write(dns.join("Dns.swift"), "").unwrap();
+        fs::create_dir_all(root.join("ext")).unwrap();
+        fs::write(
+            root.join("ext/Cargo.toml"),
+            "[package]\nname = \"demo-dns\"\n[lib]\ncrate-type = [\"staticlib\"]\n",
+        )
+        .unwrap();
+        let app = app("[[ios_extension]]\npoint = \"dns-proxy\"\ncrate = \"ext\"\n")
+            .unwrap()
+            .remove(0);
+        let shipped = PluginExtension {
+            point: ExtensionPoint::DnsProxy,
+            principal_class: Some("IstmoDNSProxyProvider".into()),
+            sources: vec!["Pump.swift".into(), "Dns.swift".into()],
+            contracts: Vec::new(),
+        };
+        let resolved = ResolvedExtension::resolve(
+            &app,
+            "Demo",
+            Some("dev.demo"),
+            &root,
+            &[PluginExtensionDir {
+                native_dirs: vec![&shared, &dns],
+                extension: &shipped,
+            }],
+            |_| None,
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(resolved.name, "DemoDNSProxy");
+        assert_eq!(resolved.bundle_id.as_deref(), Some("dev.demo.dns-proxy"));
+        assert_eq!(
+            resolved.sources,
+            [shared.join("Pump.swift"), dns.join("Dns.swift")]
+        );
+        assert!(
+            resolved
+                .info_plist()
+                .contains("com.apple.networkextension.dns-proxy")
+        );
+        assert!(
+            resolved
+                .entitlements()
+                .contains("<string>dns-proxy</string>")
+        );
+        assert_eq!(
+            ExtensionPoint::parse("app-proxy"),
+            Some(ExtensionPoint::AppProxy)
+        );
+        assert_eq!(
+            ExtensionPoint::AppProxy.entitlement().1,
+            "app-proxy-provider"
+        );
     }
 }

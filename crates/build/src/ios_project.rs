@@ -214,7 +214,7 @@ impl IosProject {
             // xcodegen resolves `path:` relative to the file declaring it;
             // a relative path keeps the fragment portable across machines.
             writeln!(yaml, "      - path: {}", yaml_string(&relative(dir))).ok();
-            writeln!(yaml, "        name: {name}").ok();
+            writeln!(yaml, "        name: {}", native_group_name(name, dir)).ok();
             yaml.push_str("        type: group\n");
             yaml.push_str("        createIntermediateGroups: true\n");
             yaml.push_str("        excludes:\n");
@@ -668,6 +668,21 @@ fn make_executable(path: &Path) {
 
 #[cfg(not(unix))]
 const fn make_executable(_path: &Path) {}
+
+/// Xcode group name of a plugin's native directory: the crate's name,
+/// with the feature appended for `native/features/<feature>/ios/`, so a
+/// crate's directories stay apart in the project navigator.
+fn native_group_name(name: &str, dir: &Path) -> String {
+    let feature = dir
+        .parent()
+        .filter(|feature_dir| {
+            feature_dir.parent().and_then(Path::file_name)
+                == Some(std::ffi::OsStr::new(crate::features::NATIVE_FEATURES_DIR))
+        })
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str);
+    feature.map_or_else(|| name.to_owned(), |f| format!("{name}-{f}"))
+}
 
 #[cfg(test)]
 mod tests {
