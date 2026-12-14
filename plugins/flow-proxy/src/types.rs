@@ -160,8 +160,8 @@ pub struct FlowProxyCapabilities {
 pub enum ProxyError {
     /// No configuration is installed.
     NotInstalled,
-    /// The system rejected the configuration (on an unsupervised device
-    /// the DNS proxy is refused here).
+    /// The system rejected the configuration (expected for a DNS proxy
+    /// on a device that is neither supervised nor managed).
     InvalidConfig(String),
     /// Not on this OS or version; the text names what is missing.
     Unsupported(String),

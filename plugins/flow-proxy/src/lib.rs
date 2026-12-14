@@ -64,8 +64,8 @@ pub trait FlowProxy {
     async fn app_proxies(&self) -> Result<Vec<AppProxyInfo>, ProxyError>;
 
     /// Install or replace the DNS proxy configuration and enable it
-    /// (`NEDNSProxyManager.shared()`). Refused unless the device is
-    /// supervised, or managed with a per-app rule.
+    /// (`NEDNSProxyManager.shared()`). Apple supports DNS proxies only on
+    /// supervised devices, or per-app on managed ones (iOS 16+).
     async fn install_dns_proxy(&self, profile: DnsProxyProfile) -> Result<ProxyStatus, ProxyError>;
 
     /// The DNS proxy configuration's status.
