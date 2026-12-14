@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use istmo_core::{CancelToken, NativeHandleId, Runtime};
 use istmo_file_picker::{
-    FilePicker, FilePickerClient, FilePickerError, FilePickerHost, PickConfig, PickedFile,
-    RawFileHandle, SaveConfig,
+    FilePicker, FilePickerClient, FilePickerError, FilePickerHost, FolderBookmark,
+    FolderPickConfig, PickConfig, PickedFile, PickedFolder, RawFileHandle, SaveConfig,
 };
 use istmo_share::{
     Share, ShareCapabilities, ShareClient, ShareError, ShareFile, ShareFileSource, ShareHost,
@@ -56,6 +56,56 @@ impl FilePicker for SafLikePicker {
 
     async fn path(&self, _file: NativeHandleId) -> Result<Option<String>, FilePickerError> {
         Ok(None)
+    }
+
+    async fn pick_folder(
+        &self,
+        _config: FolderPickConfig,
+    ) -> Result<Option<PickedFolder>, FilePickerError> {
+        Ok(None)
+    }
+
+    async fn pick_folders(
+        &self,
+        _config: FolderPickConfig,
+    ) -> Result<Vec<PickedFolder>, FilePickerError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_files(
+        &self,
+        _folder: NativeHandleId,
+    ) -> Result<Vec<PickedFile>, FilePickerError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_folders(
+        &self,
+        _folder: NativeHandleId,
+    ) -> Result<Vec<PickedFolder>, FilePickerError> {
+        Ok(Vec::new())
+    }
+
+    async fn bookmark_folder(
+        &self,
+        _folder: NativeHandleId,
+    ) -> Result<FolderBookmark, FilePickerError> {
+        Err(FilePickerError::UnsupportedOperation(
+            "no folders".to_owned(),
+        ))
+    }
+
+    async fn restore_folder(
+        &self,
+        _bookmark: FolderBookmark,
+    ) -> Result<PickedFolder, FilePickerError> {
+        Err(FilePickerError::UnsupportedOperation(
+            "no folders".to_owned(),
+        ))
+    }
+
+    async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
+        Ok(())
     }
 }
 
