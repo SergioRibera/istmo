@@ -279,7 +279,10 @@ pub(super) fn lookup_user(name: &str) -> Result<UserId, EndpointError> {
 
 /// Whether `dir` is a real directory (not a symlink) owned by `uid` that
 /// nobody else can enter.
-#[allow(clippy::verbose_bit_mask)] // `& 0o077` names the group and other bits
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "`& 0o077` names the group and other permission bits"
+)]
 fn is_private(dir: &Path, uid: u32) -> io::Result<bool> {
     let meta = fs::symlink_metadata(dir)?;
     Ok(meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
