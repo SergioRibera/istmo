@@ -60,37 +60,36 @@
 //! the [`PeerCredentials`] of every connection, and the same framing.
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::future::Future;
+use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod client;
 mod credentials;
+mod server;
 mod system;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+mod wire;
 
+pub use client::Subscription;
+#[cfg(windows)]
+pub use credentials::IntegrityLevel;
 pub use credentials::{AccessCheck, AccessPolicy, GroupId, PeerCredentials, UserId};
+pub use server::{EventPublisher, Service, Subscriber};
 pub use system::{SystemEndpoint, SystemServer};
 
 use credentials::Gate;
+use server::{Core, FnService};
 
 #[cfg(unix)]
 use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
-/// Frame header: magic, then the protocol version byte, then the body
-/// length (`u32`, little endian).
-const MAGIC: [u8; 4] = *b"ISTL";
-const PROTOCOL_VERSION: u8 = 1;
-const HEADER_LEN: usize = MAGIC.len() + 1 + 4;
-/// A claimed name can be owned while its server is not listening yet;
-/// a request retries this long before giving up.
-const CONNECT_ATTEMPTS: u32 = 20;
-const CONNECT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_NAME_LEN: usize = 64;
 
 /// Name of a per-user endpoint.
@@ -171,6 +170,9 @@ pub struct LocalEndpoint {
 struct Limits {
     max_message_len: u32,
     max_clients: usize,
+    max_clients_per_user: usize,
+    max_subscribers: usize,
+    event_queue: usize,
     request_budget: Duration,
     reply_wait: Duration,
 }
@@ -180,11 +182,86 @@ impl Default for Limits {
         Self {
             max_message_len: 1 << 20,
             max_clients: 8,
+            max_clients_per_user: 4,
+            max_subscribers: 64,
+            event_queue: 64,
             request_budget: Duration::from_millis(1500),
             reply_wait: Duration::from_secs(5),
         }
     }
 }
+
+/// The `with_*` limit builders shared by [`LocalEndpoint`] and
+/// [`SystemEndpoint`].
+macro_rules! limit_builders {
+    () => {
+        /// Largest request, reply or event body, in bytes. Default 1 MiB.
+        /// Both ends should agree: each refuses a bigger frame.
+        #[must_use]
+        pub const fn with_max_message_len(mut self, len: u32) -> Self {
+            self.limits.max_message_len = len;
+            self
+        }
+
+        /// Requests the server handles at once, whoever sends them.
+        /// Connections beyond it are answered "busy" right away and
+        /// retried by the requester for about two seconds
+        /// ([`EndpointError::Busy`]). Default 8, at least 1.
+        #[must_use]
+        pub fn with_max_clients(mut self, clients: usize) -> Self {
+            self.limits.max_clients = clients.max(1);
+            self
+        }
+
+        /// Connections (requests in flight and subscriptions) one user
+        /// may hold at once, so a single account cannot take every slot.
+        /// The server's own user and the system account are bounded by
+        /// the global limits only. Default 4, at least 1.
+        #[must_use]
+        pub fn with_max_clients_per_user(mut self, clients: usize) -> Self {
+            self.limits.max_clients_per_user = clients.max(1);
+            self
+        }
+
+        /// Event subscriptions the server keeps at once. Default 64, at
+        /// least 1.
+        #[must_use]
+        pub fn with_max_subscribers(mut self, subscribers: usize) -> Self {
+            self.limits.max_subscribers = subscribers.max(1);
+            self
+        }
+
+        /// Events queued per subscriber, on each end. A subscriber whose
+        /// server-side queue is full is disconnected rather than slowing
+        /// the publisher down; its [`Subscription`] then ends with
+        /// [`EndpointError::Closed`]. Default 64, at least 1.
+        #[must_use]
+        pub fn with_event_queue(mut self, events: usize) -> Self {
+            self.limits.event_queue = events.max(1);
+            self
+        }
+
+        /// Total time the server gives one requester to send its whole
+        /// request (a deadline, not a per-read timeout, so a trickling
+        /// client cannot hold a handler), and the time it gives a reply
+        /// or an event to be taken by the peer. Default 1.5 s.
+        #[must_use]
+        pub const fn with_request_budget(mut self, budget: Duration) -> Self {
+            self.limits.request_budget = budget;
+            self
+        }
+
+        /// How long a request waits for the reply once it is sent; it
+        /// covers the handler's run time. Default 5 s.
+        #[must_use]
+        pub const fn with_reply_wait(mut self, wait: Duration) -> Self {
+            self.limits.reply_wait = wait;
+            self
+        }
+    };
+}
+
+use limit_builders;
 
 impl From<EndpointName> for LocalEndpoint {
     fn from(name: EndpointName) -> Self {
@@ -196,38 +273,7 @@ impl From<EndpointName> for LocalEndpoint {
 }
 
 impl LocalEndpoint {
-    /// Largest request or reply body, in bytes. Default 1 MiB.
-    #[must_use]
-    pub const fn with_max_message_len(mut self, len: u32) -> Self {
-        self.limits.max_message_len = len;
-        self
-    }
-
-    /// Requests the owner serves at once; more wait in the OS queue
-    /// (Unix) or are turned away (Windows). Default 8, at least 1.
-    #[must_use]
-    pub fn with_max_clients(mut self, clients: usize) -> Self {
-        self.limits.max_clients = clients.max(1);
-        self
-    }
-
-    /// Total time the owner gives one requester to send its whole
-    /// request: a deadline, not a per-read timeout, so a trickling
-    /// client cannot hold a handler forever. Default 1.5 s. Unix only:
-    /// synchronous Windows pipes have no read timeout.
-    #[must_use]
-    pub const fn with_request_budget(mut self, budget: Duration) -> Self {
-        self.limits.request_budget = budget;
-        self
-    }
-
-    /// How long [`Self::request`] waits for the reply once the request
-    /// is sent; it covers the handler's run time. Default 5 s.
-    #[must_use]
-    pub const fn with_reply_wait(mut self, wait: Duration) -> Self {
-        self.limits.reply_wait = wait;
-        self
-    }
+    limit_builders!();
 
     /// The endpoint's name.
     #[must_use]
@@ -256,11 +302,13 @@ impl LocalEndpoint {
     /// Send `body` to the owner of the name and return its reply.
     ///
     /// Retries for about two seconds while nobody listens (the owner
-    /// may have claimed the name and not be serving yet).
+    /// may have claimed the name and not be serving yet) or the owner is
+    /// at capacity.
     ///
     /// # Errors
     ///
     /// - [`EndpointError::NotListening`] — nobody served the name in time.
+    /// - [`EndpointError::Busy`] — the owner stayed at capacity.
     /// - [`EndpointError::NoReply`] — the owner closed the connection or
     ///   did not answer within [`Self::with_reply_wait`].
     /// - [`EndpointError::ForeignOwner`] — the endpoint belongs to
@@ -270,8 +318,52 @@ impl LocalEndpoint {
     /// - [`EndpointError::Io`] / [`EndpointError::Protocol`] — the
     ///   exchange failed.
     pub fn request(&self, body: &[u8]) -> Result<Vec<u8>, EndpointError> {
-        check_len(body.len(), self.limits.max_message_len)?;
-        platform::request(&platform::Location::user(&self.name)?, &self.limits, body)
+        client::request(&platform::Location::user(&self.name)?, &self.limits, body)
+    }
+
+    /// [`Self::request`] for async code, on any executor: the exchange
+    /// starts right away on a thread of its own and the future resolves
+    /// with its outcome. Dropping the future abandons the reply; the
+    /// thread still ends within the endpoint's deadlines.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::request`].
+    pub fn request_async(
+        &self,
+        body: &[u8],
+    ) -> impl Future<Output = Result<Vec<u8>, EndpointError>> + Send + 'static {
+        let location = platform::Location::user(&self.name);
+        let limits = self.limits;
+        let body = body.to_vec();
+        client::off_thread(move || client::request(&location?, &limits, &body))
+    }
+
+    /// Subscribe to the events the owner publishes
+    /// ([`LocalServer::publisher`]). `topics` is handed to the owner's
+    /// [`Service::subscribe`] and kept with the subscription.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::request`]; [`EndpointError::NoReply`] also when the
+    /// owner refused the subscription.
+    pub fn subscribe(&self, topics: &[u8]) -> Result<Subscription, EndpointError> {
+        client::subscribe(&platform::Location::user(&self.name)?, &self.limits, topics)
+    }
+
+    /// [`Self::subscribe`] for async code, on any executor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::subscribe`].
+    pub fn subscribe_async(
+        &self,
+        topics: &[u8],
+    ) -> impl Future<Output = Result<Subscription, EndpointError>> + Send + 'static {
+        let location = platform::Location::user(&self.name);
+        let limits = self.limits;
+        let topics = topics.to_vec();
+        client::off_thread(move || client::subscribe(&location?, &limits, &topics))
     }
 }
 
@@ -294,11 +386,6 @@ pub struct OwnedEndpoint {
     limits: Limits,
 }
 
-/// What a server does with one request from an admitted peer. `None`
-/// closes the connection without a reply; the requester gets
-/// [`EndpointError::NoReply`].
-type Handler = Arc<dyn Fn(&PeerCredentials, Vec<u8>) -> Option<Vec<u8>> + Send + Sync>;
-
 impl OwnedEndpoint {
     /// Serve requests on background threads until the returned server
     /// is dropped.
@@ -306,7 +393,9 @@ impl OwnedEndpoint {
     /// `handler` runs on a thread of its own per request (at most
     /// [`LocalEndpoint::with_max_clients`] at once) and returns the reply
     /// body, or `None` to close the connection without one. It must
-    /// return within the requester's reply wait.
+    /// return within the requester's reply wait. Every process of this
+    /// user may also subscribe to the events of
+    /// [`LocalServer::publisher`].
     ///
     /// # Errors
     ///
@@ -317,20 +406,25 @@ impl OwnedEndpoint {
         handler: impl Fn(Vec<u8>) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Result<LocalServer, EndpointError> {
         let gate = Gate::exact_user(UserId::current()?);
-        let server = platform::Server::spawn(
-            *self.endpoint,
+        let core = Core::new(
             self.limits,
-            Arc::new(move |_: &PeerCredentials, request| handler(request)),
+            Arc::new(FnService(move |_: &PeerCredentials, request| {
+                handler(request)
+            })),
             gate,
-        )?;
-        Ok(LocalServer(server))
+        );
+        let server = platform::Server::spawn(*self.endpoint, Arc::clone(&core))?;
+        Ok(LocalServer { server, core })
     }
 }
 
 /// A running endpoint server. Dropping it stops serving and frees the
 /// name.
 #[derive(Debug)]
-pub struct LocalServer(platform::Server);
+pub struct LocalServer {
+    server: platform::Server,
+    core: Arc<Core>,
+}
 
 impl LocalServer {
     /// Whether the server still accepts requests. Turns `false` when the
@@ -338,7 +432,14 @@ impl LocalServer {
     /// name may belong to another process by then.
     #[must_use]
     pub fn is_serving(&self) -> bool {
-        self.0.is_alive()
+        self.server.is_alive()
+    }
+
+    /// Sends events to the processes subscribed with
+    /// [`LocalEndpoint::subscribe`].
+    #[must_use]
+    pub fn publisher(&self) -> EventPublisher {
+        self.core.publisher()
     }
 }
 
@@ -378,6 +479,14 @@ pub enum EndpointError {
     AccessDenied,
     /// No such group, or not a valid group identifier.
     UnknownGroup(String),
+    /// The server stayed at capacity (globally or for this user) while
+    /// the request retried.
+    Busy,
+    /// The subscription ended: the server stopped, or dropped this
+    /// subscriber because it fell behind.
+    Closed,
+    /// No such user, or not a valid user identifier.
+    UnknownUser(String),
 }
 
 impl fmt::Display for EndpointError {
@@ -398,6 +507,9 @@ impl fmt::Display for EndpointError {
             Self::AlreadyServed => f.write_str("another process already serves the endpoint"),
             Self::AccessDenied => f.write_str("access to the endpoint was denied"),
             Self::UnknownGroup(group) => write!(f, "unknown group `{group}`"),
+            Self::Busy => f.write_str("the endpoint server is at capacity"),
+            Self::Closed => f.write_str("the endpoint server ended the subscription"),
+            Self::UnknownUser(user) => write!(f, "unknown user `{user}`"),
         }
     }
 }
@@ -414,7 +526,10 @@ impl std::error::Error for EndpointError {
             | Self::Protocol(_)
             | Self::AlreadyServed
             | Self::AccessDenied
-            | Self::UnknownGroup(_) => None,
+            | Self::UnknownGroup(_)
+            | Self::Busy
+            | Self::Closed
+            | Self::UnknownUser(_) => None,
         }
     }
 }
@@ -438,146 +553,9 @@ impl EndpointError {
     }
 }
 
-fn check_len(len: usize, max: u32) -> Result<u32, EndpointError> {
-    u32::try_from(len)
-        .ok()
-        .filter(|&fits| fits <= max)
-        .ok_or(EndpointError::TooLarge { len, max })
-}
-
-/// Write one frame: header, then `body`.
-fn write_frame(stream: &mut impl Write, body: &[u8], max: u32) -> Result<(), EndpointError> {
-    let len = check_len(body.len(), max)?;
-    let mut frame = Vec::with_capacity(HEADER_LEN + body.len());
-    frame.extend_from_slice(&MAGIC);
-    frame.push(PROTOCOL_VERSION);
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(body);
-    stream
-        .write_all(&frame)
-        .and_then(|()| stream.flush())
-        .map_err(EndpointError::io("sending a message"))
-}
-
-/// Read one frame and return its body. A length over `max` is refused
-/// before anything is allocated for it.
-fn read_frame(stream: &mut impl Read, max: u32) -> Result<Vec<u8>, EndpointError> {
-    let mut header = [0_u8; HEADER_LEN];
-    stream
-        .read_exact(&mut header)
-        .map_err(EndpointError::read("reading a message"))?;
-    let (magic, rest) = header.split_at(MAGIC.len());
-    let (&[version], len) = rest.split_at(1) else {
-        return Err(EndpointError::Protocol("short header"));
-    };
-    if magic != MAGIC {
-        return Err(EndpointError::Protocol("bad magic"));
-    }
-    if version != PROTOCOL_VERSION {
-        return Err(EndpointError::Protocol("unsupported protocol version"));
-    }
-    let len = u32::from_le_bytes(
-        len.try_into()
-            .map_err(|_| EndpointError::Protocol("short header"))?,
-    );
-    if len > max {
-        return Err(EndpointError::TooLarge {
-            len: len as usize,
-            max,
-        });
-    }
-    let mut body = vec![0_u8; len as usize];
-    stream
-        .read_exact(&mut body)
-        .map_err(EndpointError::read("reading a message"))?;
-    Ok(body)
-}
-
-/// Answer one request of an admitted peer: run the handler, reply.
-/// `before_reply` runs between the handler and the reply (the Unix
-/// server re-arms its deadline there).
-fn answer<S: Write>(
-    stream: &mut S,
-    handler: &Handler,
-    peer: &PeerCredentials,
-    request: Vec<u8>,
-    limits: &Limits,
-    before_reply: impl FnOnce(&mut S),
-) -> Result<(), EndpointError> {
-    let Some(reply) = handler(peer, request) else {
-        return Ok(());
-    };
-    before_reply(stream);
-    write_frame(stream, &reply, limits.max_message_len)
-}
-
-/// Requester side of [`answer`].
-fn exchange(
-    stream: &mut (impl Read + Write),
-    body: &[u8],
-    limits: &Limits,
-) -> Result<Vec<u8>, EndpointError> {
-    write_frame(stream, body, limits.max_message_len)?;
-    read_frame(stream, limits.max_message_len)
-}
-
-/// The handler slots of a server.
-#[derive(Debug)]
-struct ClientSlots {
-    busy: Arc<AtomicUsize>,
-    max: usize,
-}
-
-impl ClientSlots {
-    fn new(max: usize) -> Self {
-        Self {
-            busy: Arc::default(),
-            max,
-        }
-    }
-
-    /// Whether every slot is busy right now.
-    #[cfg(unix)]
-    fn is_full(&self) -> bool {
-        self.busy.load(Ordering::Acquire) >= self.max
-    }
-
-    /// A slot, or `None` when every one is busy.
-    fn take(&self) -> Option<ClientSlot> {
-        let mut busy = self.busy.load(Ordering::Acquire);
-        while busy < self.max {
-            match self.busy.compare_exchange_weak(
-                busy,
-                busy + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(ClientSlot(Arc::clone(&self.busy))),
-                Err(now) => busy = now,
-            }
-        }
-        None
-    }
-}
-
-/// One busy handler slot, given back on drop — also when the handler
-/// panics, so a crashing request cannot lock the server out.
-#[derive(Debug)]
-struct ClientSlot(Arc<AtomicUsize>);
-
-impl Drop for ClientSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
-
-    const MAX: u32 = 1 << 20;
 
     #[test]
     fn name_validation() {
@@ -594,70 +572,6 @@ mod tests {
         let reserved = EndpointName::reserved("documents", &public);
         assert_ne!(public.stem(), reserved.stem());
         assert!(EndpointName::try_from(reserved.as_str()).is_err());
-    }
-
-    #[test]
-    fn frame_round_trip() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, b"payload", MAX).unwrap();
-        assert_eq!(read_frame(&mut Cursor::new(buf), MAX).unwrap(), b"payload");
-        let mut empty = Vec::new();
-        write_frame(&mut empty, &[], MAX).unwrap();
-        assert_eq!(read_frame(&mut Cursor::new(empty), MAX).unwrap(), b"");
-    }
-
-    #[test]
-    fn rejects_bad_frames() {
-        let bad_magic = b"NOPE\x01\x00\x00\x00\x00".to_vec();
-        assert!(matches!(
-            read_frame(&mut Cursor::new(bad_magic), MAX),
-            Err(EndpointError::Protocol("bad magic"))
-        ));
-        let huge = [
-            MAGIC.as_slice(),
-            &[PROTOCOL_VERSION],
-            &u32::MAX.to_le_bytes(),
-        ]
-        .concat();
-        assert!(matches!(
-            read_frame(&mut Cursor::new(huge), MAX),
-            Err(EndpointError::TooLarge { .. })
-        ));
-        let other_version = [MAGIC.as_slice(), &[0], &0_u32.to_le_bytes()].concat();
-        assert!(matches!(
-            read_frame(&mut Cursor::new(other_version), MAX),
-            Err(EndpointError::Protocol("unsupported protocol version"))
-        ));
-        let truncated = [
-            MAGIC.as_slice(),
-            &[PROTOCOL_VERSION],
-            &8_u32.to_le_bytes(),
-            b"abc",
-        ]
-        .concat();
-        assert!(matches!(
-            read_frame(&mut Cursor::new(truncated), MAX),
-            Err(EndpointError::NoReply)
-        ));
-        assert!(matches!(
-            write_frame(&mut Vec::new(), &[0; 9], 8),
-            Err(EndpointError::TooLarge { len: 9, max: 8 })
-        ));
-    }
-
-    #[test]
-    fn client_slots_are_bounded_and_given_back() {
-        let slots = ClientSlots::new(3);
-        let taken: Vec<_> = (0..3).filter_map(|_| slots.take()).collect();
-        assert_eq!(taken.len(), 3);
-        assert!(slots.take().is_none());
-        drop(taken);
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _slot = slots.take().unwrap();
-            panic!("handler crashed");
-        }));
-        assert!(panicked.is_err());
-        assert_eq!((0..3).filter_map(|_| slots.take()).count(), 3);
     }
 
     fn test_endpoint(name: &str) -> LocalEndpoint {
@@ -715,5 +629,82 @@ mod tests {
             endpoint.request(b"ok"),
             Err(EndpointError::NoReply)
         ));
+    }
+
+    fn serve_echo(endpoint: &LocalEndpoint) -> LocalServer {
+        let EndpointClaim::Owner(owned) = endpoint.claim().unwrap() else {
+            panic!("first claim must win");
+        };
+        owned
+            .serve(|request| Some([b"re: ".as_slice(), &request].concat()))
+            .unwrap()
+    }
+
+    #[test]
+    fn events_reach_subscribers_in_order_until_the_server_stops() {
+        let endpoint = test_endpoint("events");
+        let server = serve_echo(&endpoint);
+        let publisher = server.publisher();
+        let subscription = endpoint.subscribe(b"all").unwrap();
+        assert_eq!(subscription.snapshot(), b"");
+        // `subscribe` returns once the server registered the subscriber.
+        assert_eq!(publisher.publish(b"one").unwrap(), 1);
+        assert_eq!(publisher.publish(b"two").unwrap(), 1);
+        assert_eq!(subscription.recv().unwrap(), b"one");
+        assert_eq!(
+            pollster::block_on(subscription.recv_async()).unwrap(),
+            b"two"
+        );
+        assert_eq!(
+            subscription
+                .recv_timeout(Duration::from_millis(50))
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            publisher.publish(&vec![0; (1 << 20) + 1]),
+            Err(EndpointError::TooLarge { .. })
+        ));
+        drop(server);
+        assert!(matches!(subscription.recv(), Err(EndpointError::Closed)));
+        assert!(matches!(
+            subscription.try_recv(),
+            Err(EndpointError::Closed)
+        ));
+        assert_eq!(publisher.publish(b"late").unwrap(), 0);
+    }
+
+    #[test]
+    fn async_requests_and_subscriptions_resolve_on_any_executor() {
+        let endpoint = test_endpoint("async");
+        let server = serve_echo(&endpoint);
+        let reply = pollster::block_on(endpoint.request_async(b"hi")).unwrap();
+        assert_eq!(reply, b"re: hi");
+        let subscription = pollster::block_on(endpoint.subscribe_async(b"")).unwrap();
+        server.publisher().publish(b"event").unwrap();
+        assert_eq!(subscription.recv().unwrap(), b"event");
+        drop(server);
+        assert!(matches!(
+            pollster::block_on(endpoint.request_async(b"hi")),
+            Err(EndpointError::NotListening)
+        ));
+    }
+
+    #[test]
+    fn a_dropped_subscription_frees_its_slot() {
+        let endpoint = test_endpoint("unsubscribe");
+        let server = serve_echo(&endpoint);
+        let publisher = server.publisher();
+        let subscription = endpoint.subscribe(b"").unwrap();
+        assert_eq!(publisher.subscribers(), 1);
+        drop(subscription);
+        let since = std::time::Instant::now();
+        while publisher.subscribers() > 0 {
+            assert!(
+                since.elapsed() < Duration::from_secs(3),
+                "subscriber stayed"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

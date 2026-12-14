@@ -2,36 +2,34 @@
 //!
 //! The accept loop polls a non-blocking listener, so stopping never
 //! depends on reaching the socket through its path (which may have been
-//! removed by a temp cleaner). Every client gets its own short-lived
-//! thread with a deadline for the whole request; a stalled client never
-//! delays the others. The loop also checks every few seconds that the
-//! lock file and the socket on disk are still the ones this process
-//! owns: a deleted socket is bound again, a deleted lock means another
-//! process may already have taken over, so this one stops serving
-//! instead of competing.
+//! removed by a temp cleaner). It only reads the peer's uid before it
+//! admits a connection against the server's caps; every admitted client
+//! gets its own short-lived thread with a deadline for each exchange,
+//! and connections over the caps are answered "busy" at once instead of
+//! waiting in the listen queue. The loop also checks every few seconds
+//! that the lock file and the socket on disk are still the ones this
+//! process owns: a deleted socket is bound again, a deleted lock means
+//! another process may already have taken over, so this one stops
+//! serving instead of competing.
 
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod dir;
 
 use self::dir::EndpointDir;
-use super::credentials::Gate;
-use super::{
-    AccessPolicy, CONNECT_ATTEMPTS, CONNECT_BACKOFF, ClientSlots, EndpointError, EndpointName,
-    GroupId, Handler, Limits, PeerCredentials, UserId, answer, exchange, read_frame,
-};
-
-/// How often the accept loop wakes up when idle.
-const POLL: Duration = Duration::from_millis(200);
+use super::client::CONNECT_BACKOFF;
+use super::server::{Account, Core, POLL};
+use super::wire::{self, Connection, Readiness};
+use super::{AccessPolicy, EndpointError, EndpointName, GroupId, PeerCredentials, UserId};
 /// How often the loop checks that its files are still on disk.
 const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// `S_ISVTX` on a file in `$XDG_RUNTIME_DIR` exempts it from the
@@ -168,11 +166,16 @@ impl Location {
     }
 }
 
+/// The effective user of this process.
+fn euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Whether a server running as `uid` may answer a system endpoint
 /// request: root, or this user (who could run any server anyway).
 fn trusted_server(uid: u32) -> bool {
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    uid == 0 || uid == unsafe { libc::geteuid() }
+    uid == 0 || uid == euid()
 }
 
 #[expect(
@@ -215,6 +218,44 @@ pub(super) fn lookup_group(name: &str) -> Result<GroupId, EndpointError> {
             libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return Err(unknown()),
             code => {
                 return Err(EndpointError::io("looking up the group")(
+                    io::Error::from_raw_os_error(code),
+                ));
+            }
+        }
+    }
+}
+
+/// User id of the account named `name` (`getpwnam_r`, so NSS sources
+/// count).
+pub(super) fn lookup_user(name: &str) -> Result<UserId, EndpointError> {
+    let unknown = || EndpointError::UnknownUser(name.to_owned());
+    let c_name = std::ffi::CString::new(name).map_err(|_| unknown())?;
+    let mut buffer = vec![0_u8; 1024];
+    loop {
+        // SAFETY: `passwd` is plain old data, valid when zeroed.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; `buffer` is
+        // writable for its length and only referenced by `entry`, which
+        // is read before the buffer changes.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_name.as_ptr(),
+                &raw mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        match rc {
+            0 if found.is_null() => return Err(unknown()),
+            0 => return Ok(UserId::from_uid(entry.pw_uid)),
+            libc::ERANGE if buffer.len() < 1 << 20 => buffer.resize(buffer.len() * 4, 0),
+            libc::EINTR => {}
+            // POSIX lists these as "not found" spellings of some libcs.
+            libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM => return Err(unknown()),
+            code => {
+                return Err(EndpointError::io("looking up the user")(
                     io::Error::from_raw_os_error(code),
                 ));
             }
@@ -365,129 +406,300 @@ pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
     }))
 }
 
-pub(super) fn request(
-    location: &Location,
-    limits: &Limits,
-    body: &[u8],
-) -> Result<Vec<u8>, EndpointError> {
-    for _ in 0..CONNECT_ATTEMPTS {
-        if location.scope == Scope::User {
-            // Only talk to a socket this user created.
-            // SAFETY: `geteuid` takes no arguments and cannot fail.
-            let ours = fs::symlink_metadata(&location.socket)
-                .map(|meta| meta.uid() == unsafe { libc::geteuid() });
-            if matches!(ours, Ok(false)) {
-                return Err(EndpointError::ForeignOwner);
-            }
-        }
-        match UnixStream::connect(&location.socket) {
-            Ok(mut stream) => {
-                if location.scope == Scope::System {
-                    // Whoever bound the socket answers: it must be root or
-                    // this user, never a squatter.
-                    let server = peer_credentials(&stream)
-                        .map_err(EndpointError::io("checking who serves the endpoint"))?;
-                    if !trusted_server(server.user().uid()) {
-                        return Err(EndpointError::ForeignOwner);
-                    }
-                }
-                stream
-                    .set_write_timeout(Some(limits.request_budget))
-                    .and_then(|()| stream.set_read_timeout(Some(limits.reply_wait)))
-                    .map_err(EndpointError::io("configuring the socket"))?;
-                return exchange(&mut stream, body, limits);
-            }
-            // The owner holds the lock but is not listening yet.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                thread::sleep(CONNECT_BACKOFF);
-            }
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(EndpointError::AccessDenied);
-            }
-            Err(err) => {
-                return Err(EndpointError::io("connecting to the endpoint")(err));
-            }
+/// A `sockaddr_un` for `path`.
+fn socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    // SAFETY: `sockaddr_un` is plain old data, valid when zeroed.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    // Room for the terminating NUL.
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "socket path {} is too long or not a C string",
+                path.display()
+            ),
+        ));
+    }
+    for (slot, &byte) in addr.sun_path.iter_mut().zip(bytes) {
+        *slot = libc::c_char::from_ne_bytes([byte]);
+    }
+    addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX)
+        .map_err(|_| io::Error::other("AF_UNIX does not fit sa_family_t"))?;
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let len = libc::socklen_t::try_from(len).map_err(|_| io::Error::other("address length"))?;
+    #[cfg(target_vendor = "apple")]
+    {
+        addr.sun_len = u8::try_from(len).map_err(|_| io::Error::other("address length"))?;
+    }
+    Ok((addr, len))
+}
+
+/// A new non-blocking, close-on-exec stream socket.
+fn stream_socket() -> io::Result<OwnedFd> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = libc::SOCK_STREAM;
+    // SAFETY: plain call; the result is checked below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `socket` just returned this descriptor; nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: the descriptor is valid; these `fcntl`s only set flags.
+        let ok = unsafe {
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) == 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
         }
     }
-    Err(EndpointError::NotListening)
+    Ok(fd)
+}
+
+/// Milliseconds to `deadline` for `poll`, rounded up, at least 0.
+fn poll_millis(wait: Duration) -> libc::c_int {
+    let millis = wait.as_nanos().div_ceil(1_000_000);
+    libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX)
+}
+
+/// Wait up to `wait` for `events` on `fd`; the returned events, or 0.
+fn poll_fd(fd: libc::c_int, events: libc::c_short, wait: Duration) -> io::Result<libc::c_short> {
+    let mut entry = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `entry` is one valid `pollfd`.
+        let rc = unsafe { libc::poll(&raw mut entry, 1, poll_millis(wait)) };
+        if rc >= 0 {
+            return Ok(if rc == 0 { 0 } else { entry.revents });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Why one connection attempt failed.
+enum Attempt {
+    /// Nobody listens yet; retry.
+    NotListening,
+    /// The listener's queue is full; retry.
+    Busy,
+    Failed(EndpointError),
+}
+
+/// One non-blocking `connect`, waiting no later than `window` for it to
+/// complete. A full listen queue fails right away (`EAGAIN` on Linux,
+/// `ECONNREFUSED` on BSDs) instead of blocking the requester.
+fn connect_once(
+    addr: &libc::sockaddr_un,
+    len: libc::socklen_t,
+    window: Instant,
+) -> Result<UnixStream, Attempt> {
+    let io_failed = |err| Attempt::Failed(EndpointError::io("connecting to the endpoint")(err));
+    let fd = stream_socket().map_err(io_failed)?;
+    // SAFETY: `addr` is a valid `sockaddr_un` of `len` bytes.
+    let rc = unsafe { libc::connect(fd.as_raw_fd(), std::ptr::from_ref(addr).cast(), len) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINPROGRESS | libc::EINTR) => {
+                let left = window.saturating_duration_since(Instant::now());
+                let ready = poll_fd(fd.as_raw_fd(), libc::POLLOUT, left).map_err(io_failed)?;
+                if ready == 0 {
+                    return Err(Attempt::Busy);
+                }
+                let mut code: libc::c_int = 0;
+                let mut code_len = libc::socklen_t::try_from(size_of::<libc::c_int>())
+                    .map_err(|_| io_failed(io::Error::other("int size")))?;
+                // SAFETY: `code` and `code_len` are valid out-pointers sized
+                // for `SO_ERROR`.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut code).cast(),
+                        &raw mut code_len,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io_failed(io::Error::last_os_error()));
+                }
+                if code != 0 {
+                    return Err(classify_connect(io::Error::from_raw_os_error(code)));
+                }
+            }
+            _ => return Err(classify_connect(err)),
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false).map_err(io_failed)?;
+    no_sigpipe(&stream).map_err(io_failed)?;
+    Ok(stream)
+}
+
+fn classify_connect(err: io::Error) -> Attempt {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ECONNREFUSED) => Attempt::NotListening,
+        Some(libc::EAGAIN) => Attempt::Busy,
+        Some(libc::EACCES | libc::EPERM) => Attempt::Failed(EndpointError::AccessDenied),
+        _ => Attempt::Failed(EndpointError::io("connecting to the endpoint")(err)),
+    }
+}
+
+/// Connect to `path`, retrying until `window` while nobody listens or
+/// the listen queue is full.
+fn connect_path(path: &Path, window: Instant) -> Result<UnixStream, EndpointError> {
+    let (addr, len) = socket_address(path).map_err(EndpointError::io("naming the socket"))?;
+    loop {
+        let busy = match connect_once(&addr, len, window) {
+            Ok(stream) => return Ok(stream),
+            Err(Attempt::Failed(err)) => return Err(err),
+            Err(Attempt::NotListening) => false,
+            Err(Attempt::Busy) => true,
+        };
+        if Instant::now() + CONNECT_BACKOFF >= window {
+            return Err(if busy {
+                EndpointError::Busy
+            } else {
+                EndpointError::NotListening
+            });
+        }
+        thread::sleep(CONNECT_BACKOFF);
+    }
+}
+
+/// Connect to the server of `location` and check who it is: only this
+/// user (per-user endpoint), or root and this user (system endpoint) may
+/// answer, never a squatter.
+pub(super) fn connect(location: &Location, window: Instant) -> Result<Stream, EndpointError> {
+    let stream = connect_path(&location.socket, window)?;
+    let server =
+        peer_uid(&stream).map_err(EndpointError::io("checking who serves the endpoint"))?;
+    let trusted = match location.scope {
+        Scope::User => server == euid(),
+        Scope::System => trusted_server(server),
+    };
+    if trusted {
+        Ok(Stream(stream))
+    } else {
+        Err(EndpointError::ForeignOwner)
+    }
 }
 
 /// A socket timeout surfaces as `WouldBlock`; call it what it is.
 fn timed_out(err: io::Error) -> io::Error {
     if err.kind() == io::ErrorKind::WouldBlock {
-        io::Error::new(io::ErrorKind::TimedOut, "request deadline")
+        io::Error::new(io::ErrorKind::TimedOut, "deadline")
     } else {
         err
     }
 }
 
-/// A connected client with a deadline: every read and write gets the
-/// time that is left, so a client sending a byte at a time cannot hold
-/// its handler past the request budget. Re-armed before the reply, so
-/// the handler's own run time does not eat into it.
-struct Deadline {
-    stream: UnixStream,
-    until: Instant,
+/// Write to `stream` without raising `SIGPIPE` when the peer is gone
+/// (a host process embedding this library may not ignore the signal):
+/// `MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` (set by [`no_sigpipe`])
+/// elsewhere.
+fn send(stream: &UnixStream, buf: &[u8]) -> io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::MSG_NOSIGNAL;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = 0;
+    // SAFETY: `buf` is readable for its length; the descriptor is owned
+    // by `stream`.
+    let sent = unsafe { libc::send(stream.as_raw_fd(), buf.as_ptr().cast(), buf.len(), flags) };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
-impl Deadline {
-    fn remaining(&self) -> io::Result<Duration> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline"))
-        } else {
-            Ok(left)
+/// Keep writes to `stream` from raising `SIGPIPE` where `send` has no
+/// per-call flag for it.
+#[cfg(target_vendor = "apple")]
+fn no_sigpipe(stream: &UnixStream) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    let len = libc::socklen_t::try_from(size_of::<libc::c_int>())
+        .map_err(|_| io::Error::other("int size"))?;
+    // SAFETY: `on` is a valid `int` option value of `len` bytes; the
+    // descriptor is owned by `stream`.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const on).cast(),
+            len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Linux and Android pass `MSG_NOSIGNAL` to every `send` instead.
+#[cfg(not(target_vendor = "apple"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the macOS variant, which can fail"
+)]
+const fn no_sigpipe(_stream: &UnixStream) -> io::Result<()> {
+    Ok(())
+}
+
+/// One end of a connection: a blocking socket whose every call gets the
+/// time left until its deadline as `SO_RCVTIMEO` / `SO_SNDTIMEO`.
+#[derive(Debug)]
+pub(super) struct Stream(UnixStream);
+
+impl Connection for Stream {
+    fn read_until(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        self.0.set_read_timeout(Some(wire::remaining(deadline)?))?;
+        self.0.read(buf).map_err(timed_out)
+    }
+
+    fn write_until(&mut self, buf: &[u8], deadline: Instant) -> io::Result<usize> {
+        self.0.set_write_timeout(Some(wire::remaining(deadline)?))?;
+        send(&self.0, buf).map_err(timed_out)
+    }
+
+    fn readiness(&mut self, wait: Duration) -> io::Result<Readiness> {
+        let events = poll_fd(self.0.as_raw_fd(), libc::POLLIN, wait)?;
+        if events == 0 {
+            return Ok(Readiness::Idle);
         }
-    }
-}
-
-impl Read for Deadline {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(buf).map_err(timed_out)
-    }
-}
-
-impl Write for Deadline {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(buf).map_err(timed_out)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-struct Shared {
-    stop: AtomicBool,
-    alive: AtomicBool,
-    slots: ClientSlots,
-    limits: Limits,
-    handler: Handler,
-    gate: Gate,
-}
-
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shared")
-            .field("stop", &self.stop)
-            .field("alive", &self.alive)
-            .field("slots", &self.slots)
-            .field("limits", &self.limits)
-            .field("gate", &self.gate)
-            .finish_non_exhaustive()
+        let mut byte = [0_u8; 1];
+        // SAFETY: `byte` is writable for one byte; the descriptor is owned
+        // by the stream. `MSG_PEEK` leaves the byte for the next read.
+        let peeked = unsafe {
+            libc::recv(
+                self.0.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        Ok(match peeked {
+            0 => Readiness::Closed,
+            1.. => Readiness::Readable,
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Readiness::Idle,
+            _ => Readiness::Closed,
+        })
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Server {
-    shared: Arc<Shared>,
+    core: Arc<Core>,
     thread: Option<JoinHandle<()>>,
     /// Dropped after the accept loop removed the socket, so the next
     /// owner never sees our socket without our lock.
@@ -495,12 +707,7 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub(super) fn spawn(
-        endpoint: Endpoint,
-        limits: Limits,
-        handler: Handler,
-        gate: Gate,
-    ) -> Result<Self, EndpointError> {
+    pub(super) fn spawn(endpoint: Endpoint, core: Arc<Core>) -> Result<Self, EndpointError> {
         let Endpoint {
             listener,
             socket_id,
@@ -512,18 +719,10 @@ impl Server {
             .metadata()
             .map(|meta| FileId::from(&meta))
             .map_err(EndpointError::io("reading the endpoint lock"))?;
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            alive: AtomicBool::new(true),
-            slots: ClientSlots::new(limits.max_clients),
-            limits,
-            handler,
-            gate,
-        });
         let thread = thread::Builder::new()
             .name("istmo-endpoint".to_owned())
             .spawn({
-                let shared = Arc::clone(&shared);
+                let core = Arc::clone(&core);
                 move || {
                     let mut state = Serving {
                         listener,
@@ -532,20 +731,20 @@ impl Server {
                         location,
                         dir,
                     };
-                    state.run(&shared);
-                    shared.alive.store(false, Ordering::Release);
+                    state.run(&core);
+                    core.mark_dead();
                 }
             })
             .map_err(EndpointError::io("spawning the endpoint thread"))?;
         Ok(Self {
-            shared,
+            core,
             thread: Some(thread),
             _lock: lock,
         })
     }
 
     pub(super) fn is_alive(&self) -> bool {
-        self.shared.alive.load(Ordering::Acquire)
+        self.core.is_alive()
     }
 }
 
@@ -561,23 +760,16 @@ struct Serving {
 impl Serving {
     /// Accept until asked to stop, then remove the socket if it is still
     /// ours: a later owner may own the name once our lock was lost.
-    fn run(&mut self, shared: &Arc<Shared>) {
+    fn run(&mut self, core: &Arc<Core>) {
         let mut last_check = Instant::now();
-        while !shared.stop.load(Ordering::Acquire) {
-            // With every handler busy, leave new connections in the kernel
-            // backlog: the requester waits for its reply instead of being
-            // reset.
-            let accepted = if shared.slots.is_full() {
-                Err(io::ErrorKind::WouldBlock.into())
-            } else {
-                self.listener.accept()
-            };
-            match accepted {
-                Ok((stream, _)) => serve(stream, shared),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
+        while !core.is_stopping() {
+            match poll_fd(self.listener.as_raw_fd(), libc::POLLIN, POLL) {
+                Ok(0) => {}
+                Ok(_) => self.accept_all(core),
                 Err(err) => {
-                    // EMFILE and friends: back off instead of spinning.
-                    tracing::warn!(target: "istmo.endpoint", %err, "accept failed");
+                    if core.warn.allow() {
+                        tracing::warn!(target: "istmo.endpoint", %err, "waiting for clients failed");
+                    }
                     thread::sleep(POLL);
                 }
             }
@@ -593,6 +785,27 @@ impl Serving {
             .remove_if(&self.location.socket_name, self.socket_id)
         {
             tracing::debug!(target: "istmo.endpoint", %err, "removing the socket");
+        }
+    }
+
+    /// Take every pending connection off the queue. Connections over the
+    /// caps are told "busy" and closed at once, so the queue never fills
+    /// up with requesters waiting on a server that is not reading.
+    fn accept_all(&self, core: &Arc<Core>) {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => admit(stream, core),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    // EMFILE and friends: back off instead of spinning.
+                    if core.warn.allow() {
+                        tracing::warn!(target: "istmo.endpoint", %err, "accept failed");
+                    }
+                    thread::sleep(POLL);
+                    return;
+                }
+            }
         }
     }
 
@@ -625,81 +838,65 @@ impl Serving {
     }
 }
 
-fn serve(stream: UnixStream, shared: &Arc<Shared>) {
-    // Defence in depth: the directory or the socket mode already keeps
-    // most unwanted peers out.
-    let peer = match peer_credentials(&stream) {
-        Ok(peer) if shared.gate.admits(&peer) => peer,
-        Ok(peer) => {
-            tracing::warn!(
-                target: "istmo.endpoint",
-                uid = peer.user().uid(),
-                pid = peer.pid(),
-                "refused a request the access policy does not admit"
-            );
-            return;
-        }
+/// Admit or turn away one accepted connection. Only the peer's uid is
+/// read here, on the accept thread; groups and the policy check happen
+/// on the connection's own thread.
+fn admit(stream: UnixStream, core: &Arc<Core>) {
+    let uid = match peer_uid(&stream) {
+        Ok(uid) => uid,
         Err(err) => {
-            tracing::warn!(target: "istmo.endpoint", %err, "could not tell who connected");
+            if core.warn.allow() {
+                tracing::warn!(target: "istmo.endpoint", %err, "could not tell who connected");
+            }
             return;
         }
     };
-    let Some(slot) = shared.slots.take() else {
-        tracing::warn!(target: "istmo.endpoint", "too many requests at once; dropping one");
+    let Ok(ticket) = core.admit(Account::User(UserId::from_uid(uid))) else {
+        if core.warn.allow() {
+            tracing::warn!(target: "istmo.endpoint", uid, "at capacity; turned a connection away");
+        }
+        // Never blocks: a fresh socket's buffer takes nine bytes.
+        if stream.set_nonblocking(true).is_ok() && no_sigpipe(&stream).is_ok() {
+            drop(send(&stream, &wire::BUSY_FRAME));
+        }
         return;
     };
-    let shared = Arc::clone(shared);
-    let spawned = thread::Builder::new()
-        .name("istmo-endpoint-client".to_owned())
-        .spawn(move || {
-            let _slot = slot;
-            // Stopping: no reply, so the requester can retry and reach
-            // the next owner once this process lets go of the lock.
-            if shared.stop.load(Ordering::Acquire) {
-                return;
-            }
-            let budget = shared.limits.request_budget;
-            let mut client = Deadline {
-                stream,
-                until: Instant::now() + budget,
-            };
-            let ready = client.stream.set_nonblocking(false);
-            if let Err(err) = ready {
-                tracing::warn!(target: "istmo.endpoint", %err, "configuring a client socket");
-                return;
-            }
-            let served =
-                read_frame(&mut client, shared.limits.max_message_len).and_then(|request| {
-                    answer(
-                        &mut client,
-                        &shared.handler,
-                        &peer,
-                        request,
-                        &shared.limits,
-                        |client| client.until = Instant::now() + budget,
-                    )
-                });
-            if let Err(err) = served {
-                tracing::warn!(target: "istmo.endpoint", %err, "rejected a request");
-            }
-        });
-    if let Err(err) = spawned {
-        tracing::warn!(target: "istmo.endpoint", %err, "spawning a client thread");
+    // BSDs pass the listener's `O_NONBLOCK` on to accepted sockets.
+    if let Err(err) = stream
+        .set_nonblocking(false)
+        .and_then(|()| no_sigpipe(&stream))
+    {
+        if core.warn.allow() {
+            tracing::warn!(target: "istmo.endpoint", %err, "configuring a client socket");
+        }
+        return;
+    }
+    core.spawn(Stream(stream), ticket, |conn| peer_credentials(&conn.0));
+}
+
+/// The effective uid of the process on the other end of `stream`, as of
+/// `connect` / `listen`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    peer_ucred(stream).map(|cred| cred.uid)
+}
+
+/// The effective uid of the process on the other end of `stream`, as of
+/// `connect` / `listen`.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: `uid` and `gid` are valid out-pointers; the descriptor is
+    // owned by `stream`.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) } == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
-/// `SO_PEERGROUPS` (Linux 4.13). `libc` exports it for Linux with the
-/// value of each architecture (sparc differs); its Android module lacks
-/// it, and every Android ABI uses the generic number.
-#[cfg(target_os = "linux")]
-const SO_PEERGROUPS: libc::c_int = libc::SO_PEERGROUPS;
-#[cfg(target_os = "android")]
-const SO_PEERGROUPS: libc::c_int = 59;
-
-/// Credentials of the process on the other end of `stream`, as of
-/// `connect` / `listen`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+fn peer_ucred(stream: &UnixStream) -> io::Result<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -718,9 +915,27 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
             &raw mut len,
         )
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    if rc == 0 {
+        Ok(cred)
+    } else {
+        Err(io::Error::last_os_error())
     }
+}
+
+/// `SO_PEERGROUPS` (Linux 4.13). `libc` exports it for Linux with the
+/// value of each architecture (sparc differs); its Android module lacks
+/// it, and every Android ABI uses the generic number.
+#[cfg(target_os = "linux")]
+const SO_PEERGROUPS: libc::c_int = libc::SO_PEERGROUPS;
+#[cfg(target_os = "android")]
+const SO_PEERGROUPS: libc::c_int = 59;
+
+/// Credentials of the process on the other end of `stream`, as of
+/// `connect` / `listen`. The pid is for logs only: it may belong to
+/// another process by the time anyone looks at it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+    let cred = peer_ucred(stream)?;
     let supplementary = peer_groups(stream)?;
     Ok(PeerCredentials::new(
         UserId::from_uid(cred.uid),
@@ -837,8 +1052,8 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        // The loop polls: it notices within `POLL`, no wake-up needed.
+        self.core.stop();
+        // The loop wakes up within `POLL` and removes the socket.
         if let Some(thread) = self.thread.take() {
             drop(thread.join());
         }
@@ -847,17 +1062,31 @@ impl Drop for Server {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::FileTypeExt;
 
     use super::*;
+    use crate::local_endpoint::credentials::Gate;
+    use crate::local_endpoint::server::FnService;
+    use crate::local_endpoint::wire::{Kind, Timed};
+    use crate::local_endpoint::{Limits, client};
+
+    fn euid_user() -> UserId {
+        UserId::from_uid(euid())
+    }
 
     fn test_name(name: &str) -> EndpointName {
         EndpointName::try_from(format!("istmo-test-{name}-{}", std::process::id()).as_str())
             .unwrap()
     }
 
-    fn any_user() -> Gate {
-        Gate::new(AccessPolicy::AnyUser, current_user().unwrap())
+    /// An echo server core admitting anyone, as if it ran as `server`.
+    fn echo_core(limits: Limits, server: UserId) -> Arc<Core> {
+        Core::new(
+            limits,
+            Arc::new(FnService(|_: &PeerCredentials, request| Some(request))),
+            Gate::new(AccessPolicy::AnyUser, server),
+        )
     }
 
     fn cleanup(name: &EndpointName) {
@@ -905,13 +1134,7 @@ mod tests {
         let Claim::Owner(endpoint) = claim(Location::user(&key).unwrap()).unwrap() else {
             panic!("first claim must win");
         };
-        let server = Server::spawn(
-            endpoint,
-            Limits::default(),
-            Arc::new(|_: &PeerCredentials, _| None),
-            any_user(),
-        )
-        .unwrap();
+        let server = Server::spawn(endpoint, echo_core(Limits::default(), euid_user())).unwrap();
         let paths = Location::user(&key).unwrap();
         fs::remove_file(&paths.socket).unwrap();
         let rebound = Instant::now();
@@ -942,13 +1165,7 @@ mod tests {
         let Claim::Owner(endpoint) = claim(Location::user(&key).unwrap()).unwrap() else {
             panic!("first claim must win");
         };
-        let server = Server::spawn(
-            endpoint,
-            Limits::default(),
-            Arc::new(|_: &PeerCredentials, _| None),
-            any_user(),
-        )
-        .unwrap();
+        let server = Server::spawn(endpoint, echo_core(Limits::default(), euid_user())).unwrap();
         let paths = Location::user(&key).unwrap();
         fs::remove_file(paths.dir.path().join(&paths.lock)).unwrap();
         let since = Instant::now();
@@ -1156,5 +1373,142 @@ mod tests {
         assert!(took < Duration::from_millis(500), "took {took:?}");
         let primary_again = PeerCredentials::group_list(5, [5, 3, 5, 3]);
         assert_eq!(primary_again, [5, 3].map(GroupId::from_gid));
+    }
+
+    #[test]
+    fn a_full_listen_queue_fails_within_the_connect_window() {
+        let dir = ScratchDir::new("backlog", 0o700);
+        let path = dir.0.join("full.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // Never accepted; Linux queues backlog + 1 connections.
+        // SAFETY: the descriptor is owned by `listener`.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let (addr, len) = socket_address(&path).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..64 {
+            match connect_once(&addr, len, Instant::now() + Duration::from_millis(50)) {
+                Ok(stream) => queued.push(stream),
+                Err(_) => break,
+            }
+        }
+        let started = Instant::now();
+        let window = started + Duration::from_millis(400);
+        let outcome = connect_path(&path, window);
+        let took = started.elapsed();
+        assert!(
+            matches!(
+                outcome,
+                Err(EndpointError::Busy | EndpointError::NotListening)
+            ),
+            "{outcome:?}"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "connect blocked for {took:?}"
+        );
+        drop(queued);
+    }
+
+    /// Open a subscription by hand and never read from it.
+    fn raw_subscriber(
+        path: &Path,
+        limits: &Limits,
+    ) -> (UnixStream, Result<Vec<u8>, EndpointError>) {
+        let mut stream = Stream(connect_path(path, client::connect_window()).unwrap());
+        let frame = wire::encode(Kind::Subscribe, b"", limits.max_message_len).unwrap();
+        Timed::within(&mut stream, limits.request_budget)
+            .write_all(&frame)
+            .unwrap();
+        let reply = wire::read_frame(
+            &mut Timed::within(&mut stream, limits.reply_wait),
+            limits.max_message_len,
+        )
+        .and_then(|(kind, body)| match kind {
+            Kind::Message => Ok(body),
+            Kind::Busy => Err(EndpointError::Busy),
+            Kind::Subscribe | Kind::Event => Err(EndpointError::Protocol("kind")),
+        });
+        (stream.0, reply)
+    }
+
+    #[test]
+    fn one_user_cannot_take_every_slot() {
+        if euid() == 0 {
+            // Root is exempt from the per-user cap.
+            return;
+        }
+        let dir = ScratchDir::new("per-uid", 0o700);
+        let location = dir.location(&AccessPolicy::AnyUser);
+        let Claim::Owner(endpoint) = claim(location.clone()).unwrap() else {
+            panic!("first claim must win");
+        };
+        let limits = Limits {
+            max_clients_per_user: 2,
+            ..Limits::default()
+        };
+        // Pretend the server runs as someone else, so this user is capped.
+        let core = echo_core(limits, UserId::from_uid(euid() + 1));
+        let server = Server::spawn(endpoint, Arc::clone(&core)).unwrap();
+        let publisher = core.publisher();
+
+        let (first, reply) = raw_subscriber(location.socket_path(), &limits);
+        reply.unwrap();
+        let (_second, reply) = raw_subscriber(location.socket_path(), &limits);
+        reply.unwrap();
+        let (_third, reply) = raw_subscriber(location.socket_path(), &limits);
+        assert!(matches!(reply, Err(EndpointError::Busy)), "{reply:?}");
+        // Requests of this user are turned away too, after retrying.
+        let quick = Limits {
+            reply_wait: Duration::from_millis(300),
+            ..limits
+        };
+        assert!(matches!(
+            client::request(&location, &quick, b"x"),
+            Err(EndpointError::Busy)
+        ));
+        assert_eq!(publisher.subscribers(), 2);
+
+        // A subscriber that hangs up gives its slot back promptly.
+        drop(first);
+        let since = Instant::now();
+        while publisher.subscribers() > 1 {
+            assert!(since.elapsed() < POLL * 10, "slot never came back");
+            thread::sleep(POLL / 4);
+        }
+        assert_eq!(client::request(&location, &limits, b"ok").unwrap(), b"ok");
+        drop(server);
+    }
+
+    #[test]
+    fn a_subscriber_that_stops_reading_is_dropped_without_blocking_the_publisher() {
+        let dir = ScratchDir::new("slow", 0o700);
+        let location = dir.location(&AccessPolicy::AnyUser);
+        let Claim::Owner(endpoint) = claim(location.clone()).unwrap() else {
+            panic!("first claim must win");
+        };
+        let limits = Limits {
+            event_queue: 4,
+            ..Limits::default()
+        };
+        let core = echo_core(limits, euid_user());
+        let _server = Server::spawn(endpoint, Arc::clone(&core)).unwrap();
+        let publisher = core.publisher();
+        let (stalled, reply) = raw_subscriber(location.socket_path(), &limits);
+        reply.unwrap();
+        let event = vec![7_u8; 64 * 1024];
+        let started = Instant::now();
+        for _ in 0..200 {
+            publisher.publish(&event).unwrap();
+            if publisher.subscribers() == 0 {
+                break;
+            }
+        }
+        assert_eq!(publisher.subscribers(), 0, "the stalled subscriber stayed");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "publishing blocked for {:?}",
+            started.elapsed()
+        );
+        drop(stalled);
     }
 }

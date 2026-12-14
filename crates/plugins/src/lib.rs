@@ -137,10 +137,13 @@ pub use crate::early::{EarlyStream, LatestClient, LatestPublisher, LatestValue};
 pub use crate::lifecycle::{
     AppLifecycle, LIFECYCLE_CHANNEL, LIFECYCLE_PLUGIN_ID, LifecycleState, LifecycleStream,
 };
+#[cfg(target_os = "windows")]
+pub use crate::local_endpoint::IntegrityLevel;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use crate::local_endpoint::{
-    AccessCheck, AccessPolicy, EndpointClaim, EndpointError, EndpointName, GroupId, LocalEndpoint,
-    LocalServer, OwnedEndpoint, PeerCredentials, SystemEndpoint, SystemServer, UserId,
+    AccessCheck, AccessPolicy, EndpointClaim, EndpointError, EndpointName, EventPublisher, GroupId,
+    LocalEndpoint, LocalServer, OwnedEndpoint, PeerCredentials, Service, Subscriber, Subscription,
+    SystemEndpoint, SystemServer, UserId,
 };
 pub use crate::network_state::{
     LinkKind, NETWORK_STATE_CHANNEL, NETWORK_STATE_PLUGIN_ID, NetworkState, NetworkStateClient,

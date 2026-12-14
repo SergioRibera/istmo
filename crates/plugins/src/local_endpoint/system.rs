@@ -2,14 +2,17 @@
 //! other local users, with the peer's credentials checked on every
 //! connection.
 
+use std::future::Future;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::credentials::Gate;
+use super::server::{Core, FnService};
 use super::{
-    AccessPolicy, EndpointError, EndpointName, Limits, PeerCredentials, UserId, check_len, platform,
+    AccessPolicy, EndpointError, EndpointName, EventPublisher, Limits, PeerCredentials, Service,
+    Subscription, UserId, client, limit_builders, platform,
 };
 
 /// A machine-wide endpoint served by a system service to other users.
@@ -29,34 +32,76 @@ use super::{
 ///   but never the right to create pipe instances, so nobody but the
 ///   server's user, `SYSTEM` and administrators can serve the name.
 ///
-/// The server checks every connection's [`PeerCredentials`] against the
-/// policy before it reads the request (Windows reads the request first:
-/// a pipe client can only be impersonated after it has written) and
-/// hands them to the handler. Requesters trust only a server running as
-/// the system account, an administrator or themselves, so a squatter
-/// cannot answer in the service's place.
+/// Every connection is admitted against per-user and global caps
+/// ([`Self::with_max_clients_per_user`], [`Self::with_max_clients`],
+/// [`Self::with_max_subscribers`]) before anything is read from it; its
+/// [`PeerCredentials`] are then checked against the policy and handed
+/// to the handler. Every read and write on both ends has a deadline.
+/// Requesters trust only a server running as the system account, an
+/// administrator or themselves, so a squatter cannot answer in the
+/// service's place.
+///
+/// # Per-request authorization
+///
+/// The usual shape for a privileged daemon: the endpoint is open to
+/// every local user ([`AccessPolicy::AnyUser`]), anyone may read, and
+/// the handler decides per request who may change state — here
+/// administrators and an "operator" account the daemon's own
+/// configuration names (istmo has no notion of it):
 ///
 /// ```no_run
-/// use istmo_plugins::{AccessPolicy, EndpointName, GroupId, SystemEndpoint};
+/// use istmo_plugins::{AccessPolicy, EndpointName, PeerCredentials, SystemEndpoint, UserId};
+///
+/// /// The daemon's own setting, e.g. read from its config file.
+/// struct Config {
+///     operator: Option<String>,
+/// }
+///
+/// fn may_change_state(peer: &PeerCredentials, operator: Option<&UserId>) -> bool {
+///     peer.is_admin() || operator.is_some_and(|operator| peer.user() == operator)
+/// }
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let endpoint = SystemEndpoint::from(EndpointName::try_from("rs.example.daemon")?);
+/// let config = Config { operator: Some("alice".to_owned()) };
+/// // Resolved once at startup: a renamed or recreated account needs a
+/// // restart (or a config reload that resolves it again).
+/// let operator = config.operator.as_deref().map(UserId::lookup).transpose()?;
 ///
-/// // The service (root / LocalSystem): members of `example` may connect.
-/// let policy = AccessPolicy::Group(GroupId::lookup("example")?);
-/// let _server = endpoint.serve(policy, |peer, request| {
-///     // Tag the connection: only administrators may change settings.
-///     if request.starts_with(b"set ") && !peer.is_admin() {
-///         return Some(b"denied".to_vec());
-///     }
-///     Some(b"ok".to_vec())
+/// let endpoint = SystemEndpoint::from(EndpointName::try_from("rs.example.daemon")?);
+/// let server = endpoint.serve(AccessPolicy::AnyUser, move |peer, request| {
+///     Some(match request.as_slice() {
+///         b"status" => b"up".to_vec(),
+///         b"connect" | b"disconnect" if may_change_state(peer, operator.as_ref()) => {
+///             // … change the state …
+///             b"ok".to_vec()
+///         }
+///         b"connect" | b"disconnect" => b"denied: not an administrator or the operator".to_vec(),
+///         _ => b"unknown request".to_vec(),
+///     })
 /// })?;
 ///
-/// // The per-user app.
+/// // Push state changes to every app that subscribed.
+/// let events = server.publisher();
+/// events.publish(b"state: connected")?;
+///
+/// // The per-user app: one request, then a stream of events.
 /// let reply = endpoint.request(b"status")?;
+/// let subscription = endpoint.subscribe(b"state")?;
+/// while let Ok(event) = subscription.recv() {
+///     // … update the UI …
+/// #   let _ = event;
+/// #   break;
+/// }
+/// # let _ = reply;
 /// # Ok(())
 /// # }
 /// ```
+///
+/// From async code use [`Self::request_async`] and
+/// [`Subscription::recv_async`]; they work on any executor. A handler
+/// that must call into the daemon's async runtime can block on it from
+/// its own thread (for example tokio's `Handle::block_on`): handlers
+/// run on threads of their own, never on the runtime's.
 #[derive(Debug, Clone)]
 pub struct SystemEndpoint {
     name: EndpointName,
@@ -78,37 +123,7 @@ impl From<EndpointName> for SystemEndpoint {
 }
 
 impl SystemEndpoint {
-    /// Largest request or reply body, in bytes. Default 1 MiB.
-    #[must_use]
-    pub const fn with_max_message_len(mut self, len: u32) -> Self {
-        self.limits.max_message_len = len;
-        self
-    }
-
-    /// Requests the server handles at once; more wait in the OS queue
-    /// (Unix) or are turned away (Windows). Default 8, at least 1.
-    #[must_use]
-    pub fn with_max_clients(mut self, clients: usize) -> Self {
-        self.limits.max_clients = clients.max(1);
-        self
-    }
-
-    /// Total time the server gives one requester to send its whole
-    /// request. Default 1.5 s. Unix only: synchronous Windows pipes have
-    /// no read timeout.
-    #[must_use]
-    pub const fn with_request_budget(mut self, budget: Duration) -> Self {
-        self.limits.request_budget = budget;
-        self
-    }
-
-    /// How long [`Self::request`] waits for the reply once the request
-    /// is sent. Default 5 s.
-    #[must_use]
-    pub const fn with_reply_wait(mut self, wait: Duration) -> Self {
-        self.limits.reply_wait = wait;
-        self
-    }
+    limit_builders!();
 
     /// Directory holding the socket and its lock file, instead of `/run`
     /// (Linux) or `/var/run/istmo` (macOS, created `0755` by the server
@@ -146,13 +161,15 @@ impl SystemEndpoint {
     }
 
     /// Serve the name on background threads until the returned server is
-    /// dropped.
+    /// dropped, answering requests with `handler`.
     ///
     /// Each connection whose [`PeerCredentials`] `policy` admits runs
     /// `handler` on a thread of its own (at most
     /// [`Self::with_max_clients`] at once); refused connections are
     /// closed without a reply. The handler returns the reply body, or
-    /// `None` to close the connection without one.
+    /// `None` to close the connection without one. Admitted peers may
+    /// also subscribe to the events of [`SystemServer::publisher`]; use
+    /// [`Self::serve_service`] to decide who may.
     ///
     /// # Errors
     ///
@@ -166,22 +183,40 @@ impl SystemEndpoint {
         policy: AccessPolicy,
         handler: impl Fn(&PeerCredentials, Vec<u8>) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Result<SystemServer, EndpointError> {
+        self.serve_service(policy, FnService(handler))
+    }
+
+    /// [`Self::serve`] with a [`Service`], which also decides on event
+    /// subscriptions and their snapshots.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::serve`].
+    pub fn serve_service(
+        &self,
+        policy: AccessPolicy,
+        service: impl Service,
+    ) -> Result<SystemServer, EndpointError> {
         let location = self.location(&policy)?;
         let platform::Claim::Owner(endpoint) = platform::claim(location)? else {
             return Err(EndpointError::AlreadyServed);
         };
         let gate = Gate::new(policy, UserId::current()?);
-        let server = platform::Server::spawn(endpoint, self.limits, Arc::new(handler), gate)?;
-        Ok(SystemServer(server))
+        let core = Core::new(self.limits, Arc::new(service), gate);
+        let server = platform::Server::spawn(endpoint, Arc::clone(&core))?;
+        Ok(SystemServer { server, core })
     }
 
     /// Send `body` to the server and return its reply.
     ///
-    /// Retries for about two seconds while nobody listens.
+    /// Retries for about two seconds while nobody listens or the server
+    /// is at capacity.
     ///
     /// # Errors
     ///
     /// - [`EndpointError::NotListening`] — no server came up in time.
+    /// - [`EndpointError::Busy`] — the server stayed at capacity (for
+    ///   everyone, or for this user).
     /// - [`EndpointError::AccessDenied`] — the OS refused the connection
     ///   (the policy does not include this user).
     /// - [`EndpointError::ForeignOwner`] — the endpoint is served by a
@@ -193,11 +228,58 @@ impl SystemEndpoint {
     /// - [`EndpointError::TooLarge`] / [`EndpointError::Io`] /
     ///   [`EndpointError::Protocol`] — the exchange failed.
     pub fn request(&self, body: &[u8]) -> Result<Vec<u8>, EndpointError> {
-        check_len(body.len(), self.limits.max_message_len)?;
-        // The requester side never shapes OS permissions: any policy
-        // resolves to the same location.
-        let location = self.location(&AccessPolicy::AnyUser)?;
-        platform::request(&location, &self.limits, body)
+        client::request(&self.client_location()?, &self.limits, body)
+    }
+
+    /// [`Self::request`] for async code, on any executor: the exchange
+    /// starts right away on a thread of its own and the future resolves
+    /// with its outcome. Dropping the future abandons the reply; the
+    /// thread still ends within the endpoint's deadlines.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::request`].
+    pub fn request_async(
+        &self,
+        body: &[u8],
+    ) -> impl Future<Output = Result<Vec<u8>, EndpointError>> + Send + 'static {
+        let location = self.client_location();
+        let limits = self.limits;
+        let body = body.to_vec();
+        client::off_thread(move || client::request(&location?, &limits, &body))
+    }
+
+    /// Subscribe to the events the server publishes
+    /// ([`SystemServer::publisher`]). `topics` is handed to the server's
+    /// [`Service::subscribe`] and kept with the subscription.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::request`]; [`EndpointError::NoReply`] also when the
+    /// server refused the subscription.
+    pub fn subscribe(&self, topics: &[u8]) -> Result<Subscription, EndpointError> {
+        client::subscribe(&self.client_location()?, &self.limits, topics)
+    }
+
+    /// [`Self::subscribe`] for async code, on any executor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::subscribe`].
+    pub fn subscribe_async(
+        &self,
+        topics: &[u8],
+    ) -> impl Future<Output = Result<Subscription, EndpointError>> + Send + 'static {
+        let location = self.client_location();
+        let limits = self.limits;
+        let topics = topics.to_vec();
+        client::off_thread(move || client::subscribe(&location?, &limits, &topics))
+    }
+
+    /// The requester side never shapes OS permissions: any policy
+    /// resolves to the same location.
+    fn client_location(&self) -> Result<platform::Location, EndpointError> {
+        self.location(&AccessPolicy::AnyUser)
     }
 
     #[cfg_attr(
@@ -226,14 +308,23 @@ impl SystemEndpoint {
 /// A running system endpoint server. Dropping it stops serving and frees
 /// the name.
 #[derive(Debug)]
-pub struct SystemServer(platform::Server);
+pub struct SystemServer {
+    server: platform::Server,
+    core: Arc<Core>,
+}
 
 impl SystemServer {
     /// Whether the server still accepts requests. Turns `false` when the
     /// endpoint is lost (its lock file removed, the pipe failed).
     #[must_use]
     pub fn is_serving(&self) -> bool {
-        self.0.is_alive()
+        self.server.is_alive()
+    }
+
+    /// Sends events to the subscribed clients.
+    #[must_use]
+    pub fn publisher(&self) -> EventPublisher {
+        self.core.publisher()
     }
 }
 
@@ -381,5 +472,49 @@ mod tests {
             endpoint.request(b"anyone?"),
             Err(EndpointError::NotListening)
         ));
+    }
+
+    /// Readable by everyone; subscriptions to `admin` only for
+    /// administrators; a snapshot of the state on subscribe.
+    struct Daemon;
+
+    impl Service for Daemon {
+        fn request(&self, _peer: &PeerCredentials, request: Vec<u8>) -> Option<Vec<u8>> {
+            Some(request)
+        }
+
+        fn subscribe(&self, peer: &PeerCredentials, topics: &[u8]) -> Option<Vec<u8>> {
+            (topics != b"admin" || peer.is_admin()).then(|| b"state: idle".to_vec())
+        }
+    }
+
+    #[test]
+    fn services_decide_on_subscriptions_and_events_follow_topics() {
+        let dir = TestDir::new("service");
+        let endpoint = dir.endpoint();
+        let server = endpoint
+            .serve_service(AccessPolicy::AnyUser, Daemon)
+            .unwrap();
+        let publisher = server.publisher();
+
+        let state = endpoint.subscribe(b"state").unwrap();
+        assert_eq!(state.snapshot(), b"state: idle");
+        let other = endpoint.subscribe(b"other").unwrap();
+        if me().0 != 0 {
+            assert!(matches!(
+                endpoint.subscribe(b"admin"),
+                Err(EndpointError::NoReply)
+            ));
+        }
+        let sent = publisher
+            .publish_to(b"state: up", |subscriber| subscriber.topics() == b"state")
+            .unwrap();
+        assert_eq!(sent, 1);
+        assert_eq!(state.recv().unwrap(), b"state: up");
+        assert_eq!(
+            other.recv_timeout(Duration::from_millis(100)).unwrap(),
+            None
+        );
+        assert_eq!(endpoint.request(b"ping").unwrap(), b"ping");
     }
 }

@@ -10,75 +10,90 @@
 //!   RDP and console desktops apart. System endpoints are
 //!   `\\.\pipe\<name>`, one name for every user.
 //! - **Trust** — the pipe gets an explicit DACL (the default one also
-//!   lets everyone read, enough to occupy the server):
-//!   per-user endpoints grant the user and `SYSTEM`; system endpoints
-//!   grant `SYSTEM`, administrators and the server's user everything and
-//!   the policy's clients read/write only, never the right to create
-//!   pipe instances. `PIPE_REJECT_REMOTE_CLIENTS` keeps SMB clients out.
-//!   The server reads each request, impersonates the client to read its
-//!   token (user, enabled groups) and checks it against the access
-//!   policy before handling it. Another user could still create a pipe
-//!   with the name first: a requester opens it with
-//!   `SECURITY_IDENTIFICATION` (the server cannot act as it) and checks
-//!   who serves it before it sends anything — the same user for a
-//!   per-user endpoint, the pipe's owner for a system one.
-//! - **Liveness** — each client is served on its own thread, so the
-//!   accept loop is back in `ConnectNamedPipe` right away and a stalled
-//!   client only parks its own thread. Synchronous pipe reads have no
-//!   timeout; such a thread stays parked until the client goes away.
-//!   Shutdown never joins the loop: it flags it, nudges it with one
-//!   connection and lets the thread end on its own, so quitting the app
-//!   cannot hang on the pipe.
+//!   lets everyone read, enough to occupy the server) that denies
+//!   network logons outright: per-user endpoints grant the user and
+//!   `SYSTEM`; system endpoints grant `SYSTEM`, administrators and the
+//!   server's user everything and the policy's clients read/write only,
+//!   never the right to create pipe instances.
+//!   `PIPE_REJECT_REMOTE_CLIENTS` keeps SMB clients out as well. Another
+//!   user could still create a pipe with the name first: a requester
+//!   opens it with `SECURITY_IDENTIFICATION` (the server cannot act as
+//!   it) and checks who serves it before it sends anything — the same
+//!   user for a per-user endpoint, the pipe's owner for a system one.
+//! - **Admission** — every connection is charged to the user of the
+//!   client process (read from the process before anything is read from
+//!   the pipe) against the server's caps, on the accept thread. Only
+//!   then does a thread of its own read the 9-byte frame header,
+//!   impersonate the client (Windows allows it only after reading from
+//!   the pipe), check its token against the policy, and read the body.
+//! - **Liveness** — every handle is overlapped: each read, write and
+//!   connect waits on an event with a deadline and is cancelled
+//!   (`CancelIoEx`) when it passes, so no client can park a server
+//!   thread, and a reply is followed by a bounded wait for the client to
+//!   hang up (closing a pipe discards what the client has not read yet)
+//!   instead of an unbounded `FlushFileBuffers`. The accept loop waits on
+//!   a stop event too; dropping the server joins it.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_IO_PENDING, ERROR_NONE_MAPPED, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, LookupAccountNameW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, RevertToSelf, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias,
-    SidTypeGroup, SidTypeWellKnownGroup, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    TOKEN_USER, TokenGroups, TokenUser,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted,
+    LookupAccountNameW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
+    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, SidTypeGroup, SidTypeUser,
+    SidTypeWellKnownGroup, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, PIPE_ACCESS_DUPLEX,
-    SECURITY_IDENTIFICATION,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA,
+    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows_sys::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcess, OpenProcessToken,
-    OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, INFINITE, OpenProcess,
+    OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 
-use super::credentials::{ADMINISTRATORS_SID, Gate, SYSTEM_SID};
-use super::{
-    AccessPolicy, CONNECT_ATTEMPTS, CONNECT_BACKOFF, ClientSlots, EndpointError, EndpointName,
-    GroupId, Handler, Limits, PeerCredentials, UserId, answer, exchange, read_frame,
-};
+use super::client::CONNECT_BACKOFF;
+use super::credentials::{ADMINISTRATORS_SID, IntegrityLevel, SYSTEM_SID, TokenTraits};
+use super::server::{Account, Core};
+use super::wire::{self, Connection, Readiness};
+use super::{AccessPolicy, EndpointError, EndpointName, GroupId, PeerCredentials, UserId};
+
+/// The client and server end of a connection have the same type.
+pub(super) type Stream = Pipe;
 
 const PIPE_BUFFER: u32 = 64 * 1024;
 /// What clients of a system endpoint may do: read, write and read the
 /// pipe's security (to check its owner), but not create instances
 /// (`FILE_CREATE_PIPE_INSTANCE` is part of `FILE_GENERIC_WRITE`).
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
+/// First ACE of every pipe DACL: no network logon gets any access, on
+/// top of `PIPE_REJECT_REMOTE_CLIENTS`.
+const DENY_NETWORK: &str = "(D;;GA;;;NU)";
 
 /// Win32 error codes are `u32`; `io::Error` stores them as `i32`.
 fn is_os_error(err: &io::Error, code: u32) -> bool {
@@ -148,9 +163,12 @@ pub(super) fn canonical_sid(sid: &str) -> io::Result<String> {
     canonical
 }
 
-/// Variable-size token information of `class`, in a buffer aligned for
-/// the structures it starts with.
-fn token_information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+/// Variable-size token information of `class`: a buffer aligned for the
+/// structures it starts with, and how many bytes of it are filled.
+fn token_information(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+) -> io::Result<(Vec<u64>, usize)> {
     let mut len = 0_u32;
     // SAFETY: a null buffer with length 0 asks for the required size.
     let sized = unsafe { GetTokenInformation(token, class, std::ptr::null_mut(), 0, &raw mut len) };
@@ -168,29 +186,55 @@ fn token_information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Resul
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(buffer)
+    let filled = (len as usize).min(buffer.len() * size_of::<u64>());
+    Ok((buffer, filled))
+}
+
+/// The `T` a token information buffer starts with, after checking that
+/// the filled part is at least that large.
+fn header<T>(buffer: &[u64], filled: usize) -> io::Result<*const T> {
+    if filled < size_of::<T>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "token information shorter than its structure",
+        ));
+    }
+    Ok(buffer.as_ptr().cast())
 }
 
 /// String SID of the user a token belongs to.
 fn token_user(token: HANDLE) -> io::Result<String> {
-    let buffer = token_information(token, TokenUser)?;
-    // SAFETY: on success the buffer starts with a `TOKEN_USER` whose SID
-    // points inside the same buffer, which outlives this read.
-    unsafe { sid_string((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    let (buffer, filled) = token_information(token, TokenUser)?;
+    let user = header::<TOKEN_USER>(&buffer, filled)?;
+    // SAFETY: the buffer starts with a whole `TOKEN_USER` (checked above)
+    // whose SID points inside the same buffer, which outlives this read.
+    unsafe { sid_string((*user).User.Sid) }
 }
 
 /// String SIDs of the groups a token uses for access checks: enabled and
 /// not deny-only (a non-elevated UAC token holds `Administrators` as
 /// deny-only).
 fn token_groups(token: HANDLE) -> io::Result<Vec<String>> {
-    let buffer = token_information(token, TokenGroups)?;
-    let header = buffer.as_ptr().cast::<TOKEN_GROUPS>();
-    // SAFETY: on success the buffer starts with a `TOKEN_GROUPS` followed
-    // by `GroupCount` entries, all inside the buffer.
+    let (buffer, filled) = token_information(token, TokenGroups)?;
+    let header = header::<TOKEN_GROUPS>(&buffer, filled)?;
+    // SAFETY: the buffer starts with a whole `TOKEN_GROUPS` (checked).
+    let count = unsafe { (*header).GroupCount } as usize;
+    let fits = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|entries| entries.checked_add(std::mem::offset_of!(TOKEN_GROUPS, Groups)))
+        .is_some_and(|end| end <= filled);
+    if !fits {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "token groups overflow their buffer",
+        ));
+    }
+    // SAFETY: `count` entries follow the header inside the filled part
+    // of the buffer (checked above).
     let groups = unsafe {
         std::slice::from_raw_parts(
             (&raw const (*header).Groups).cast::<SID_AND_ATTRIBUTES>(),
-            (*header).GroupCount as usize,
+            count,
         )
     };
     let enabled = SE_GROUP_ENABLED.cast_unsigned();
@@ -201,6 +245,42 @@ fn token_groups(token: HANDLE) -> io::Result<Vec<String>> {
         // SAFETY: every entry's SID points inside the buffer.
         .map(|group| unsafe { sid_string(group.Sid) })
         .collect()
+}
+
+/// Integrity level, restriction and `AppContainer` flags of a token.
+fn token_traits(token: HANDLE) -> io::Result<TokenTraits> {
+    // `IsTokenRestricted` returns 0 both for "no" and on failure; only
+    // the last error tells them apart.
+    // SAFETY: plain calls on a valid token handle.
+    let restricted = unsafe {
+        SetLastError(0);
+        IsTokenRestricted(token) != 0
+    };
+    let last = io::Error::last_os_error();
+    if !restricted && last.raw_os_error() != Some(0) {
+        return Err(last);
+    }
+    let (buffer, filled) = token_information(token, TokenIsAppContainer)?;
+    let flag = header::<u32>(&buffer, filled)?;
+    // SAFETY: the buffer holds at least one `u32` (checked).
+    let app_container = unsafe { *flag } != 0;
+    let (buffer, filled) = token_information(token, TokenIntegrityLevel)?;
+    let label = header::<TOKEN_MANDATORY_LABEL>(&buffer, filled)?;
+    // SAFETY: the buffer starts with a whole `TOKEN_MANDATORY_LABEL`
+    // whose SID points inside it; the sub-authority calls only read that
+    // SID, and the last index is below its count.
+    let rid = unsafe {
+        let sid = (*label).Label.Sid;
+        match *GetSidSubAuthorityCount(sid) {
+            0 => 0,
+            count => *GetSidSubAuthority(sid, u32::from(count) - 1),
+        }
+    };
+    Ok(TokenTraits {
+        integrity: IntegrityLevel::from_rid(rid),
+        restricted,
+        app_container,
+    })
 }
 
 /// String SID of the user a process runs as.
@@ -227,11 +307,30 @@ pub(super) fn current_user() -> Result<UserId, EndpointError> {
         .map_err(EndpointError::io("reading the user SID"))
 }
 
-/// SID of the group named `name` (`DOMAIN\name` or a local / well-known
-/// group name).
-pub(super) fn lookup_group(name: &str) -> Result<GroupId, EndpointError> {
-    let unknown = || EndpointError::UnknownGroup(name.to_owned());
-    let account = wide(name);
+/// `NetBIOS` name of this computer: the domain `LookupAccountNameW`
+/// reports for local accounts.
+fn computer_name() -> io::Result<String> {
+    let mut len = 0_u32;
+    // SAFETY: a null buffer with length 0 asks for the size.
+    unsafe { GetComputerNameExW(ComputerNameNetBIOS, std::ptr::null_mut(), &raw mut len) };
+    let mut name = vec![0_u16; len as usize];
+    // SAFETY: `name` holds `len` writable units.
+    if unsafe { GetComputerNameExW(ComputerNameNetBIOS, name.as_mut_ptr(), &raw mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    name.truncate(len as usize);
+    Ok(String::from_utf16_lossy(&name))
+}
+
+/// What an account name resolved to.
+struct Resolved {
+    sid: String,
+    domain: String,
+    kind: SID_NAME_USE,
+}
+
+/// `LookupAccountNameW` of `account` (NUL-terminated UTF-16).
+fn lookup_account_name(account: &[u16]) -> io::Result<Option<Resolved>> {
     let (mut sid_len, mut domain_len) = (0_u32, 0_u32);
     let mut kind: SID_NAME_USE = 0;
     // SAFETY: null buffers with zero lengths ask for the sizes.
@@ -249,10 +348,10 @@ pub(super) fn lookup_group(name: &str) -> Result<GroupId, EndpointError> {
     if sized == 0 {
         let err = io::Error::last_os_error();
         if is_os_error(&err, ERROR_NONE_MAPPED) {
-            return Err(unknown());
+            return Ok(None);
         }
         if !is_os_error(&err, ERROR_INSUFFICIENT_BUFFER) {
-            return Err(EndpointError::io("looking up the group")(err));
+            return Err(err);
         }
     }
     let mut sid = vec![0_u64; (sid_len as usize).div_ceil(size_of::<u64>())];
@@ -272,19 +371,60 @@ pub(super) fn lookup_group(name: &str) -> Result<GroupId, EndpointError> {
     };
     if ok == 0 {
         let err = io::Error::last_os_error();
-        return Err(if is_os_error(&err, ERROR_NONE_MAPPED) {
-            unknown()
+        return if is_os_error(&err, ERROR_NONE_MAPPED) {
+            Ok(None)
         } else {
-            EndpointError::io("looking up the group")(err)
-        });
+            Err(err)
+        };
     }
-    if ![SidTypeGroup, SidTypeAlias, SidTypeWellKnownGroup].contains(&kind) {
-        return Err(unknown());
-    }
+    domain.truncate(domain_len as usize);
     // SAFETY: the lookup wrote a valid SID into `sid`.
-    unsafe { sid_string(sid.as_mut_ptr().cast()) }
+    let sid = unsafe { sid_string(sid.as_mut_ptr().cast()) }?;
+    Ok(Some(Resolved {
+        sid,
+        domain: String::from_utf16_lossy(&domain),
+        kind,
+    }))
+}
+
+/// SID of the account `name` whose kind is one of `kinds`.
+///
+/// `DOMAIN\name` is looked up as written, `.\name` on this computer. An
+/// unqualified name is accepted only when it resolves on this machine
+/// (local, `BUILTIN`, `NT AUTHORITY` or well-known accounts):
+/// `LookupAccountNameW` would otherwise fall through to the domain and
+/// return a domain account that happens to share the name.
+fn lookup_account(name: &str, kinds: &[SID_NAME_USE]) -> io::Result<Option<String>> {
+    let computer = computer_name()?;
+    let qualified = name.contains('\\');
+    let spelled = name
+        .strip_prefix(".\\")
+        .map_or_else(|| name.to_owned(), |local| format!("{computer}\\{local}"));
+    let Some(resolved) = lookup_account_name(&wide(&spelled))? else {
+        return Ok(None);
+    };
+    let local_domain = ["BUILTIN", "NT AUTHORITY", "", computer.as_str()]
+        .iter()
+        .any(|domain| domain.eq_ignore_ascii_case(&resolved.domain));
+    let accepted = kinds.contains(&resolved.kind) && (qualified || local_domain);
+    Ok(accepted.then_some(resolved.sid))
+}
+
+/// SID of the group named `name` (see [`lookup_account`]).
+pub(super) fn lookup_group(name: &str) -> Result<GroupId, EndpointError> {
+    lookup_account(name, &[SidTypeGroup, SidTypeAlias, SidTypeWellKnownGroup])
+        .map_err(EndpointError::io("looking up the group"))?
         .map(GroupId::from_canonical_sid)
-        .map_err(EndpointError::io("reading the group SID"))
+        .ok_or_else(|| EndpointError::UnknownGroup(name.to_owned()))
+}
+
+/// SID of the user named `name` (see [`lookup_account`]). Well-known
+/// service accounts (`NT AUTHORITY\LocalService`) count as users.
+pub(super) fn lookup_user(name: &str) -> Result<UserId, EndpointError> {
+    lookup_account(name, &[SidTypeUser, SidTypeWellKnownGroup])
+        .map_err(EndpointError::io("looking up the user"))?
+        .map(UserId::from_canonical_sid)
+        .ok_or_else(|| EndpointError::UnknownUser(name.to_owned()))
 }
 
 /// Whether the process with `pid` runs as `sid`.
@@ -358,9 +498,9 @@ impl Drop for Impersonation {
 }
 
 /// Credentials of the client connected to `pipe` (server end). The
-/// client must have written to the pipe already: Windows refuses to
-/// impersonate it before.
-fn client_credentials(pipe: &File) -> io::Result<PeerCredentials> {
+/// server must have read from the pipe already: Windows refuses to
+/// impersonate the client before. The pid is for logs only.
+fn client_credentials(pipe: &OwnedHandle) -> io::Result<PeerCredentials> {
     let token = {
         // SAFETY: `pipe` is the server end of a connected named pipe.
         if unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle()) } == 0 {
@@ -379,18 +519,41 @@ fn client_credentials(pipe: &File) -> io::Result<PeerCredentials> {
     };
     let user = token_user(token.as_raw_handle())?;
     let groups = token_groups(token.as_raw_handle())?;
-    let mut pid = 0_u32;
-    // SAFETY: `pipe` is the server end of a connected named pipe; `pid`
-    // is a valid out-pointer.
-    let has_pid = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &raw mut pid) } != 0;
+    let traits = token_traits(token.as_raw_handle())?;
     Ok(PeerCredentials::new(
         UserId::from_canonical_sid(user),
         groups
             .into_iter()
             .map(GroupId::from_canonical_sid)
             .collect(),
-        has_pid.then_some(pid),
+        client_pid(pipe),
+        traits,
     ))
+}
+
+fn client_pid(pipe: &OwnedHandle) -> Option<u32> {
+    let mut pid = 0_u32;
+    // SAFETY: `pipe` is the server end of a connected named pipe; `pid`
+    // is a valid out-pointer.
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &raw mut pid) } != 0;
+    ok.then_some(pid)
+}
+
+/// Whom to charge a new connection to before anything is read from it:
+/// the user of the client process. Accounting only — the pid may be
+/// reused, so the impersonated token decides everything else (and the
+/// charge moves to its user if they differ).
+fn client_account(pipe: &OwnedHandle) -> Account {
+    client_pid(pipe)
+        .and_then(|pid| {
+            // SAFETY: plain call; the result is checked by `owned`.
+            let process =
+                owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+            process_user_sid(process.as_raw_handle()).ok()
+        })
+        .map_or(Account::Unknown, |sid| {
+            Account::User(UserId::from_canonical_sid(sid))
+        })
 }
 
 fn current_session() -> io::Result<u32> {
@@ -435,7 +598,7 @@ impl Location {
             path,
             // Full access for the user and `SYSTEM`, nothing for anyone
             // else (`P` blocks inherited entries).
-            sddl: format!("D:P(A;;GA;;;{me})(A;;GA;;;SY)"),
+            sddl: format!("D:P{DENY_NETWORK}(A;;GA;;;{me})(A;;GA;;;SY)"),
             me,
             scope: Scope::User,
         })
@@ -457,7 +620,7 @@ impl Location {
         let client_ace = client
             .map(|client| format!("(A;;0x{CLIENT_ACCESS:x};;;{client})"))
             .unwrap_or_default();
-        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{me}){client_ace}");
+        let sddl = format!("D:P{DENY_NETWORK}(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{me}){client_ace}");
         Ok(Self {
             wide: wide(&path),
             path,
@@ -467,14 +630,15 @@ impl Location {
         })
     }
 
-    /// Open the client end. `SECURITY_IDENTIFICATION` (std adds
-    /// `SECURITY_SQOS_PRESENT`) lets the server learn who we are but
+    /// Open the client end, overlapped. `SECURITY_IDENTIFICATION` (std
+    /// adds `SECURITY_SQOS_PRESENT`) lets the server learn who we are but
     /// never act as us, in case the pipe belongs to an impostor.
     fn open_client(&self) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options
             .read(true)
             .write(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
             .security_qos_flags(SECURITY_IDENTIFICATION);
         if self.scope == Scope::System {
             // Ask for no more than the DACL grants clients.
@@ -490,6 +654,201 @@ impl Location {
             Scope::System => {
                 let owner = pipe_owner(pipe)?;
                 Ok(owner == SYSTEM_SID || owner == ADMINISTRATORS_SID || owner == self.me)
+            }
+        }
+    }
+}
+
+/// A manual-reset event.
+#[derive(Debug)]
+struct Event(OwnedHandle);
+
+impl Event {
+    fn new() -> io::Result<Self> {
+        // SAFETY: no attributes, no name; the result is checked by `owned`.
+        owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }).map(Self)
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+
+    fn set(&self) {
+        // SAFETY: the handle is a live event.
+        unsafe { SetEvent(self.raw()) };
+    }
+}
+
+/// Milliseconds for a Win32 wait, rounded up, never `INFINITE`.
+fn wait_millis(wait: Duration) -> u32 {
+    u32::try_from(wait.as_nanos().div_ceil(1_000_000))
+        .unwrap_or(u32::MAX)
+        .min(INFINITE - 1)
+}
+
+/// Wait for the overlapped operation `overlapped` on `handle`, whose
+/// completion sets `event`, until `deadline`; cancel it when the
+/// deadline passes. Returns the bytes transferred. The operation has
+/// always ended when this returns, so its buffer and `OVERLAPPED` may
+/// go.
+///
+/// # Safety
+///
+/// `overlapped` must point at the live `OVERLAPPED` of an operation
+/// started on `handle` with `event`.
+unsafe fn finish_overlapped(
+    handle: HANDLE,
+    overlapped: *const OVERLAPPED,
+    event: HANDLE,
+    deadline: Instant,
+) -> io::Result<usize> {
+    let wait = wait_millis(deadline.saturating_duration_since(Instant::now()));
+    // SAFETY: `event` is a live event handle.
+    let waited = unsafe { WaitForSingleObject(event, wait) };
+    let mut transferred = 0_u32;
+    if waited != WAIT_OBJECT_0 {
+        // SAFETY: `overlapped` names the operation to cancel (caller
+        // contract); a finished one is left alone.
+        unsafe { CancelIoEx(handle, overlapped) };
+    }
+    // Wait (`bWait = TRUE`) for completion or for the cancellation to
+    // land: the kernel may write to the buffer until then.
+    // SAFETY: `overlapped` is live (caller contract); `transferred` is a
+    // valid out-pointer.
+    let done = unsafe { GetOverlappedResult(handle, overlapped, &raw mut transferred, 1) };
+    if done != 0 {
+        return Ok(transferred as usize);
+    }
+    let err = io::Error::last_os_error();
+    if is_os_error(&err, ERROR_OPERATION_ABORTED) {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "deadline"))
+    } else {
+        Err(err)
+    }
+}
+
+/// One end of a pipe, opened overlapped, with an event for its
+/// operations and at most one byte read ahead by [`Connection::readiness`].
+#[derive(Debug)]
+pub(super) struct Pipe {
+    handle: OwnedHandle,
+    event: Event,
+    peeked: Option<u8>,
+}
+
+impl Pipe {
+    fn new(handle: OwnedHandle) -> io::Result<Self> {
+        Ok(Self {
+            handle,
+            event: Event::new()?,
+            peeked: None,
+        })
+    }
+
+    /// Run one overlapped `ReadFile` (`read`) or `WriteFile` of `len`
+    /// bytes at `buffer`, bounded by `deadline`.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be valid for `len` bytes (writable for a read) for
+    /// the whole call.
+    unsafe fn transfer(
+        &self,
+        buffer: *mut u8,
+        len: usize,
+        read: bool,
+        deadline: Instant,
+    ) -> io::Result<usize> {
+        let handle = self.handle.as_raw_handle();
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.event.raw(),
+            ..OVERLAPPED::default()
+        };
+        // `ReadFile` / `WriteFile` reset the event when they start.
+        // SAFETY: `buffer` is valid for `len` bytes (caller contract) and
+        // `overlapped` lives on this frame until `finish_overlapped`
+        // returns, which waits for the operation to end.
+        let started = unsafe {
+            if read {
+                ReadFile(
+                    handle,
+                    buffer,
+                    len,
+                    std::ptr::null_mut(),
+                    &raw mut overlapped,
+                )
+            } else {
+                WriteFile(
+                    handle,
+                    buffer,
+                    len,
+                    std::ptr::null_mut(),
+                    &raw mut overlapped,
+                )
+            }
+        };
+        if started == 0 {
+            let err = io::Error::last_os_error();
+            if !is_os_error(&err, ERROR_IO_PENDING) {
+                return Err(err);
+            }
+        }
+        // SAFETY: the operation was started on `handle` with this
+        // `overlapped` and event.
+        unsafe { finish_overlapped(handle, &raw const overlapped, self.event.raw(), deadline) }
+    }
+}
+
+impl Connection for Pipe {
+    fn read_until(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        if let (Some(byte), Some(first)) = (self.peeked, buf.first_mut()) {
+            *first = byte;
+            self.peeked = None;
+            return Ok(1);
+        }
+        // SAFETY: `buf` is writable for its length for the whole call.
+        match unsafe { self.transfer(buf.as_mut_ptr(), buf.len(), true, deadline) } {
+            // The writer closed its end: the end of the stream.
+            Err(err) if is_os_error(&err, ERROR_BROKEN_PIPE) => Ok(0),
+            other => other,
+        }
+    }
+
+    fn write_until(&mut self, buf: &[u8], deadline: Instant) -> io::Result<usize> {
+        // SAFETY: `buf` is readable for its length for the whole call;
+        // `WriteFile` never writes through the pointer.
+        unsafe { self.transfer(buf.as_ptr().cast_mut(), buf.len(), false, deadline) }
+    }
+
+    fn readiness(&mut self, wait: Duration) -> io::Result<Readiness> {
+        if self.peeked.is_some() {
+            return Ok(Readiness::Readable);
+        }
+        let mut byte = [0_u8; 1];
+        let deadline = wire::deadline_after(wait);
+        // SAFETY: `byte` is writable for one byte for the whole call.
+        match unsafe { self.transfer(byte.as_mut_ptr(), 1, true, deadline) } {
+            Ok(1) => {
+                self.peeked = Some(byte[0]);
+                Ok(Readiness::Readable)
+            }
+            Ok(_) => Ok(Readiness::Idle),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => Ok(Readiness::Idle),
+            Err(err) if is_os_error(&err, ERROR_BROKEN_PIPE) || wire::hung_up(&err) => {
+                Ok(Readiness::Closed)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Wait (bounded) for the client to hang up after reading the reply:
+    /// closing the server end first would discard what it has not read.
+    fn finish(&mut self, deadline: Instant) {
+        while let Ok(left) = wire::remaining(deadline) {
+            match self.readiness(left) {
+                Ok(Readiness::Idle) => {}
+                Ok(Readiness::Readable | Readiness::Closed) | Err(_) => return,
             }
         }
     }
@@ -540,10 +899,11 @@ impl Drop for PipeSecurity {
     }
 }
 
-/// Create one server instance of the pipe. `first` asks for exclusive
-/// ownership of the name.
+/// Create one server instance of the pipe, overlapped. `first` asks for
+/// exclusive ownership of the name.
 fn create_instance(name: &[u16], security: &PipeSecurity, first: bool) -> io::Result<OwnedHandle> {
     let open_mode = PIPE_ACCESS_DUPLEX
+        | FILE_FLAG_OVERLAPPED
         | if first {
             FILE_FLAG_FIRST_PIPE_INSTANCE
         } else {
@@ -567,20 +927,46 @@ fn create_instance(name: &[u16], security: &PipeSecurity, first: bool) -> io::Re
     })
 }
 
-/// Block until a client connects to `instance`.
-fn wait_for_client(instance: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: the handle is a valid server end of a pipe opened without
-    // `FILE_FLAG_OVERLAPPED`, so a null `OVERLAPPED` is allowed.
-    let ok = unsafe { ConnectNamedPipe(instance.as_raw_handle(), std::ptr::null_mut()) };
+/// Wait until a client connects to `instance` (`Ok(true)`) or `stop` is
+/// set (`Ok(false)`).
+fn wait_for_client(instance: &OwnedHandle, connected: &Event, stop: &Event) -> io::Result<bool> {
+    let handle = instance.as_raw_handle();
+    let mut overlapped = OVERLAPPED {
+        hEvent: connected.raw(),
+        ..OVERLAPPED::default()
+    };
+    // SAFETY: `handle` is a server end opened overlapped; `overlapped`
+    // lives on this frame until the operation has ended (below).
+    let ok = unsafe { ConnectNamedPipe(handle, &raw mut overlapped) };
     if ok != 0 {
-        return Ok(());
+        return Ok(true);
     }
     let err = io::Error::last_os_error();
     // The client connected between `CreateNamedPipeW` and here.
     if is_os_error(&err, ERROR_PIPE_CONNECTED) {
-        Ok(())
+        return Ok(true);
+    }
+    if !is_os_error(&err, ERROR_IO_PENDING) {
+        return Err(err);
+    }
+    let events = [connected.raw(), stop.raw()];
+    // SAFETY: both handles are live events.
+    let waited = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) };
+    let mut transferred = 0_u32;
+    if waited != WAIT_OBJECT_0 {
+        // Stopping (or the wait failed): cancel and let it land.
+        // SAFETY: as above.
+        unsafe {
+            CancelIoEx(handle, &raw const overlapped);
+            GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 1);
+        }
+        return Ok(false);
+    }
+    // SAFETY: the operation completed; `overlapped` is still alive.
+    if unsafe { GetOverlappedResult(handle, &raw const overlapped, &raw mut transferred, 0) } != 0 {
+        Ok(true)
     } else {
-        Err(err)
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -611,270 +997,279 @@ pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
     }
 }
 
-pub(super) fn request(
-    location: &Location,
-    limits: &Limits,
-    body: &[u8],
-) -> Result<Vec<u8>, EndpointError> {
-    let location = location.clone();
-    let limits = *limits;
-    let body = body.to_vec();
-    // Synchronous pipe handles have no read timeout: run the exchange on
-    // a helper thread and stop waiting if the owner hangs. A thread left
-    // behind ends once the owner answers or closes the pipe.
-    let (tx, rx) = flume::bounded(1);
-    thread::Builder::new()
-        .name("istmo-endpoint-request".to_owned())
-        .spawn(move || {
-            let _ = tx.send(connect_and_exchange(&location, &limits, &body));
-        })
-        .map_err(EndpointError::io("spawning the request thread"))?;
-    let deadline = limits.reply_wait + CONNECT_BACKOFF * CONNECT_ATTEMPTS;
-    rx.recv_timeout(deadline)
-        .unwrap_or(Err(EndpointError::NoReply))
-}
-
-fn connect_and_exchange(
-    location: &Location,
-    limits: &Limits,
-    body: &[u8],
-) -> Result<Vec<u8>, EndpointError> {
-    for _ in 0..CONNECT_ATTEMPTS {
-        match location.open_client() {
-            Ok(mut pipe) => {
+/// Connect to the server of `location`, retrying until `window` while
+/// nobody listens or every instance is busy, and check who serves it.
+pub(super) fn connect(location: &Location, window: Instant) -> Result<Pipe, EndpointError> {
+    loop {
+        let busy = match location.open_client() {
+            Ok(pipe) => {
                 let trusted = location
                     .trusts_server(&pipe)
                     .map_err(EndpointError::io("checking who serves the pipe"))?;
                 if !trusted {
                     return Err(EndpointError::ForeignOwner);
                 }
-                return exchange(&mut pipe, body, limits);
+                return Pipe::new(OwnedHandle::from(pipe))
+                    .map_err(EndpointError::io("preparing the pipe"));
             }
-            Err(err)
-                if is_os_error(&err, ERROR_PIPE_BUSY)
-                    || is_os_error(&err, ERROR_FILE_NOT_FOUND) =>
-            {
-                thread::sleep(CONNECT_BACKOFF);
-            }
+            Err(err) if is_os_error(&err, ERROR_PIPE_BUSY) => true,
+            Err(err) if is_os_error(&err, ERROR_FILE_NOT_FOUND) => false,
             Err(err) if is_os_error(&err, ERROR_ACCESS_DENIED) => {
                 return Err(EndpointError::AccessDenied);
             }
-            Err(err) => {
-                return Err(EndpointError::io("connecting to the endpoint")(err));
-            }
+            Err(err) => return Err(EndpointError::io("connecting to the endpoint")(err)),
+        };
+        if Instant::now() + CONNECT_BACKOFF >= window {
+            return Err(if busy {
+                EndpointError::Busy
+            } else {
+                EndpointError::NotListening
+            });
         }
-    }
-    Err(EndpointError::NotListening)
-}
-
-struct Shared {
-    stop: AtomicBool,
-    alive: AtomicBool,
-    slots: ClientSlots,
-    limits: Limits,
-    handler: Handler,
-    gate: Gate,
-}
-
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shared")
-            .field("stop", &self.stop)
-            .field("alive", &self.alive)
-            .field("slots", &self.slots)
-            .field("limits", &self.limits)
-            .field("gate", &self.gate)
-            .finish_non_exhaustive()
+        thread::sleep(CONNECT_BACKOFF);
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Server {
-    shared: Arc<Shared>,
-    location: Location,
+    core: Arc<Core>,
+    stop: Arc<Event>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Server {
-    pub(super) fn spawn(
-        endpoint: Endpoint,
-        limits: Limits,
-        handler: Handler,
-        gate: Gate,
-    ) -> Result<Self, EndpointError> {
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            alive: AtomicBool::new(true),
-            slots: ClientSlots::new(limits.max_clients),
-            limits,
-            handler,
-            gate,
-        });
-        let location = endpoint.location.clone();
-        thread::Builder::new()
+    pub(super) fn spawn(endpoint: Endpoint, core: Arc<Core>) -> Result<Self, EndpointError> {
+        let stop = Arc::new(Event::new().map_err(EndpointError::io("creating the stop event"))?);
+        let thread = thread::Builder::new()
             .name("istmo-endpoint".to_owned())
             .spawn({
-                let shared = Arc::clone(&shared);
+                let core = Arc::clone(&core);
+                let stop = Arc::clone(&stop);
                 move || {
-                    serve(endpoint, &shared);
-                    shared.alive.store(false, Ordering::Release);
+                    serve(endpoint, &core, &stop);
+                    core.mark_dead();
                 }
             })
             .map_err(EndpointError::io("spawning the endpoint thread"))?;
-        Ok(Self { shared, location })
+        Ok(Self {
+            core,
+            stop,
+            thread: Some(thread),
+        })
     }
 
     pub(super) fn is_alive(&self) -> bool {
-        self.shared.alive.load(Ordering::Acquire)
+        self.core.is_alive()
     }
 }
 
-fn serve(endpoint: Endpoint, shared: &Arc<Shared>) {
+fn serve(endpoint: Endpoint, core: &Arc<Core>, stop: &Event) {
     let Endpoint {
         location,
         security,
         first,
     } = endpoint;
+    let connected = match Event::new() {
+        Ok(event) => event,
+        Err(err) => {
+            tracing::error!(target: "istmo.endpoint", %err, "creating the connect event");
+            return;
+        }
+    };
     let mut pending = first;
-    while !shared.stop.load(Ordering::Acquire) {
-        let connected = wait_for_client(&pending);
-        if shared.stop.load(Ordering::Acquire) {
+    while !core.is_stopping() {
+        let outcome = wait_for_client(&pending, &connected, stop);
+        if matches!(outcome, Ok(false)) || core.is_stopping() {
             break;
         }
-        // Keep one instance listening while this client is served, so
-        // a requester in between never sees "no such pipe" and claims
-        // the name. The old instance closes only after the new one
-        // exists.
+        // Keep one instance listening while this client is served, so a
+        // requester in between never sees "no such pipe" and claims the
+        // name. The old instance closes only after the new one exists.
         let next = match create_instance(&location.wide, &security, false) {
             Ok(next) => next,
             Err(err) => {
-                tracing::warn!(target: "istmo.endpoint", %err, "creating a pipe instance failed");
+                tracing::error!(target: "istmo.endpoint", %err, "creating a pipe instance failed");
                 break;
             }
         };
         let client = std::mem::replace(&mut pending, next);
-        match connected {
-            Ok(()) => spawn_client(File::from(client), shared),
+        match outcome {
+            Ok(_) => admit(client, core),
             Err(err) => {
                 // e.g. `ERROR_NO_DATA`: the client left before we
                 // accepted; its instance is dropped and replaced.
-                tracing::debug!(target: "istmo.endpoint", %err, "waiting for a client failed");
+                if core.warn.allow() {
+                    tracing::warn!(target: "istmo.endpoint", %err, "waiting for a client failed");
+                }
                 thread::sleep(CONNECT_BACKOFF);
             }
         }
     }
 }
 
-fn spawn_client(mut pipe: File, shared: &Arc<Shared>) {
-    let Some(slot) = shared.slots.take() else {
-        tracing::warn!(target: "istmo.endpoint", "too many requests at once; dropping one");
+/// Admit or turn away one connected client, on the accept thread: only
+/// the client process's user is read here. A refused client's instance
+/// is closed at once; its requester sees the pipe close and retries.
+fn admit(pipe: OwnedHandle, core: &Arc<Core>) {
+    let account = client_account(&pipe);
+    let Ok(ticket) = core.admit(account.clone()) else {
+        if core.warn.allow() {
+            tracing::warn!(target: "istmo.endpoint", ?account, "at capacity; turned a connection away");
+        }
         return;
     };
-    let shared = Arc::clone(shared);
-    let spawned = thread::Builder::new()
-        .name("istmo-endpoint-client".to_owned())
-        .spawn(move || {
-            let _slot = slot;
-            // Stopping: no reply, so the requester can retry and reach
-            // the next owner once this process lets go of the name.
-            if shared.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(err) = serve_client(&mut pipe, &shared) {
-                tracing::warn!(target: "istmo.endpoint", %err, "rejected a request");
-            }
-        });
-    if let Err(err) = spawned {
-        tracing::warn!(target: "istmo.endpoint", %err, "spawning a client thread");
-    }
-}
-
-/// Read the request, check who sent it, answer. The DACL already limits
-/// who can connect; the policy check sits next to the handler it
-/// protects.
-fn serve_client(pipe: &mut File, shared: &Shared) -> Result<(), EndpointError> {
-    let request = read_frame(pipe, shared.limits.max_message_len)?;
-    let peer = match client_credentials(pipe) {
-        Ok(peer) => peer,
+    match Pipe::new(pipe) {
+        Ok(pipe) => core.spawn(pipe, ticket, |pipe| client_credentials(&pipe.handle)),
         Err(err) => {
-            tracing::warn!(target: "istmo.endpoint", %err, "could not tell who connected");
-            return Ok(());
+            if core.warn.allow() {
+                tracing::warn!(target: "istmo.endpoint", %err, "preparing a client pipe");
+            }
         }
-    };
-    if !shared.gate.admits(&peer) {
-        tracing::warn!(
-            target: "istmo.endpoint",
-            sid = peer.user().sid(),
-            pid = peer.pid(),
-            "refused a request the access policy does not admit"
-        );
-        return Ok(());
     }
-    answer(
-        pipe,
-        &shared.handler,
-        &peer,
-        request,
-        &shared.limits,
-        |_| {},
-    )?;
-    // Closing a pipe discards unread data: wait until the client has read
-    // the reply.
-    drop(pipe.sync_all());
-    Ok(())
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        // Wake the blocking `ConnectNamedPipe` so the loop sees the flag
-        // and closes its listening instance. Not joined: if the nudge
-        // loses a race the thread ends with the process instead of
-        // holding up quitting.
-        drop(self.location.open_client());
+        self.core.stop();
+        self.stop.set();
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+    use crate::local_endpoint::wire::{Kind, Timed};
+    use crate::local_endpoint::{Limits, SystemEndpoint, client};
 
     #[test]
-    fn system_dacl_never_lets_clients_create_instances() {
+    fn dacls_deny_network_logons_and_never_let_clients_create_instances() {
         let name = EndpointName::try_from("rs.example.system").unwrap();
         let any = Location::system(&name, &AccessPolicy::AnyUser).unwrap();
+        assert!(any.sddl.starts_with("D:P(D;;GA;;;NU)"), "{}", any.sddl);
         assert!(any.sddl.ends_with("(A;;0x12008b;;;AU)"), "{}", any.sddl);
         assert_eq!(any.path, r"\\.\pipe\rs.example.system");
         let admins = Location::system(&name, &AccessPolicy::AdminsOnly).unwrap();
         assert!(!admins.sddl.contains(";AU)"), "{}", admins.sddl);
+        let user = Location::user(&name).unwrap();
+        assert!(user.sddl.starts_with("D:P(D;;GA;;;NU)"), "{}", user.sddl);
         PipeSecurity::new(&any.sddl).unwrap();
         PipeSecurity::new(&admins.sddl).unwrap();
+        PipeSecurity::new(&user.sddl).unwrap();
     }
 
     #[test]
-    fn well_known_groups_resolve() {
+    fn accounts_resolve_locally_unless_qualified() {
         let admins = GroupId::lookup("Administrators").unwrap();
         assert_eq!(admins.sid(), ADMINISTRATORS_SID);
+        assert_eq!(GroupId::lookup(r"BUILTIN\Administrators").unwrap(), admins);
         assert_eq!(canonical_sid("s-1-5-32-544").unwrap(), ADMINISTRATORS_SID);
         assert!(GroupId::from_sid("not a sid").is_err());
+        assert_eq!(
+            UserId::lookup(r"NT AUTHORITY\SYSTEM").unwrap().sid(),
+            SYSTEM_SID
+        );
+        assert!(matches!(
+            UserId::lookup("istmo-no-such-user-x"),
+            Err(EndpointError::UnknownUser(_))
+        ));
+    }
+
+    #[test]
+    fn short_token_information_is_refused() {
+        let buffer = [0_u64; 1];
+        assert!(header::<TOKEN_GROUPS>(&buffer, 4).is_err());
+        assert!(header::<u32>(&buffer, 4).is_ok());
+        assert!(header::<TOKEN_USER>(&buffer, 0).is_err());
+    }
+
+    #[test]
+    fn the_current_token_is_a_full_token() {
+        // SAFETY: pseudo-handle of this process; no closing needed.
+        let process = unsafe { GetCurrentProcess() };
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `token` is a valid out-pointer.
+        assert_ne!(
+            unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) },
+            0
+        );
+        let token = owned(token).unwrap();
+        let traits = token_traits(token.as_raw_handle()).unwrap();
+        assert!(traits.is_full(), "{traits:?}");
+    }
+
+    fn test_endpoint(tag: &str) -> SystemEndpoint {
+        let name = format!("istmo-test-system-{tag}-{}", std::process::id());
+        SystemEndpoint::from(EndpointName::try_from(name.as_str()).unwrap())
     }
 
     #[test]
     fn system_endpoint_round_trip_with_credentials() {
-        let name =
-            EndpointName::try_from(format!("istmo-test-system-{}", std::process::id()).as_str())
-                .unwrap();
-        let endpoint = crate::local_endpoint::SystemEndpoint::from(name);
+        let endpoint = test_endpoint("creds");
         let _server = endpoint
             .serve(AccessPolicy::SameUser, |peer, _| {
-                Some(format!("{}:{}", peer.user(), peer.pid().unwrap_or(0)).into_bytes())
+                Some(
+                    format!(
+                        "{}:{}:{}",
+                        peer.user(),
+                        peer.pid().unwrap_or(0),
+                        peer.integrity_level().rid()
+                    )
+                    .into_bytes(),
+                )
             })
             .unwrap();
         let reply = String::from_utf8(endpoint.request(b"hi").unwrap()).unwrap();
         let me = current_user_sid().unwrap();
-        assert_eq!(reply, format!("{me}:{}", std::process::id()));
+        assert!(
+            reply.starts_with(&format!("{me}:{}:", std::process::id())),
+            "{reply}"
+        );
         assert!(matches!(
             endpoint.serve(AccessPolicy::AnyUser, |_, _| None),
             Err(EndpointError::AlreadyServed)
         ));
+    }
+
+    #[test]
+    fn silent_clients_cannot_hold_the_server() {
+        let endpoint = test_endpoint("silent").with_request_budget(Duration::from_millis(300));
+        let _server = endpoint
+            .serve(AccessPolicy::SameUser, |_, request| Some(request))
+            .unwrap();
+        let location = Location::system(endpoint.name(), &AccessPolicy::AnyUser).unwrap();
+        // More silent connections than there are handler slots: each is
+        // dropped at the request budget instead of holding its slot.
+        let silent: Vec<_> = (0..12)
+            .filter_map(|_| connect(&location, client::connect_window()).ok())
+            .collect();
+        let started = Instant::now();
+        assert_eq!(endpoint.request(b"still here").unwrap(), b"still here");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(silent);
+    }
+
+    #[test]
+    fn a_reply_larger_than_the_pipe_buffer_is_bounded_by_the_budget() {
+        let endpoint = test_endpoint("large").with_request_budget(Duration::from_millis(300));
+        let _server = endpoint
+            .serve(AccessPolicy::SameUser, |_, _| Some(vec![1; 512 * 1024]))
+            .unwrap();
+        let location = Location::system(endpoint.name(), &AccessPolicy::AnyUser).unwrap();
+        let limits = Limits::default();
+        let mut pipe = connect(&location, client::connect_window()).unwrap();
+        let frame = wire::encode(Kind::Message, b"go", limits.max_message_len).unwrap();
+        Timed::within(&mut pipe, limits.request_budget)
+            .write_all(&frame)
+            .unwrap();
+        // Never read the reply: the server's write times out and its
+        // slot comes back.
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(endpoint.request(b"x").unwrap().len(), 512 * 1024);
+        drop(pipe);
     }
 }

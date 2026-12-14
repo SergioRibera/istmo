@@ -50,6 +50,29 @@ impl UserId {
         Self(sid.into_boxed_str())
     }
 
+    /// The user account named `name` in the system account database.
+    ///
+    /// - **Unix** — `getpwnam_r`, so every NSS source (`/etc/passwd`,
+    ///   LDAP, sssd, systemd's dynamic users) counts: the server trusts
+    ///   whatever the system's name service says.
+    /// - **Windows** — `LookupAccountNameW`. Write `DOMAIN\name` (or
+    ///   `.\name` for a local account); an unqualified name is only
+    ///   accepted when it resolves on this machine (local, built-in or
+    ///   well-known accounts), never to a domain account of the same
+    ///   name.
+    ///
+    /// The name is resolved when this is called: keep the result for as
+    /// long as the account is meant to stay the same, and look it up
+    /// again (e.g. on a configuration reload) if it may be recreated.
+    ///
+    /// # Errors
+    ///
+    /// - [`EndpointError::UnknownUser`] — no such user.
+    /// - [`EndpointError::Io`] — the account database could not be read.
+    pub fn lookup(name: &str) -> Result<Self, EndpointError> {
+        platform::lookup_user(name)
+    }
+
     /// The effective user of this process.
     ///
     /// # Errors
@@ -126,8 +149,12 @@ impl GroupId {
         Self(sid.into_boxed_str())
     }
 
-    /// The group named `name` in the system account database (`/etc/group`
-    /// or NSS on Unix, the local or domain accounts on Windows).
+    /// The group named `name` in the system account database
+    /// (`getgrnam_r` on Unix, so every NSS source counts;
+    /// `LookupAccountNameW` on Windows, where `DOMAIN\name` picks a
+    /// domain group and an unqualified name only matches local, built-in
+    /// and well-known groups). Resolved when this is called; see
+    /// [`UserId::lookup`].
     ///
     /// # Errors
     ///
@@ -144,6 +171,71 @@ impl fmt::Display for GroupId {
     }
 }
 
+/// Mandatory integrity level of a Windows token (the last
+/// sub-authority of its `S-1-16-…` label). Ordered: a higher level is
+/// more trusted.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IntegrityLevel(u32);
+
+#[cfg(windows)]
+impl IntegrityLevel {
+    /// Anonymous processes.
+    pub const UNTRUSTED: Self = Self(0);
+    /// Sandboxes (browser renderers, protected mode).
+    pub const LOW: Self = Self(0x1000);
+    /// Ordinary user processes.
+    pub const MEDIUM: Self = Self(0x2000);
+    /// Elevated (administrator) processes.
+    pub const HIGH: Self = Self(0x3000);
+    /// Services and the system.
+    pub const SYSTEM: Self = Self(0x4000);
+
+    /// The level with relative identifier `rid`.
+    #[must_use]
+    pub const fn from_rid(rid: u32) -> Self {
+        Self(rid)
+    }
+
+    /// The relative identifier (`0x2000` for medium).
+    #[must_use]
+    pub const fn rid(self) -> u32 {
+        self.0
+    }
+}
+
+/// What a Windows token says beyond user and groups.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TokenTraits {
+    pub(super) integrity: IntegrityLevel,
+    /// Created with `CreateRestrictedToken` (restricting SIDs).
+    pub(super) restricted: bool,
+    /// An `AppContainer` (UWP, sandboxed) process.
+    pub(super) app_container: bool,
+}
+
+#[cfg(windows)]
+impl Default for TokenTraits {
+    fn default() -> Self {
+        Self {
+            integrity: IntegrityLevel::MEDIUM,
+            restricted: false,
+            app_container: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl TokenTraits {
+    /// A full user token: unrestricted, outside any `AppContainer`, at
+    /// medium integrity or above. Anything less is a sandbox that must
+    /// not speak for its user.
+    pub(super) fn is_full(self) -> bool {
+        !self.restricted && !self.app_container && self.integrity >= IntegrityLevel::MEDIUM
+    }
+}
+
 /// Identity of the process on the other end of a connection, as the
 /// kernel reported it when the connection was made.
 ///
@@ -152,19 +244,65 @@ impl fmt::Display for GroupId {
 /// - **macOS** — `LOCAL_PEERCRED` (uid and up to 16 groups) and
 ///   `LOCAL_PEERPID`.
 /// - **Windows** — the client's token, read by impersonating it
-///   (`ImpersonateNamedPipeClient`): user SID and the enabled groups
+///   (`ImpersonateNamedPipeClient`): user SID, the enabled groups
 ///   (deny-only groups, such as `Administrators` in a non-elevated UAC
-///   token, are left out), plus `GetNamedPipeClientProcessId`.
+///   token, are left out) and the integrity level, plus
+///   `GetNamedPipeClientProcessId`. Restricted tokens, `AppContainer`
+///   tokens and tokens below medium integrity are refused before any
+///   policy sees them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerCredentials {
     user: UserId,
     groups: Vec<GroupId>,
     pid: Option<u32>,
+    #[cfg(windows)]
+    token: TokenTraits,
 }
 
 impl PeerCredentials {
+    #[cfg(unix)]
     pub(super) const fn new(user: UserId, groups: Vec<GroupId>, pid: Option<u32>) -> Self {
         Self { user, groups, pid }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn new(
+        user: UserId,
+        mut groups: Vec<GroupId>,
+        pid: Option<u32>,
+        token: TokenTraits,
+    ) -> Self {
+        groups.sort_unstable();
+        groups.dedup();
+        Self {
+            user,
+            groups,
+            pid,
+            token,
+        }
+    }
+
+    /// Integrity level of the peer's token.
+    #[cfg(windows)]
+    #[must_use]
+    pub const fn integrity_level(&self) -> IntegrityLevel {
+        self.token.integrity
+    }
+
+    /// Whether the peer's token is restricted (`CreateRestrictedToken`).
+    /// Servers never admit such peers.
+    #[cfg(windows)]
+    #[must_use]
+    pub const fn is_restricted(&self) -> bool {
+        self.token.restricted
+    }
+
+    /// Whether the peer runs in an `AppContainer`. Servers never admit
+    /// such peers.
+    #[cfg(windows)]
+    #[must_use]
+    pub const fn is_app_container(&self) -> bool {
+        self.token.app_container
     }
 
     /// The primary group, then the supplementary ones sorted and without
@@ -200,8 +338,10 @@ impl PeerCredentials {
         &self.groups
     }
 
-    /// Process id of the peer, when the OS reports it. A pid can be
-    /// reused once that process exits: use it for logs, not for trust.
+    /// Process id of the peer, when the OS reports it. For logs only: a
+    /// pid can be reused once that process exits, so it may name another
+    /// process by the time anyone looks at it. Never base a decision on
+    /// it.
     #[must_use]
     pub const fn pid(&self) -> Option<u32> {
         self.pid
@@ -305,7 +445,16 @@ impl Gate {
         )
     }
 
+    /// The user the server runs as.
+    pub(super) const fn server(&self) -> &UserId {
+        &self.server
+    }
+
     pub(super) fn admits(&self, peer: &PeerCredentials) -> bool {
+        #[cfg(windows)]
+        if !peer.token.is_full() {
+            return false;
+        }
         match &self.policy {
             AccessPolicy::AnyUser => true,
             AccessPolicy::SameUser => peer.user() == &self.server || peer.is_admin(),
@@ -343,6 +492,7 @@ mod tests {
                 .map(|&id| GroupId::from_canonical_sid(sid(id)))
                 .collect(),
             Some(42),
+            TokenTraits::default(),
         )
     }
 
@@ -397,6 +547,44 @@ mod tests {
         assert!(peer(0, &[]).is_admin());
         assert!(peer(1000, &[1000, 544]).is_admin());
         assert!(!peer(1000, &[1000]).is_admin());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sandboxed_tokens_are_refused_by_every_policy() {
+        let server = peer(1000, &[1000]);
+        let sandboxed = |token: TokenTraits| {
+            let base = peer(1000, &[1000, 544]);
+            PeerCredentials::new(
+                base.user().clone(),
+                base.groups().to_vec(),
+                base.pid(),
+                token,
+            )
+        };
+        let low = sandboxed(TokenTraits {
+            integrity: IntegrityLevel::LOW,
+            ..TokenTraits::default()
+        });
+        let restricted = sandboxed(TokenTraits {
+            restricted: true,
+            ..TokenTraits::default()
+        });
+        let container = sandboxed(TokenTraits {
+            app_container: true,
+            ..TokenTraits::default()
+        });
+        let custom = AccessPolicy::custom(|_| true);
+        for policy in [AccessPolicy::AnyUser, AccessPolicy::SameUser, custom] {
+            let gate = Gate::new(policy, server.user().clone());
+            assert!(gate.admits(&server));
+            for refused in [&low, &restricted, &container] {
+                assert!(!gate.admits(refused), "{refused:?}");
+            }
+        }
+        assert!(IntegrityLevel::HIGH > IntegrityLevel::MEDIUM);
+        assert_eq!(low.integrity_level(), IntegrityLevel::LOW);
+        assert!(restricted.is_restricted() && container.is_app_container());
     }
 
     #[test]
