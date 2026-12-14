@@ -242,7 +242,10 @@ impl TokenTraits {
 /// - **Linux** — `SO_PEERCRED` (uid, gid, pid) and `SO_PEERGROUPS`
 ///   (supplementary groups; only the primary group on kernels before 4.13).
 /// - **macOS** — `LOCAL_PEERCRED` (uid and up to 16 groups) and
-///   `LOCAL_PEERPID`.
+///   `LOCAL_PEERPID`. When all 16 slots are used the list may be cut
+///   short, so the groups the directory lists for the user
+///   (`getgrouplist`) are added: membership of the account, which may
+///   include a group the process itself dropped.
 /// - **Windows** — the client's token, read by impersonating it
 ///   (`ImpersonateNamedPipeClient`): user SID, the enabled groups
 ///   (deny-only groups, such as `Administrators` in a non-elevated UAC

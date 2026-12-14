@@ -1028,9 +1028,23 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     }
     let count = usize::try_from(cred.cr_ngroups).unwrap_or(0);
     let groups = cred.cr_groups.get(..count).unwrap_or(&cred.cr_groups);
-    let (&primary, supplementary) = groups
+    let (&primary, reported) = groups
         .split_first()
         .ok_or_else(|| io::Error::other("peer credentials without a group"))?;
+    let mut supplementary = reported.to_vec();
+    if count >= cred.cr_groups.len() {
+        // The list may have been cut short: add every group the
+        // directory says the user belongs to.
+        match directory_groups(cred.cr_uid, primary) {
+            Ok(more) => supplementary.extend(more),
+            Err(err) => tracing::debug!(
+                target: "istmo.endpoint",
+                uid = cred.cr_uid,
+                %err,
+                "reading the peer's full group list"
+            ),
+        }
+    }
 
     let mut pid: libc::pid_t = 0;
     let mut len = libc::socklen_t::try_from(size_of::<libc::pid_t>())
@@ -1049,9 +1063,74 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let pid = (rc == 0).then(|| u32::try_from(pid).ok()).flatten();
     Ok(PeerCredentials::new(
         UserId::from_uid(cred.cr_uid),
-        PeerCredentials::group_list(primary, supplementary.iter().copied()),
+        PeerCredentials::group_list(primary, supplementary),
         pid,
     ))
+}
+
+/// Every group the account `uid` belongs to per the directory
+/// (`getgrouplist`), for when `LOCAL_PEERCRED`'s 16 slots are full. This
+/// is the account's membership, not the process's: a process that
+/// dropped a group with `setgroups` still counts as a member here.
+#[cfg(target_vendor = "apple")]
+fn directory_groups(uid: u32, primary: u32) -> io::Result<Vec<u32>> {
+    let name = user_name(uid)?;
+    let mut groups: Vec<libc::c_int> = vec![0; 64];
+    loop {
+        let mut count = libc::c_int::try_from(groups.len())
+            .map_err(|_| io::Error::other("group buffer size"))?;
+        // SAFETY: `name` is NUL-terminated; `groups` holds `count`
+        // writable entries; `count` is a valid in/out pointer.
+        let rc = unsafe {
+            libc::getgrouplist(
+                name.as_ptr(),
+                primary.cast_signed(),
+                groups.as_mut_ptr(),
+                &raw mut count,
+            )
+        };
+        if rc == 0 {
+            groups.truncate(usize::try_from(count).unwrap_or(0));
+            return Ok(groups.into_iter().map(libc::c_int::cast_unsigned).collect());
+        }
+        // macOS does not say how many it needs: grow and try again.
+        if groups.len() >= 1 << 16 {
+            return Err(io::Error::other("the user belongs to too many groups"));
+        }
+        groups.resize(groups.len() * 4, 0);
+    }
+}
+
+/// Login name of the account `uid` (`getpwuid_r`).
+#[cfg(target_vendor = "apple")]
+fn user_name(uid: u32) -> io::Result<std::ffi::CString> {
+    let mut buffer = vec![0_u8; 1024];
+    loop {
+        // SAFETY: `passwd` is plain old data, valid when zeroed.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call; `buffer` is
+        // writable for its length and only referenced by `entry`, which
+        // is read before the buffer changes.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        match rc {
+            0 if found.is_null() => return Err(io::Error::other("no account with this uid")),
+            // SAFETY: on success `pw_name` points at a NUL-terminated
+            // string inside `buffer`.
+            0 => return Ok(unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_owned()),
+            libc::ERANGE if buffer.len() < 1 << 20 => buffer.resize(buffer.len() * 4, 0),
+            libc::EINTR => {}
+            code => return Err(io::Error::from_raw_os_error(code)),
+        }
+    }
 }
 
 /// Credentials of the process on the other end of `stream`: user and
