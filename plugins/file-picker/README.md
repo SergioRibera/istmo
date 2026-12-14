@@ -66,6 +66,16 @@ file.open_writer(&picker).await?.write_all(b"hello")?;
 let name = file.rename(&picker, "old-notes.txt").await?; // the name it got
 ```
 
+These methods are a portable convenience, not a requirement. Where the
+folder is a plain path (desktop, and iOS for locations that need no
+coordination), `std::fs` works on it directly:
+
+```rust,ignore
+if let Some(dir) = folder.path() {
+    std::fs::write(dir.join("notes.txt"), b"hello")?;
+}
+```
+
 On iOS a path from `path()` is only usable while its handle (or one
 listed from the same folder) is alive: the handle holds the security
 scope.
