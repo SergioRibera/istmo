@@ -1,6 +1,7 @@
 //! Integration test: hand-rolled `FilePicker` backend backed by a real
 //! tempfile, exercising the full wire round-trip + fd bridging + std
-//! trait wrappers end-to-end.
+//! trait wrappers end-to-end, plus folder picking, listing and
+//! bookmarks over a temp directory.
 
 #![allow(clippy::similar_names, clippy::items_after_statements)]
 
@@ -11,40 +12,54 @@ use std::sync::{Arc, Mutex};
 
 use istmo_core::{NativeHandleId, Runtime};
 use istmo_file_picker::{
-    FilePicker, FilePickerClient, FilePickerError, FilePickerHost, PickConfig, PickedFile,
-    PickedFileReader, PickedFileWriter, RawFileHandle, SaveConfig,
+    FilePicker, FilePickerClient, FilePickerError, FilePickerHost, FolderBookmark,
+    FolderPickConfig, PickConfig, PickedFile, PickedFileReader, PickedFileWriter, PickedFolder,
+    RawFileHandle, SaveConfig,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    File(PathBuf),
+    Folder(PathBuf),
+}
 
 #[derive(Debug)]
 struct TempFileBackend {
-    files: Mutex<HashMap<u64, PathBuf>>,
+    files: Mutex<HashMap<u64, Held>>,
     next_id: Mutex<u64>,
     path: PathBuf,
     seed_contents: &'static [u8],
+    /// What `pick_folder` returns.
+    folder: PathBuf,
 }
 
 impl TempFileBackend {
     fn new(path: PathBuf, seed_contents: &'static [u8]) -> Self {
+        Self::with_folder(path, seed_contents, PathBuf::new())
+    }
+
+    fn with_folder(path: PathBuf, seed_contents: &'static [u8], folder: PathBuf) -> Self {
         Self {
             files: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
             path,
             seed_contents,
+            folder,
         }
     }
 
-    fn alloc(&self, path: PathBuf) -> NativeHandleId {
+    fn alloc(&self, held: Held) -> NativeHandleId {
         let id = {
             let mut n = self.next_id.lock().expect("id counter");
             let id = *n;
             *n += 1;
             id
         };
-        self.files.lock().expect("files map").insert(id, path);
+        self.files.lock().expect("files map").insert(id, held);
         NativeHandleId::new(id)
     }
 
-    fn lookup(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
+    fn lookup(&self, id: NativeHandleId) -> Result<Held, FilePickerError> {
         self.files
             .lock()
             .expect("files map")
@@ -52,6 +67,45 @@ impl TempFileBackend {
             .cloned()
             .ok_or_else(|| FilePickerError::NotFound(format!("handle {}", id.get())))
     }
+
+    fn lookup_file(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
+        match self.lookup(id)? {
+            Held::File(path) => Ok(path),
+            Held::Folder(_) => Err(FilePickerError::UnsupportedOperation("a folder".into())),
+        }
+    }
+
+    fn lookup_folder(&self, id: NativeHandleId) -> Result<PathBuf, FilePickerError> {
+        match self.lookup(id)? {
+            Held::Folder(path) => Ok(path),
+            Held::File(_) => Err(FilePickerError::UnsupportedOperation("a file".into())),
+        }
+    }
+
+    fn folder(&self, path: PathBuf) -> PickedFolder {
+        let display_name = name_of(&path);
+        PickedFolder {
+            display_name,
+            handle: self.alloc(Held::Folder(path)),
+        }
+    }
+}
+
+fn children(dir: &std::path::Path, dirs: bool) -> Result<Vec<PathBuf>, FilePickerError> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| FilePickerError::Io(e.to_string()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() == dirs)
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+fn name_of(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl FilePicker for TempFileBackend {
@@ -66,7 +120,7 @@ impl FilePicker for TempFileBackend {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let handle = self.alloc(self.path.clone());
+        let handle = self.alloc(Held::File(self.path.clone()));
         Ok(Some(PickedFile {
             display_name,
             mime_type: Some("text/plain".into()),
@@ -86,7 +140,7 @@ impl FilePicker for TempFileBackend {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let handle = self.alloc(self.path.clone());
+        let handle = self.alloc(Held::File(self.path.clone()));
         Ok(Some(PickedFile {
             display_name,
             mime_type: None,
@@ -96,7 +150,7 @@ impl FilePicker for TempFileBackend {
     }
 
     async fn open_read(&self, file: NativeHandleId) -> Result<RawFileHandle, FilePickerError> {
-        let path = self.lookup(file)?;
+        let path = self.lookup_file(file)?;
         let f = std::fs::File::open(&path).map_err(|e| FilePickerError::Io(e.to_string()))?;
         Ok(RawFileHandle {
             raw: raw_from_file(f),
@@ -104,7 +158,7 @@ impl FilePicker for TempFileBackend {
     }
 
     async fn open_write(&self, file: NativeHandleId) -> Result<RawFileHandle, FilePickerError> {
-        let path = self.lookup(file)?;
+        let path = self.lookup_file(file)?;
         let f = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -116,8 +170,74 @@ impl FilePicker for TempFileBackend {
     }
 
     async fn path(&self, file: NativeHandleId) -> Result<Option<String>, FilePickerError> {
-        let path = self.lookup(file)?;
+        let (Held::File(path) | Held::Folder(path)) = self.lookup(file)?;
         Ok(Some(path.to_string_lossy().into_owned()))
+    }
+
+    async fn pick_folder(
+        &self,
+        _config: FolderPickConfig,
+    ) -> Result<Option<PickedFolder>, FilePickerError> {
+        Ok(Some(self.folder(self.folder.clone())))
+    }
+
+    async fn pick_folders(
+        &self,
+        config: FolderPickConfig,
+    ) -> Result<Vec<PickedFolder>, FilePickerError> {
+        Ok(self.pick_folder(config).await?.into_iter().collect())
+    }
+
+    async fn list_files(&self, folder: NativeHandleId) -> Result<Vec<PickedFile>, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        Ok(children(&dir, false)?
+            .into_iter()
+            .map(|path| PickedFile {
+                display_name: name_of(&path),
+                mime_type: None,
+                size: std::fs::metadata(&path).ok().map(|m| m.len()),
+                handle: self.alloc(Held::File(path)),
+            })
+            .collect())
+    }
+
+    async fn list_folders(
+        &self,
+        folder: NativeHandleId,
+    ) -> Result<Vec<PickedFolder>, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        Ok(children(&dir, true)?
+            .into_iter()
+            .map(|path| self.folder(path))
+            .collect())
+    }
+
+    async fn bookmark_folder(
+        &self,
+        folder: NativeHandleId,
+    ) -> Result<FolderBookmark, FilePickerError> {
+        let dir = self.lookup_folder(folder)?;
+        Ok(FolderBookmark {
+            bytes: dir.to_string_lossy().into_owned().into_bytes(),
+        })
+    }
+
+    async fn restore_folder(
+        &self,
+        bookmark: FolderBookmark,
+    ) -> Result<PickedFolder, FilePickerError> {
+        let dir = PathBuf::from(
+            String::from_utf8(bookmark.bytes)
+                .map_err(|e| FilePickerError::NotFound(e.to_string()))?,
+        );
+        if !dir.is_dir() {
+            return Err(FilePickerError::NotFound(dir.display().to_string()));
+        }
+        Ok(self.folder(dir))
+    }
+
+    async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
+        Ok(())
     }
 }
 
@@ -293,4 +413,132 @@ fn writer_type_is_debug_and_readers_expose_asfd() {
         assert_as_handle::<PickedFileReader>();
         assert_as_handle::<PickedFileWriter>();
     }
+}
+
+fn temp_folder(name: &str) -> PathBuf {
+    let dir = tmp(name);
+    std::fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+    std::fs::write(dir.join("b.txt"), b"second").expect("write b");
+    std::fs::write(dir.join("a.txt"), b"first").expect("write a");
+    std::fs::write(dir.join("sub").join("inner.txt"), b"inner").expect("write inner");
+    dir
+}
+
+#[test]
+fn pick_folder_lists_and_reads_children() {
+    let dir = temp_folder("folder");
+    let (_rt, picker) = build_runtime(TempFileBackend::with_folder(
+        tmp("unused"),
+        b"",
+        dir.clone(),
+    ));
+
+    let folder = pollster::block_on(picker.pick_folder_owned(FolderPickConfig::default()))
+        .expect("pick_folder")
+        .expect("user did not cancel");
+    assert_eq!(folder.display_name, name_of(&dir));
+
+    let files = pollster::block_on(folder.list_files(&picker)).expect("list_files");
+    let names: Vec<_> = files.iter().map(|f| f.display_name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "b.txt"]);
+
+    // A listed file reads like a picked one, even after the folder drops.
+    drop(folder);
+    let first = Arc::new(files.into_iter().next().expect("a.txt"));
+    let mut text = String::new();
+    pollster::block_on(first.open_reader(&picker))
+        .expect("reader")
+        .read_to_string(&mut text)
+        .expect("read");
+    assert_eq!(text, "first");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sub_folders_list_their_own_children() {
+    let dir = temp_folder("subfolder");
+    let (_rt, picker) = build_runtime(TempFileBackend::with_folder(
+        tmp("unused"),
+        b"",
+        dir.clone(),
+    ));
+
+    let folders = pollster::block_on(picker.pick_folders_owned(FolderPickConfig {
+        allow_multiple: true,
+        ..FolderPickConfig::default()
+    }))
+    .expect("pick_folders");
+    let [folder] = folders.as_slice() else {
+        panic!("one folder, got {}", folders.len());
+    };
+    let subs = pollster::block_on(folder.list_folders(&picker)).expect("list_folders");
+    let [sub] = subs.as_slice() else {
+        panic!("one sub-folder, got {}", subs.len());
+    };
+    assert_eq!(sub.display_name, "sub");
+    let inner = pollster::block_on(sub.list_files(&picker)).expect("inner files");
+    assert_eq!(inner.len(), 1);
+    assert_eq!(inner[0].display_name, "inner.txt");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn folder_handles_are_not_files() {
+    let dir = temp_folder("kinds");
+    let (_rt, picker) = build_runtime(TempFileBackend::with_folder(
+        tmp("unused"),
+        b"",
+        dir.clone(),
+    ));
+
+    let folder = pollster::block_on(picker.pick_folder_owned(FolderPickConfig::default()))
+        .expect("pick_folder")
+        .expect("user did not cancel");
+    assert!(matches!(
+        pollster::block_on(picker.open_read(folder.handle.id())),
+        Err(istmo_core::IstmoError::PluginError { .. })
+    ));
+    let file = pollster::block_on(folder.list_files(&picker))
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("a file");
+    assert!(matches!(
+        pollster::block_on(picker.list_files(file.handle.id())),
+        Err(istmo_core::IstmoError::PluginError { .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bookmark_restores_the_folder() {
+    let dir = temp_folder("bookmark");
+    let (_rt, picker) = build_runtime(TempFileBackend::with_folder(
+        tmp("unused"),
+        b"",
+        dir.clone(),
+    ));
+
+    let folder = pollster::block_on(picker.pick_folder_owned(FolderPickConfig::default()))
+        .expect("pick_folder")
+        .expect("user did not cancel");
+    let bookmark = pollster::block_on(folder.bookmark(&picker)).expect("bookmark");
+    drop(folder);
+
+    let restored = pollster::block_on(bookmark.restore(&picker)).expect("restore");
+    assert_eq!(restored.display_name, name_of(&dir));
+    assert_eq!(
+        pollster::block_on(picker.path(restored.handle.id())).expect("path"),
+        Some(dir.to_string_lossy().into_owned())
+    );
+    pollster::block_on(picker.forget_folder(bookmark.clone())).expect("forget");
+
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    assert!(matches!(
+        pollster::block_on(bookmark.restore(&picker)),
+        Err(FilePickerError::NotFound(_))
+    ));
 }

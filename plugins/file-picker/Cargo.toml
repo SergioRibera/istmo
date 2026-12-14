@@ -35,6 +35,7 @@ istmo-build = { workspace = true }
 
 [dev-dependencies]
 flume = { workspace = true }
+istmo-build = { workspace = true }
 pollster = { workspace = true }
 
 # Copy of `[workspace.lints]` except that `unsafe_code` is `deny`
