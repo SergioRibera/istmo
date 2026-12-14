@@ -4,6 +4,38 @@
 
 ### Added
 
+- `istmo-build`: `DesktopServiceContract` describes a hardened system
+  service. `systemd` (`SystemdOptions`): `Type=notify` / `exec`,
+  `DynamicUser=`, typed `AmbientCapabilities=` and
+  `CapabilityBoundingSet=` (`Capability`), `Hardening` with a `strict()`
+  preset (`NoNewPrivileges=`, `ProtectSystem=`, `ProtectHome=`,
+  `PrivateTmp=`, kernel / clock / hostname protections, `Restrict*=`),
+  `DeviceAllow=`, `RestrictAddressFamilies=`, `SystemCallFilter=`, state /
+  runtime / configuration / logs / cache directories with modes,
+  `ReadWritePaths=`, `WatchdogSec=`, `Wants=`, `WantedBy=` and extra
+  directives. `launchd` (`LaunchdOptions`): `StandardOutPath`,
+  `StandardErrorPath`, `ProcessType`. `windows` (`WindowsOptions`):
+  `LocalSystem` / `LocalService` / `NetworkService` / virtual account,
+  delayed automatic start, failure actions, reset period and
+  `failureflag`. `restart_delay` (`RestartSec=`, `ThrottleInterval`,
+  Windows restart delay) and `validate()` with `ServiceContractError`.
+- `istmo-plugins`: `ServiceHost` runs an `#[istmo::service]` as the
+  process of a system service: under systemd (`READY=1`, `STATUS=`,
+  `WATCHDOG=1` honouring `WATCHDOG_USEC` / `WATCHDOG_PID`, `STOPPING=1`
+  on `SIGTERM` / `SIGINT`), launchd (`SIGTERM`), the Windows Service
+  Control Manager (`StartServiceCtrlDispatcherW`, stop and shutdown
+  controls, `SERVICE_STOP_PENDING` with the stop timeout as wait hint, a
+  service-specific exit code on failure) or in the foreground (Ctrl+C).
+  `Readiness::{OnStart, Explicit}`; `ServiceHostError`. The host answers
+  `istmo.service_control` on desktop (`stop_self` stops the process).
+- `ServiceContext::{ready, set_status, watchdog, watchdog_interval,
+  manager}` and `ServiceManager`; no-ops on mobile.
+- `istmo.system_services` (`SystemServices`, `SystemServicesClient`):
+  `status` / `start` / `stop` of a named system service with
+  `SystemServiceStatus` and `SystemServiceError::AccessDenied`;
+  `DesktopSystemServices` (`systemctl --no-ask-password`, `launchctl` in
+  the `system` domain, the Service Control Manager) and
+  `UnavailableSystemServices`.
 - `istmo-notifications` plugin (`istmo.notifications`, local only), core
   and desktop host: one notification model for every target, with what a
   platform lacks simulated and reported per feature in `capabilities()`.
@@ -322,6 +354,10 @@
 
 ### Fixed
 
+- `istmo-build`: the Windows install script writes `env` as the service
+  key's `Environment` `REG_MULTI_SZ` value, which the Service Control
+  Manager reads, instead of an `Environment` subkey it ignores.
+
 - `istmo-dnd`: a `DndPublisher` dropped while Wayland windows are still
   attached no longer crashes the app on exit. Those windows are
   abandoned without touching their display, which the app has usually
@@ -329,6 +365,9 @@
   window on unregister still releases it cleanly.
 
 ### Changed (breaking)
+
+- `istmo-build`: `DesktopServiceContract` is `#[non_exhaustive]`; build
+  it with `DesktopServiceContract::new` and set fields.
 
 - The `istmo:plugins` blocks of `Info.plist` and the entitlements are
   emptied once no plugin fragment or app key is left; they used to keep

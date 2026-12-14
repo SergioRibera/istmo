@@ -74,12 +74,19 @@ Rules the macro enforces:
 | `set_foreground(spec)`, `update_notification(spec)`, `stop_foreground(remove)` | Foreground notification (`NotificationSpec`). |
 | `acquire_wakelock(tag)` | A `WakeLock`, released on `release().await` or drop. |
 | `stop_self()` | Ask the platform to stop the service. |
+| `ready()` | Report the service as up (systemd `READY=1`, Windows `SERVICE_RUNNING`); no-op on mobile. |
+| `set_status(text)` | One status line for `systemctl status`; no-op elsewhere. |
+| `watchdog()`, `watchdog_interval()` | systemd `WATCHDOG=1` and the `WatchdogSec=` it expects. |
+| `manager()` | The desktop service manager running the process (`ServiceManager`), `None` on mobile. |
 
 The platform calls go through the `istmo.service_control` plugin
-(`ServiceControl` in `istmo::plugins`). No native backend for it ships
-with the runtime: generate its dispatcher by passing
+(`ServiceControl` in `istmo::plugins`). On mobile no native backend for
+it ships with the runtime: generate its dispatcher by passing
 `istmo_plugins_schema::service_control()` in
-`AppOpts::extra_contracts` and implement it in Kotlin / Swift.
+`AppOpts::extra_contracts` and implement it in Kotlin / Swift. On
+desktop, `ServiceHost` runs the service as a systemd, launchd or Windows
+service and answers these calls itself (see
+[Desktop deployment](/istmo/advanced/desktop-deployment/#running-as-the-service-servicehost)).
 
 Register the service with `istmo::runtime!`:
 

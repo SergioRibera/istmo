@@ -75,12 +75,19 @@ Reglas que la macro aplica:
 | `set_foreground(spec)`, `update_notification(spec)`, `stop_foreground(remove)` | Notificación de foreground (`NotificationSpec`). |
 | `acquire_wakelock(tag)` | Un `WakeLock`, liberado con `release().await` o al soltarlo. |
 | `stop_self()` | Pide a la plataforma que detenga el servicio. |
+| `ready()` | Avisa que el servicio está listo (`READY=1` de systemd, `SERVICE_RUNNING` de Windows); no hace nada en móvil. |
+| `set_status(text)` | Una línea de estado para `systemctl status`; no hace nada en otros sistemas. |
+| `watchdog()`, `watchdog_interval()` | `WATCHDOG=1` de systemd y el `WatchdogSec=` que espera. |
+| `manager()` | El gestor de servicios de escritorio que ejecuta el proceso (`ServiceManager`), `None` en móvil. |
 
 Las llamadas a la plataforma pasan por el plugin
-`istmo.service_control` (`ServiceControl` en `istmo::plugins`). El
-runtime no trae backend nativo para él: genera su dispatcher pasando
+`istmo.service_control` (`ServiceControl` en `istmo::plugins`). En móvil
+el runtime no trae backend nativo para él: genera su dispatcher pasando
 `istmo_plugins_schema::service_control()` en
-`AppOpts::extra_contracts` e impleméntalo en Kotlin / Swift.
+`AppOpts::extra_contracts` e impleméntalo en Kotlin / Swift. En
+escritorio, `ServiceHost` ejecuta el servicio como servicio de systemd,
+launchd o Windows y responde él mismo a estas llamadas (ver
+[Despliegue en escritorio](/istmo/es/advanced/desktop-deployment/#ejecutar-como-servicio-servicehost)).
 
 Registra el servicio con `istmo::runtime!`:
 

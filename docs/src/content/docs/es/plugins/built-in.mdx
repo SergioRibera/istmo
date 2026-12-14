@@ -36,7 +36,8 @@ Tienen dos formas:
 | `AdMobClient` | `istmo.admob` | llamadas (con estado) | backend nativo de la app |
 | `ActivityResultsClient` | `istmo.activity_results` | llamadas | backend nativo de la app |
 | `TaskSchedulerClient` | `istmo.task_scheduler` | llamadas | backend nativo de la app |
-| `ServiceControlClient` | `istmo.service_control` | llamadas | lo usa [`#[istmo::service]`](/istmo/es/writing-plugins/services-workers/) |
+| `ServiceControlClient` | `istmo.service_control` | llamadas | lo usa [`#[istmo::service]`](/istmo/es/writing-plugins/services-workers/); en escritorio responde `ServiceHost` |
+| `SystemServicesClient` | `istmo.system_services` | llamadas | `DesktopSystemServices` en escritorio |
 
 ## Declara lo que usas
 
@@ -347,6 +348,7 @@ de esperar a un lado nativo que no existe:
 | `ActivityResultsHost::new(UnavailableActivityResults)` | `ActivityLaunchError::NoActivityFound` |
 | `TaskSchedulerHost::new(UnavailableTaskScheduler)` | `TaskSchedulerError::Platform` |
 | `ServiceControlHost::new(UnavailableServiceControl)` | `ServiceControlError::Platform` |
+| `SystemServicesHost::new(UnavailableSystemServices)` | `SystemServiceError::Unsupported` |
 | `LiveActivityHost::new(UnavailableLiveActivity)` (`istmo-live-activity`) | `ActivityError::NotSupported`; nunca habilitado, nada que restaurar |
 
 ```rust
@@ -469,3 +471,13 @@ es lo que llama `ServiceContext` bajo `#[istmo::service]`; usa
 `ctx.set_foreground(spec)`, `ctx.acquire_wakelock(tag)` y compañía en
 vez del cliente. Ver
 [Servicios y workers](/istmo/es/writing-plugins/services-workers/).
+
+### Servicios del sistema
+
+`SystemServicesClient` (`status`, `start`, `stop`, cada uno con el
+nombre del servicio) informa el estado de un servicio del sistema
+(`SystemServiceStatus { state, pid }`) y lo inicia o detiene donde la
+política del sistema se lo permite a la app; un rechazo es
+`SystemServiceError::AccessDenied`. Registra
+`SystemServicesHost::new(DesktopSystemServices)` en escritorio. Ver
+[Despliegue en escritorio](/istmo/es/advanced/desktop-deployment/#estado-y-control-del-servicio-desde-la-app).

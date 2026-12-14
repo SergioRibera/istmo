@@ -36,7 +36,8 @@ come in two shapes:
 | `AdMobClient` | `istmo.admob` | calls (stateful) | app-supplied native backend |
 | `ActivityResultsClient` | `istmo.activity_results` | calls | app-supplied native backend |
 | `TaskSchedulerClient` | `istmo.task_scheduler` | calls | app-supplied native backend |
-| `ServiceControlClient` | `istmo.service_control` | calls | used by [`#[istmo::service]`](/istmo/writing-plugins/services-workers/) |
+| `ServiceControlClient` | `istmo.service_control` | calls | used by [`#[istmo::service]`](/istmo/writing-plugins/services-workers/); answered by `ServiceHost` on desktop |
+| `SystemServicesClient` | `istmo.system_services` | calls | `DesktopSystemServices` on desktop |
 
 ## Declare what you use
 
@@ -345,6 +346,7 @@ side that does not exist:
 | `ActivityResultsHost::new(UnavailableActivityResults)` | `ActivityLaunchError::NoActivityFound` |
 | `TaskSchedulerHost::new(UnavailableTaskScheduler)` | `TaskSchedulerError::Platform` |
 | `ServiceControlHost::new(UnavailableServiceControl)` | `ServiceControlError::Platform` |
+| `SystemServicesHost::new(UnavailableSystemServices)` | `SystemServiceError::Unsupported` |
 | `LiveActivityHost::new(UnavailableLiveActivity)` (`istmo-live-activity`) | `ActivityError::NotSupported`; never enabled, nothing to restore |
 
 ```rust
@@ -467,3 +469,13 @@ is what `ServiceContext` calls under `#[istmo::service]`; use
 `ctx.set_foreground(spec)`, `ctx.acquire_wakelock(tag)` and friends
 rather than the client. See
 [Services and workers](/istmo/writing-plugins/services-workers/).
+
+### System services
+
+`SystemServicesClient` (`status`, `start`, `stop`, each taking the
+service name) reports the state of a system service
+(`SystemServiceStatus { state, pid }`) and starts or stops it where the
+system's policy lets the app; a refusal is
+`SystemServiceError::AccessDenied`. Register
+`SystemServicesHost::new(DesktopSystemServices)` on desktop. See
+[Desktop deployment](/istmo/advanced/desktop-deployment/#service-status-and-control-from-the-app).
