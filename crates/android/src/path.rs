@@ -16,6 +16,8 @@
 //!   present, backs `documents_dir`; when absent (rare, only on
 //!   devices without external storage), `documents_dir` falls back to
 //!   `filesDir/documents`.
+//!   Downloads go to its `Download` subdirectory, else
+//!   `filesDir/downloads`.
 
 use istmo_core::path::{PlatformPaths, install};
 use std::path::{Path, PathBuf};
@@ -32,12 +34,15 @@ pub fn install_from_dirs(
 ) {
     let config = files.join("config");
     let preferences = files.join("preferences");
+    let downloads = external_files
+        .as_ref()
+        .map_or_else(|| files.join("downloads"), |dir| dir.join("Download"));
     let documents = external_files.unwrap_or_else(|| files.join("documents"));
     // `std::env::temp_dir()` resolves to `/data/local/tmp` on Android,
     // which app processes cannot write to; keep scratch files under the
     // app's own OS-cleanable cache instead.
     let temp = temp_dir_for(&cache);
-    for dir in [&config, &preferences, &documents, &temp] {
+    for dir in [&config, &preferences, &documents, &downloads, &temp] {
         let _ = std::fs::create_dir_all(dir);
     }
     let paths = PlatformPaths {
@@ -49,6 +54,7 @@ pub fn install_from_dirs(
         state_dir: no_backup,
         preference_dir: preferences,
         documents_dir: documents,
+        download_dir: downloads,
         runtime_dir: cache,
         temp_dir: temp,
     };
@@ -75,6 +81,7 @@ mod tests {
         assert!(files.join("config").exists());
         assert!(files.join("preferences").exists());
         assert!(files.join("documents").exists());
+        assert!(files.join("downloads").exists());
         assert!(cache.join("tmp").exists());
     }
 

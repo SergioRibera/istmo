@@ -74,7 +74,10 @@ fn resolve_for_os(id: &str) -> PlatformPaths {
     let config_home = xdg("XDG_CONFIG_HOME", home.join(".config"));
     let cache_home = xdg("XDG_CACHE_HOME", home.join(".cache"));
     let state_home = xdg("XDG_STATE_HOME", home.join(".local/state"));
-    let documents = xdg("XDG_DOCUMENTS_DIR", home.join("Documents"));
+    let documents = user_dir("XDG_DOCUMENTS_DIR", &home, &config_home)
+        .unwrap_or_else(|| home.join("Documents"));
+    let downloads =
+        user_dir("XDG_DOWNLOAD_DIR", &home, &config_home).unwrap_or_else(|| home.join("Downloads"));
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map_or_else(std::env::temp_dir, PathBuf::from);
@@ -91,9 +94,36 @@ fn resolve_for_os(id: &str) -> PlatformPaths {
         cache_dir: cache,
         state_dir: state,
         documents_dir: documents,
+        download_dir: downloads,
         runtime_dir: runtime,
         temp_dir: std::env::temp_dir(),
     }
+}
+
+/// A user directory as xdg-user-dirs records it in `user-dirs.dirs`
+/// (`XDG_DOWNLOAD_DIR="$HOME/Downloads"`); the environment variable
+/// of the same name wins.
+#[cfg(target_os = "linux")]
+fn user_dir(key: &str, home: &std::path::Path, config_home: &std::path::Path) -> Option<PathBuf> {
+    if let Some(dir) = env_path(key) {
+        return Some(dir);
+    }
+    let file = std::fs::read_to_string(config_home.join("user-dirs.dirs")).ok()?;
+    user_dir_in(&file, key, home)
+}
+
+#[cfg(target_os = "linux")]
+fn user_dir_in(file: &str, key: &str, home: &std::path::Path) -> Option<PathBuf> {
+    file.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(key)?.strip_prefix('=')?;
+        let value = value.trim().trim_matches('"');
+        let dir = value.strip_prefix("$HOME").map_or_else(
+            || PathBuf::from(value),
+            |rest| home.join(rest.trim_start_matches('/')),
+        );
+        // `"$HOME/"` is how xdg-user-dirs says the directory is unset.
+        (dir.is_absolute() && dir != home).then_some(dir)
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -112,6 +142,7 @@ fn resolve_for_os(id: &str) -> PlatformPaths {
         state_dir: app_support,
         preference_dir: prefs,
         documents_dir: home.join("Documents"),
+        download_dir: home.join("Downloads"),
         runtime_dir: std::env::temp_dir(),
         temp_dir: std::env::temp_dir(),
     }
@@ -135,6 +166,7 @@ fn resolve_for_os(id: &str) -> PlatformPaths {
         state_dir: local.join("state"),
         preference_dir: roaming.join("config"),
         documents_dir: userprofile.join("Documents"),
+        download_dir: userprofile.join("Downloads"),
         runtime_dir: std::env::temp_dir(),
         temp_dir: std::env::temp_dir(),
     }
@@ -155,6 +187,7 @@ fn resolve_for_os(_id: &str) -> PlatformPaths {
         state_dir: tmp.clone(),
         preference_dir: tmp.clone(),
         documents_dir: tmp.clone(),
+        download_dir: tmp.clone(),
         runtime_dir: tmp.clone(),
         temp_dir: tmp,
     }
@@ -245,5 +278,25 @@ mod linux_tests {
         assert!(paths.data_dir.ends_with("istmo.test.app"));
         assert!(paths.cache_dir.ends_with("istmo.test.app"));
         assert!(paths.config_dir.ends_with("istmo.test.app"));
+    }
+
+    #[test]
+    fn user_dirs_expand_home_and_skip_unset_ones() {
+        let home = std::path::Path::new("/home/me");
+        let file = r#"# written by xdg-user-dirs-update
+XDG_DESKTOP_DIR="$HOME/"
+XDG_DOWNLOAD_DIR="$HOME/Descargas"
+XDG_DOCUMENTS_DIR="/data/docs"
+"#;
+        assert_eq!(
+            user_dir_in(file, "XDG_DOWNLOAD_DIR", home),
+            Some(home.join("Descargas"))
+        );
+        assert_eq!(
+            user_dir_in(file, "XDG_DOCUMENTS_DIR", home),
+            Some(PathBuf::from("/data/docs"))
+        );
+        assert_eq!(user_dir_in(file, "XDG_DESKTOP_DIR", home), None);
+        assert_eq!(user_dir_in(file, "XDG_MUSIC_DIR", home), None);
     }
 }

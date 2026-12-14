@@ -13,6 +13,7 @@
 //! | [`state_dir`] | `context.filesDir/state` | same as `data_dir` | `$XDG_STATE_HOME/<id>` | same as `data_dir` | `%LOCALAPPDATA%/<id>/state` |
 //! | [`preference_dir`] | same as `config_dir` | `~/Library/Preferences/<id>` | same as `config_dir` | `~/Library/Preferences/<id>` | same as `config_dir` |
 //! | [`documents_dir`] | `context.filesDir/documents` | `~/Documents` | `$XDG_DOCUMENTS_DIR` or `~/Documents` | `~/Documents` | `%USERPROFILE%\Documents` |
+//! | [`download_dir`] | `getExternalFilesDir/Download` or `context.filesDir/downloads` | `~/Documents` in the sandbox | `$XDG_DOWNLOAD_DIR` or `~/Downloads` | `~/Downloads` | `%USERPROFILE%\Downloads` |
 //! | [`runtime_dir`] | `context.cacheDir` | tmp | `$XDG_RUNTIME_DIR` or [`std::env::temp_dir`] | [`std::env::temp_dir`] | [`std::env::temp_dir`] |
 //! | [`temp_dir`] | [`std::env::temp_dir`] | [`std::env::temp_dir`] | [`std::env::temp_dir`] | [`std::env::temp_dir`] | [`std::env::temp_dir`] |
 //!
@@ -46,6 +47,7 @@ pub struct PlatformPaths {
     pub state_dir: PathBuf,
     pub preference_dir: PathBuf,
     pub documents_dir: PathBuf,
+    pub download_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub temp_dir: PathBuf,
 }
@@ -152,6 +154,12 @@ pub fn documents_dir() -> &'static Path {
     &paths().documents_dir
 }
 
+/// Where the user expects downloaded and received files.
+#[must_use]
+pub fn download_dir() -> &'static Path {
+    &paths().download_dir
+}
+
 /// Session-lifetime directory (`$XDG_RUNTIME_DIR` on Linux).
 #[must_use]
 pub fn runtime_dir() -> &'static Path {
@@ -183,6 +191,7 @@ mod tests {
             state_dir: tmp.join("state"),
             preference_dir: tmp.join("preference"),
             documents_dir: tmp.join("documents"),
+            download_dir: tmp.join("download"),
             runtime_dir: tmp.join("runtime"),
             temp_dir: tmp.join("temp"),
         };

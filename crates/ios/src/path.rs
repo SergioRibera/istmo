@@ -5,7 +5,7 @@
 //!
 //! - `NSApplicationSupportDirectory` → data / config / state.
 //! - `NSCachesDirectory` → cache.
-//! - `NSDocumentDirectory` → documents.
+//! - `NSDocumentDirectory` → documents and downloads (what the Files app shows).
 //! - `NSLibraryDirectory/Preferences` → preferences.
 //! - `NSTemporaryDirectory()` → runtime / temp.
 //!
@@ -63,7 +63,8 @@ fn resolve() -> PlatformPaths {
         cache_dir: caches,
         state_dir: app_support,
         preference_dir: preferences,
-        documents_dir: documents,
+        documents_dir: documents.clone(),
+        download_dir: documents,
         runtime_dir: temp.clone(),
         temp_dir: temp,
     }
@@ -83,6 +84,7 @@ fn resolve() -> PlatformPaths {
         state_dir: tmp.clone(),
         preference_dir: tmp.clone(),
         documents_dir: tmp.clone(),
+        download_dir: tmp.clone(),
         runtime_dir: tmp.clone(),
         temp_dir: tmp,
     }
