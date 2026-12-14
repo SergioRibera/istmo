@@ -44,14 +44,15 @@ pub trait Service: Send + Sync + 'static {
     /// first ([`super::Subscription::snapshot`]). The subscription is
     /// registered before this runs: an event published meanwhile is
     /// delivered after the snapshot, never lost (it may repeat what the
-    /// snapshot already shows). Default: every admitted peer may
-    /// subscribe, with an empty snapshot.
+    /// snapshot already shows). Default: refused, so events reach only
+    /// the peers a service lets in explicitly.
     fn subscribe(&self, _peer: &PeerCredentials, _topics: &[u8]) -> Option<Vec<u8>> {
-        Some(Vec::new())
+        None
     }
 }
 
-/// A [`Service`] answering requests with a closure.
+/// A [`Service`] answering requests with a closure; subscriptions are
+/// refused.
 pub(super) struct FnService<F>(pub(super) F);
 
 impl<F> Service for FnService<F>
@@ -67,6 +68,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Every critical section here is a short counter or list update that
     // cannot leave the state half-done: keep going after a panic.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The service of a per-user endpoint: requests go to a closure, and
+/// every admitted peer — a process of the same user, nobody else gets in —
+/// may subscribe, with an empty snapshot.
+pub(super) struct UserService<F>(pub(super) F);
+
+impl<F> Service for UserService<F>
+where
+    F: Fn(Vec<u8>) -> Option<Vec<u8>> + Send + Sync + 'static,
+{
+    fn request(&self, _peer: &PeerCredentials, request: Vec<u8>) -> Option<Vec<u8>> {
+        (self.0)(request)
+    }
+
+    fn subscribe(&self, _peer: &PeerCredentials, _topics: &[u8]) -> Option<Vec<u8>> {
+        Some(Vec::new())
+    }
 }
 
 /// Whom a connection is charged to before its full credentials are

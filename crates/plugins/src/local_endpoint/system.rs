@@ -51,44 +51,72 @@ use super::{
 ///
 /// The usual shape for a privileged daemon: the endpoint is open to
 /// every local user ([`AccessPolicy::AnyUser`]), anyone may read, and
-/// the handler decides per request who may change state — here
+/// the [`Service`] decides per request who may change state — here
 /// administrators and an "operator" account the daemon's own
-/// configuration names (istmo has no notion of it):
+/// configuration names (istmo has no notion of it). Subscriptions are
+/// refused unless [`Service::subscribe`] lets a peer in, and
+/// [`EventPublisher::publish_to`](super::EventPublisher::publish_to)
+/// picks who receives each event:
 ///
 /// ```no_run
-/// use istmo_plugins::{AccessPolicy, EndpointName, PeerCredentials, SystemEndpoint, UserId};
+/// use istmo_plugins::{
+///     AccessPolicy, EndpointName, PeerCredentials, Service, SystemEndpoint, UserId,
+/// };
 ///
 /// /// The daemon's own setting, e.g. read from its config file.
 /// struct Config {
 ///     operator: Option<String>,
 /// }
 ///
-/// fn may_change_state(peer: &PeerCredentials, operator: Option<&UserId>) -> bool {
-///     peer.is_admin() || operator.is_some_and(|operator| peer.user() == operator)
+/// struct Daemon {
+///     /// Resolved once at startup: a renamed or recreated account needs
+///     /// a restart (or a config reload that resolves it again).
+///     operator: Option<UserId>,
+/// }
+///
+/// impl Daemon {
+///     fn may_change_state(&self, peer: &PeerCredentials) -> bool {
+///         peer.is_admin() || self.operator.as_ref() == Some(peer.user())
+///     }
+/// }
+///
+/// impl Service for Daemon {
+///     fn request(&self, peer: &PeerCredentials, request: Vec<u8>) -> Option<Vec<u8>> {
+///         Some(match request.as_slice() {
+///             b"status" => b"up".to_vec(),
+///             b"connect" | b"disconnect" if self.may_change_state(peer) => {
+///                 // … change the state …
+///                 b"ok".to_vec()
+///             }
+///             b"connect" | b"disconnect" => {
+///                 b"denied: not an administrator or the operator".to_vec()
+///             }
+///             _ => b"unknown request".to_vec(),
+///         })
+///     }
+///
+///     /// Anyone may follow the connection state; only administrators and
+///     /// the operator get the `admin` topic. The reply is the snapshot.
+///     fn subscribe(&self, peer: &PeerCredentials, topics: &[u8]) -> Option<Vec<u8>> {
+///         match topics {
+///             b"state" => Some(b"state: disconnected".to_vec()),
+///             b"admin" if self.may_change_state(peer) => Some(Vec::new()),
+///             _ => None,
+///         }
+///     }
 /// }
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let config = Config { operator: Some("alice".to_owned()) };
-/// // Resolved once at startup: a renamed or recreated account needs a
-/// // restart (or a config reload that resolves it again).
 /// let operator = config.operator.as_deref().map(UserId::lookup).transpose()?;
 ///
 /// let endpoint = SystemEndpoint::from(EndpointName::try_from("rs.example.daemon")?);
-/// let server = endpoint.serve(AccessPolicy::AnyUser, move |peer, request| {
-///     Some(match request.as_slice() {
-///         b"status" => b"up".to_vec(),
-///         b"connect" | b"disconnect" if may_change_state(peer, operator.as_ref()) => {
-///             // … change the state …
-///             b"ok".to_vec()
-///         }
-///         b"connect" | b"disconnect" => b"denied: not an administrator or the operator".to_vec(),
-///         _ => b"unknown request".to_vec(),
-///     })
-/// })?;
+/// let server = endpoint.serve_service(AccessPolicy::AnyUser, Daemon { operator })?;
 ///
-/// // Push state changes to every app that subscribed.
+/// // Push each change only to the subscribers whose topic it belongs to.
 /// let events = server.publisher();
-/// events.publish(b"state: connected")?;
+/// events.publish_to(b"state: connected", |subscriber| subscriber.topics() == b"state")?;
+/// events.publish_to(b"peer added", |subscriber| subscriber.topics() == b"admin")?;
 ///
 /// // The per-user app: one request, then a stream of events.
 /// let reply = endpoint.request(b"status")?;
@@ -218,9 +246,9 @@ impl SystemEndpoint {
     /// `handler` on a thread of its own (at most
     /// [`Self::with_max_clients`] at once); refused connections are
     /// closed without a reply. The handler returns the reply body, or
-    /// `None` to close the connection without one. Admitted peers may
-    /// also subscribe to the events of [`SystemServer::publisher`]; use
-    /// [`Self::serve_service`] to decide who may.
+    /// `None` to close the connection without one. Event subscriptions
+    /// are refused; use [`Self::serve_service`] to decide who may
+    /// subscribe to the events of [`SystemServer::publisher`].
     ///
     /// # Errors
     ///
@@ -531,6 +559,21 @@ mod tests {
             endpoint.request(b"x"),
             Err(EndpointError::NoReply)
         ));
+    }
+
+    #[test]
+    fn closure_servers_refuse_subscriptions() {
+        let dir = TestDir::new("no-events");
+        let endpoint = dir.endpoint();
+        let server = endpoint
+            .serve(AccessPolicy::AnyUser, |_, request| Some(request))
+            .unwrap();
+        assert!(matches!(
+            endpoint.subscribe(b"state"),
+            Err(EndpointError::NoReply)
+        ));
+        assert_eq!(server.publisher().publish(b"secret").unwrap(), 0);
+        assert_eq!(endpoint.request(b"still here").unwrap(), b"still here");
     }
 
     #[test]

@@ -90,7 +90,7 @@ pub use server::{EventPublisher, Service, Subscriber};
 pub use system::{SystemEndpoint, SystemServer};
 
 use credentials::Gate;
-use server::{Core, FnService};
+use server::{Core, UserService};
 
 #[cfg(unix)]
 use unix as platform;
@@ -413,13 +413,7 @@ impl OwnedEndpoint {
         handler: impl Fn(Vec<u8>) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Result<LocalServer, EndpointError> {
         let gate = Gate::exact_user(UserId::current()?);
-        let core = Core::new(
-            self.limits,
-            Arc::new(FnService(move |_: &PeerCredentials, request| {
-                handler(request)
-            })),
-            gate,
-        );
+        let core = Core::new(self.limits, Arc::new(UserService(handler)), gate);
         let server = platform::Server::spawn(*self.endpoint, Arc::clone(&core))?;
         Ok(LocalServer { server, core })
     }

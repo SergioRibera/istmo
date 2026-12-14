@@ -1079,7 +1079,7 @@ mod tests {
 
     use super::*;
     use crate::local_endpoint::credentials::Gate;
-    use crate::local_endpoint::server::FnService;
+    use crate::local_endpoint::server::UserService;
     use crate::local_endpoint::wire::{Kind, Timed};
     use crate::local_endpoint::{Limits, client};
 
@@ -1096,7 +1096,7 @@ mod tests {
     fn echo_core(limits: Limits, server: UserId) -> Arc<Core> {
         Core::new(
             limits,
-            Arc::new(FnService(|_: &PeerCredentials, request| Some(request))),
+            Arc::new(UserService(Some)),
             Gate::new(AccessPolicy::AnyUser, server),
         )
     }
