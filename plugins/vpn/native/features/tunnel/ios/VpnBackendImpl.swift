@@ -10,7 +10,10 @@ import NetworkExtension
 /// Configurations" prompt the first time. The packet tunnel extension
 /// named by `providerBundleId` (default `<app bundle id>.tunnel`) must be
 /// embedded in the app; see `templates/ios-packet-tunnel`.
-public final class VpnBackendImpl: VpnBackend {
+///
+/// Sendable because its one mutable property, `cached`, is only touched
+/// under `lock`; `states()` captures it in `@Sendable` closures.
+public final class VpnBackendImpl: VpnBackend, @unchecked Sendable {
 
     private let lock = NSLock()
     private var cached: NETunnelProviderManager?
@@ -126,7 +129,9 @@ public final class VpnBackendImpl: VpnBackend {
                 }
             }
             // Any connection of the app: the manager may not exist yet.
-            let observer = NotificationCenter.default.addObserver(
+            // The token only goes back to `removeObserver`, which any
+            // thread may call.
+            nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
                 forName: .NEVPNStatusDidChange, object: nil, queue: nil
             ) { _ in publish() }
             publish()

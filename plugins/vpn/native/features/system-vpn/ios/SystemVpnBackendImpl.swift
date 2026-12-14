@@ -10,7 +10,7 @@ import Security
 /// (`com.apple.developer.networking.vpn.api` = `allow-vpn`), which the
 /// plugin's `App.entitlements.fragment` adds. Saving the profile the first
 /// time shows the system "Add VPN Configurations" prompt.
-public final class SystemVpnBackendImpl: SystemVpnBackend {
+public final class SystemVpnBackendImpl: SystemVpnBackend, Sendable {
 
     public init() {}
 
@@ -116,12 +116,18 @@ public final class SystemVpnBackendImpl: SystemVpnBackend {
                 }
             }
             let center = NotificationCenter.default
-            let status = center.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: nil) { _ in publish() }
-            let config = center.addObserver(forName: .NEVPNConfigurationChange, object: nil, queue: nil) { _ in publish() }
+            // The tokens only go back to `removeObserver`, which any thread
+            // may call.
+            nonisolated(unsafe) let status = center.addObserver(
+                forName: .NEVPNStatusDidChange, object: nil, queue: nil
+            ) { _ in publish() }
+            nonisolated(unsafe) let config = center.addObserver(
+                forName: .NEVPNConfigurationChange, object: nil, queue: nil
+            ) { _ in publish() }
             publish()
             continuation.onTermination = { _ in
-                center.removeObserver(status)
-                center.removeObserver(config)
+                NotificationCenter.default.removeObserver(status)
+                NotificationCenter.default.removeObserver(config)
             }
         }
     }
