@@ -86,3 +86,20 @@ fn service_control_reports_the_missing_platform() {
         ServiceControlError::Platform(_)
     ));
 }
+
+#[test]
+fn system_services_are_unsupported() {
+    use istmo_plugins::{
+        SystemServiceError, SystemServicesClient, SystemServicesHost, UnavailableSystemServices,
+    };
+
+    let rt = Runtime::mock()
+        .host(SystemServicesHost::new(UnavailableSystemServices))
+        .runtime;
+    let client = SystemServicesClient::from_runtime(&rt).expect("declared");
+    let err = pollster::block_on(client.status("acequia-service".to_owned())).unwrap_err();
+    assert_eq!(
+        domain::<SystemServiceError>(err),
+        SystemServiceError::Unsupported
+    );
+}

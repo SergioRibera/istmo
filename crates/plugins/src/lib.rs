@@ -23,6 +23,8 @@
 //!   or the Windows Service Control Manager.
 //! - [`worker`] — one-shot scheduled task hooks.
 //! - [`task_scheduler`] — enqueue and cancel platform-scheduled tasks.
+//! - [`system_services`] — state of a system service, and starting or
+//!   stopping it where policy allows (desktop).
 //!
 //! Early-event streams:
 //!
@@ -83,6 +85,7 @@ pub mod storage_info;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod storage_info_publisher;
 pub mod system_info;
+pub mod system_services;
 pub mod task_scheduler;
 pub mod theme_preference;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -182,6 +185,12 @@ pub use crate::system_info::{
     MeasurementSystem, SYSTEM_INFO_FORMATS_CHANNEL, SYSTEM_INFO_LOCALE_CHANNEL,
     SYSTEM_INFO_PLUGIN_ID, SYSTEM_INFO_TIMEZONE_CHANNEL, SystemInfoClient, TemperatureUnit,
     TimeZone, TimeZoneStream,
+};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use crate::system_services::DesktopSystemServices;
+pub use crate::system_services::{
+    SYSTEM_SERVICES_PLUGIN_ID, SystemServiceError, SystemServiceState, SystemServiceStatus,
+    SystemServices, SystemServicesClient, SystemServicesHost, UnavailableSystemServices,
 };
 pub use crate::task_scheduler::{
     ExistingWorkPolicy, TASK_SCHEDULER_PLUGIN_ID, TaskHandle, TaskRequest, TaskScheduler,
