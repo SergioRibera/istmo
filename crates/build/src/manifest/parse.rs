@@ -23,6 +23,7 @@ const KNOWN_KEYS: &[&str] = &[
     "min_versions",
     "app",
     "assets",
+    "ios_extension",
 ];
 
 const KNOWN_ASSET_KEYS: &[&str] = &["path", "targets"];
@@ -121,6 +122,7 @@ impl Manifest {
             windows_manifest_fragments,
             min_versions,
             assets,
+            ios_extensions: crate::ios_extension::PluginExtension::parse_all(doc)?,
         })
     }
 }

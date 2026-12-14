@@ -37,7 +37,8 @@ use crate::handover::{
     NativePlatform, collect_dep_assets, collect_dep_contracts, collect_dep_manifests_by_links,
     collect_dep_native_deps, collect_dep_native_dirs,
 };
-use crate::ios_project::IosProject;
+use crate::ios_extension::{PluginExtensionDir, ResolvedExtension};
+use crate::ios_project::{FragmentInputs, IosProject};
 use crate::launcher_actions::LauncherActions;
 use crate::manifest::{IstmoToml, Manifest, PluginEntry};
 use crate::native_deps::{NativeDeps, SwiftRepository};
@@ -88,7 +89,8 @@ pub struct AppOpts {
     pub extra_manifests: Vec<Manifest>,
     /// Additional `(name, native/ios dir)` pairs merged with those found
     /// via the `DEP_*_ISTMO_NATIVE_IOS` handover. Same purpose as
-    /// [`Self::extra_manifests`].
+    /// [`Self::extra_manifests`]; an extra manifest's `[[ios_extension]]`
+    /// sources resolve against the entry named after its first plugin id.
     pub extra_native_ios_dirs: Vec<(String, PathBuf)>,
     pub per_plugin: HashMap<String, AppPluginOpts>,
     pub seed_backends: bool,
@@ -616,6 +618,7 @@ impl<'a> AppPass<'a> {
                 .write_ios_resources(&project.notification_sounds_path()),
         )
         .flatten();
+        let extensions = self.resolve_ios_extensions(app_dir, &native_dirs);
         sync_ios_project(
             &project,
             &IosSync {
@@ -630,8 +633,80 @@ impl<'a> AppPass<'a> {
                 notification_sounds: notification_sounds.as_deref(),
                 swift_packages: &swift_packages,
                 notifications: &self.notifications,
+                extensions: &extensions,
             },
         );
+    }
+
+    /// `[[app.ios_extension]]` against the linked plugins'
+    /// `[[ios_extension]]` sources. A point no linked plugin ships is
+    /// skipped with a warning; an unusable extension crate fails the
+    /// build.
+    fn resolve_ios_extensions(
+        &self,
+        app_dir: &str,
+        native_dirs: &[(String, PathBuf)],
+    ) -> Vec<ResolvedExtension> {
+        if self.config.ios_extensions.is_empty() {
+            return Vec::new();
+        }
+        let extra = self
+            .opts
+            .extra_manifests
+            .iter()
+            .filter(|m| !m.plugins.is_empty())
+            .map(|m| (m.primary_id(), m));
+        let plugins: Vec<PluginExtensionDir<'_>> = self
+            .dep_manifests_by_links
+            .iter()
+            .map(|(links, manifest)| (links.as_str(), manifest))
+            .chain(extra)
+            .filter_map(|(key, manifest)| {
+                let (_, dir) = native_dirs.iter().find(|(name, _)| name == key)?;
+                Some((dir, manifest))
+            })
+            .flat_map(|(dir, manifest)| {
+                manifest
+                    .ios_extensions
+                    .iter()
+                    .map(move |extension| PluginExtensionDir {
+                        native_dir: dir,
+                        extension,
+                    })
+            })
+            .collect();
+        let contracts = with_extra_contracts(collect_dep_contracts(), &self.opts.extra_contracts);
+        let generated_dir = |id: &str| {
+            contracts.iter().find(|c| c.plugin_id == id).map(|c| {
+                self.ios_root
+                    .join(app_dir)
+                    .join(&self.ios_plugins_subdir)
+                    .join(&c.type_name)
+                    .join("Generated")
+            })
+        };
+        let crate_root = &self.app.krate.manifest_dir;
+        let mut resolved = Vec::new();
+        for extension in &self.config.ios_extensions {
+            crate::directive::rerun_if_changed(
+                &crate_root.join(&extension.crate_dir).join("Cargo.toml"),
+            );
+            match ResolvedExtension::resolve(
+                extension,
+                app_dir,
+                self.app.id.as_ref().map(crate::app_config::AppId::as_str),
+                crate_root,
+                &plugins,
+                generated_dir,
+            ) {
+                Ok(done) => resolved.push(done),
+                Err(err @ crate::ios_extension::ExtensionError::NoProvider { .. }) => {
+                    crate::directive::warning(&format!("istmo-build: {err}"));
+                }
+                Err(err) => panic!("istmo-build: {err}"),
+            }
+        }
+        resolved
     }
 
     /// Permissions, services, background shims and `Info.plist` entries
@@ -878,6 +953,7 @@ struct IosSync<'a> {
     notification_sounds: Option<&'a Path>,
     swift_packages: &'a [SwiftRepository],
     notifications: &'a AppNotifications,
+    extensions: &'a [ResolvedExtension],
 }
 
 /// Write the iOS side: plugin registry, `IstmoApp.run()` entry,
@@ -904,13 +980,17 @@ fn sync_ios_project(project: &IosProject, sync: &IosSync<'_>) {
         .iter()
         .filter_map(|m| m.min_versions.ios.map(|v| (v, m.primary_id().to_owned())))
         .max_by_key(|(v, _)| *v);
+    project.write_extensions(sync.extensions);
     project.write_xcodegen_fragment(
         sync.app,
-        sync.native_dirs,
-        plugin_min_ios.as_ref(),
-        sync.asset_folder,
-        sync.notification_sounds,
-        sync.swift_packages,
+        &FragmentInputs {
+            plugin_dirs: sync.native_dirs,
+            plugin_min_ios: plugin_min_ios.as_ref(),
+            asset_folder: sync.asset_folder,
+            notification_sounds: sync.notification_sounds,
+            swift_packages: sync.swift_packages,
+            extensions: sync.extensions,
+        },
     );
     let info_plist = project.root().join(project.app_dir()).join("Info.plist");
     if let Ok(source) = fs::read_to_string(&info_plist) {
@@ -925,9 +1005,28 @@ fn sync_ios_project(project: &IosProject, sync: &IosSync<'_>) {
         sync.native_dirs,
         &AppPlistFragments {
             info_plist: sync.notifications.info_plist(),
-            entitlements: sync.notifications.entitlements(),
+            entitlements: app_entitlements(sync),
         },
     );
+}
+
+/// The app's own entitlements: `[app.notifications]` plus the App Groups
+/// its extensions share with it.
+fn app_entitlements(sync: &IosSync<'_>) -> plist::Dictionary {
+    let mut out = sync.notifications.entitlements();
+    let mut groups: Vec<&str> = Vec::new();
+    for group in sync.extensions.iter().flat_map(|e| &e.app_groups) {
+        if !groups.contains(&group.as_str()) {
+            groups.push(group);
+        }
+    }
+    if !groups.is_empty() {
+        out.insert(
+            crate::ios_extension::APP_GROUPS_KEY.into(),
+            plist::Value::Array(groups.into_iter().map(Into::into).collect()),
+        );
+    }
+    out
 }
 
 /// Delete a file istmo-build generated earlier and no longer emits.

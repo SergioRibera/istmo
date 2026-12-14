@@ -34,6 +34,22 @@ targets = ["android", "ios"]
 android_backend = "dev.istmo.plugins.vpn.tunnel.TunnelBackendImpl"
 android_backend_arg = "context"
 
+# The packet tunnel extension `istmo-build` generates when the app declares
+# `[[app.ios_extension]] point = "packet-tunnel"`: the provider (principal
+# class), the tunnel backend and the handler bridge, over the generated
+# `istmo.vpn.tunnel` Swift.
+[[ios_extension]]
+point = "packet-tunnel"
+principal_class = "IstmoPacketTunnelProvider"
+sources = [
+    "IstmoPacketTunnelProvider.swift",
+    "TunnelBackendImpl.swift",
+    "IstmoTunnelHandler.swift",
+    "IstmoPacketFlowPump.swift",
+    "IstmoProviderMessages.swift",
+]
+contracts = ["istmo.vpn.tunnel"]
+
 # `ComponentActivity.activityResultRegistry` for the consent dialog.
 [[gradle]]
 group = "androidx.activity"
@@ -41,9 +57,11 @@ artifact = "activity"
 version = "1.8.1"
 
 [min_versions]
-# VpnService.Builder.addDisallowedApplication / setBlocking (21);
-# excluded routes (33) and underlying networks (22) are gated at run
-# time. NETunnelProviderManager async API and NWPathMonitor need iOS 14
-# with the Swift runtime package.
+# VpnService.Builder.addAllowedApplication / allowBypass / allowFamily /
+# setBlocking (21); underlying networks (22), Network.bindSocket (23),
+# setMetered / setHttpProxy / isAlwaysOn (29) and excluded routes (33)
+# are gated at run time. NETunnelProviderManager async API, NWPathMonitor,
+# includeAllNetworks and DNS over HTTPS / TLS need iOS 14; later
+# NEVPNProtocol switches are gated at run time.
 android = 21
 ios = "14.0"

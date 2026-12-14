@@ -11,7 +11,9 @@
 //! - `istmo-plugins.yml` (next to the app sources) wires all of the above
 //!   into xcodegen projects: plugin sources, the same build settings, the
 //!   pre-build phase, the generated icon catalog and the staged asset
-//!   folder.
+//!   folder, plus one target per `[[app.ios_extension]]`
+//!   ([`crate::ios_extension`]) with its `Info.plist` and entitlements
+//!   under `.istmo/extensions/<name>/`.
 //!
 //! Hand-made Xcode projects base their target configuration on
 //! `Istmo.xcconfig` and add `build-rust.sh` as a Run Script phase.
@@ -22,6 +24,7 @@ use std::path::{Path, PathBuf};
 use crate::app_config::AppMetadata;
 use crate::app_icon::{AppIcon, IOS_APP_ICON_SET, IconError};
 use crate::emit_app::{relativise, write_if_changed};
+use crate::ios_extension::ResolvedExtension;
 use crate::min_versions::OsVersion;
 use crate::native_deps::SwiftRepository;
 
@@ -36,6 +39,30 @@ const ASSET_CATALOG_DIR: &str = "Assets.xcassets";
 /// where `istmo_ios::assets` reads them.
 const ASSET_FOLDER_DIR: &str = "Assets";
 const FRAGMENT_FILE: &str = "istmo-plugins.yml";
+/// Generated `Info.plist` / entitlements of app extensions, one directory
+/// per target, under [`IOS_GENERATED_DIR`].
+const EXTENSIONS_DIR: &str = "extensions";
+/// The Swift package product of the istmo runtime, as app projects
+/// declare it (`packages: IstmoRuntime:`); extension targets link it too.
+const RUNTIME_PACKAGE: &str = "IstmoRuntime";
+
+/// The iOS-specific inputs of [`IosProject::write_xcodegen_fragment`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FragmentInputs<'a> {
+    /// The linked plugins' `native/ios/` directories.
+    pub plugin_dirs: &'a [(String, PathBuf)],
+    /// The strictest plugin `[min_versions] ios` and the plugin requiring
+    /// it, checked again from Xcode.
+    pub plugin_min_ios: Option<&'a (OsVersion, String)>,
+    pub asset_folder: Option<&'a Path>,
+    /// The staged sound directory, when it holds a sound.
+    pub notification_sounds: Option<&'a Path>,
+    /// Merged `[[swift_package]]` entries, declared as packages and linked
+    /// into the app target.
+    pub swift_packages: &'a [SwiftRepository],
+    /// App extension targets, embedded in the app.
+    pub extensions: &'a [ResolvedExtension],
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SettingValue {
@@ -109,28 +136,50 @@ impl IosProject {
         crate::fsx::mark_generated_dir(&dir);
     }
 
+    /// `<root>/.istmo/extensions/<name>`.
+    fn extension_dir(&self, name: &str) -> PathBuf {
+        self.generated_dir().join(EXTENSIONS_DIR).join(name)
+    }
+
+    /// Write each extension's `Info.plist` and entitlements, and drop the
+    /// directories of extensions no longer configured.
+    pub fn write_extensions(&self, extensions: &[ResolvedExtension]) {
+        for extension in extensions {
+            let dir = self.extension_dir(&extension.name);
+            write_if_changed(&dir.join("Info.plist"), &extension.info_plist());
+            write_if_changed(
+                &dir.join(format!("{}.entitlements", extension.name)),
+                &extension.entitlements(),
+            );
+        }
+        let Ok(entries) = std::fs::read_dir(self.generated_dir().join(EXTENSIONS_DIR)) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let stale = !extensions
+                .iter()
+                .any(|e| entry.file_name().to_str() == Some(e.name.as_str()));
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     /// Write the `IstmoAppIcon` asset catalog.
     pub fn write_icon(&self, icon: &AppIcon) -> Result<(), IconError> {
         icon.write_ios_app_icon_set(&self.generated_dir().join(ASSET_CATALOG_DIR))
     }
 
     /// Write `<app_dir>/istmo-plugins.yml`.
-    ///
-    /// `plugin_dirs` are the linked plugins' `native/ios/` directories;
-    /// `plugin_min_ios` the strictest plugin `[min_versions] ios` with
-    /// the plugin that requires it, checked again from Xcode;
-    /// `swift_packages` the merged `[[swift_package]]` entries, declared
-    /// as packages and linked into the app target; `notification_sounds`
-    /// the staged sound directory, when it holds a sound.
-    pub fn write_xcodegen_fragment(
-        &self,
-        app: &AppMetadata,
-        plugin_dirs: &[(String, PathBuf)],
-        plugin_min_ios: Option<&(OsVersion, String)>,
-        asset_folder: Option<&Path>,
-        notification_sounds: Option<&Path>,
-        swift_packages: &[SwiftRepository],
-    ) {
+    pub fn write_xcodegen_fragment(&self, app: &AppMetadata, inputs: &FragmentInputs<'_>) {
+        let FragmentInputs {
+            plugin_dirs,
+            plugin_min_ios,
+            asset_folder,
+            notification_sounds,
+            swift_packages,
+            extensions,
+        } = *inputs;
         let fragment_dir = self.app_path();
         let relative = |target: &Path| {
             relativise(&fragment_dir, target).unwrap_or_else(|| target.display().to_string())
@@ -143,7 +192,7 @@ impl IosProject {
         writeln!(yaml, "#     - path: {app_dir}/{FRAGMENT_FILE}").ok();
         yaml.push_str("# xcodegen merges the entries below into your app target; values set\n");
         yaml.push_str("# in project.yml take precedence over the ones here.\n");
-        let (packages, dependencies) = swift_package_yaml(swift_packages);
+        let (packages, dependencies) = app_dependencies_yaml(swift_packages, extensions);
         yaml.push_str(&packages);
         yaml.push_str("targets:\n");
         writeln!(yaml, "  {app_dir}:").ok();
@@ -193,19 +242,7 @@ impl IosProject {
 
         yaml.push_str("    settings:\n");
         yaml.push_str("      base:\n");
-        for (key, value) in build_settings(app) {
-            match value {
-                SettingValue::Scalar(v) => {
-                    writeln!(yaml, "        {key}: {}", yaml_string(&v)).ok();
-                }
-                SettingValue::List(items) => {
-                    writeln!(yaml, "        {key}:").ok();
-                    for item in items {
-                        writeln!(yaml, "          - {}", yaml_string(&item)).ok();
-                    }
-                }
-            }
-        }
+        write_settings(&mut yaml, &build_settings(app));
 
         yaml.push_str("    preBuildScripts:\n");
         if let Some((min, plugin)) = plugin_min_ios {
@@ -234,8 +271,190 @@ impl IosProject {
         )
         .ok();
 
+        // The app's floor, raised to what the plugins need.
+        let min_ios = match (app.min_ios, plugin_min_ios.map(|(min, _)| *min)) {
+            (Some(app_min), Some(plugin_min)) => Some(app_min.max(plugin_min)),
+            (app_min, plugin_min) => app_min.or(plugin_min),
+        };
+        for extension in extensions {
+            self.extension_target_yaml(&mut yaml, app, min_ios, extension, &relative);
+        }
+
         write_if_changed(&fragment_dir.join(FRAGMENT_FILE), &yaml);
     }
+
+    /// The xcodegen target of one app extension.
+    fn extension_target_yaml(
+        &self,
+        yaml: &mut String,
+        app: &AppMetadata,
+        min_ios: Option<OsVersion>,
+        extension: &ResolvedExtension,
+        relative: &dyn Fn(&Path) -> String,
+    ) {
+        let name = &extension.name;
+        writeln!(yaml, "  {}:", yaml_string(name)).ok();
+        yaml.push_str("    type: app-extension\n");
+        yaml.push_str("    platform: iOS\n");
+        if let Some(min) = min_ios {
+            writeln!(
+                yaml,
+                "    deploymentTarget: {}",
+                yaml_string(&min.to_string())
+            )
+            .ok();
+        }
+        yaml.push_str("    sources:\n");
+        for source in &extension.sources {
+            writeln!(yaml, "      - path: {}", yaml_string(&relative(source))).ok();
+        }
+        yaml.push_str("    dependencies:\n");
+        writeln!(yaml, "      - package: {}", yaml_string(RUNTIME_PACKAGE)).ok();
+        writeln!(yaml, "        product: {}", yaml_string(RUNTIME_PACKAGE)).ok();
+        for framework in extension.frameworks() {
+            writeln!(yaml, "      - sdk: {}", yaml_string(framework)).ok();
+        }
+        yaml.push_str("    settings:\n      base:\n");
+        write_settings(yaml, &extension_settings(app, min_ios, extension));
+
+        let manifest = relativise(&self.root, &extension.rust.manifest_path).map_or_else(
+            || extension.rust.manifest_path.display().to_string(),
+            |rel| format!("${{PROJECT_DIR}}/{rel}"),
+        );
+        yaml.push_str("    preBuildScripts:\n");
+        writeln!(
+            yaml,
+            "      - name: {}",
+            yaml_string(&format!("istmo cargo build ({name})"))
+        )
+        .ok();
+        yaml.push_str("        basedOnDependencyAnalysis: false\n");
+        yaml.push_str("        script: |\n");
+        writeln!(
+            yaml,
+            "          ISTMO_RUST_PACKAGE={} ISTMO_RUST_LIB={} ISTMO_RUST_MANIFEST=\"{manifest}\" \\",
+            shell_quote(&extension.rust.package),
+            shell_quote(&extension.rust.lib_name),
+        )
+        .ok();
+        writeln!(
+            yaml,
+            "            \"${{PROJECT_DIR}}/{IOS_GENERATED_DIR}/{BUILD_SCRIPT_FILE}\""
+        )
+        .ok();
+    }
+}
+
+/// Build settings of an app extension target.
+fn extension_settings(
+    app: &AppMetadata,
+    min_ios: Option<OsVersion>,
+    extension: &ResolvedExtension,
+) -> Vec<(&'static str, SettingValue)> {
+    let name = &extension.name;
+    let generated = format!("$(SRCROOT)/{IOS_GENERATED_DIR}/{EXTENSIONS_DIR}/{name}");
+    let lib = &extension.rust.lib_name;
+    let mut settings = vec![
+        (
+            "INFOPLIST_FILE",
+            SettingValue::Scalar(format!("{generated}/Info.plist")),
+        ),
+        (
+            "CODE_SIGN_ENTITLEMENTS",
+            SettingValue::Scalar(format!("{generated}/{name}.entitlements")),
+        ),
+        (
+            "GENERATE_INFOPLIST_FILE",
+            SettingValue::Scalar("NO".to_owned()),
+        ),
+        (
+            "APPLICATION_EXTENSION_API_ONLY",
+            SettingValue::Scalar("YES".to_owned()),
+        ),
+        ("SKIP_INSTALL", SettingValue::Scalar("YES".to_owned())),
+        // The cargo pre-build phase writes outside the declared outputs.
+        (
+            "ENABLE_USER_SCRIPT_SANDBOXING",
+            SettingValue::Scalar("NO".to_owned()),
+        ),
+        (
+            "LIBRARY_SEARCH_PATHS",
+            SettingValue::List(vec![
+                "$(inherited)".to_owned(),
+                "$(PROJECT_DIR)/build/rust/$(PLATFORM_NAME)/$(CURRENT_ARCH)".to_owned(),
+            ]),
+        ),
+        (
+            "OTHER_LDFLAGS",
+            SettingValue::List(vec!["$(inherited)".to_owned(), format!("-l{lib}")]),
+        ),
+        // App Store validation rejects an extension whose versions differ
+        // from its app's.
+        (
+            "MARKETING_VERSION",
+            SettingValue::Scalar(marketing_version(&app.version).to_owned()),
+        ),
+        (
+            "CURRENT_PROJECT_VERSION",
+            SettingValue::Scalar(app.build.to_string()),
+        ),
+    ];
+    if let Some(id) = &extension.bundle_id {
+        settings.push((
+            "PRODUCT_BUNDLE_IDENTIFIER",
+            SettingValue::Scalar(id.clone()),
+        ));
+    }
+    if let Some(min) = min_ios {
+        settings.push((
+            "IPHONEOS_DEPLOYMENT_TARGET",
+            SettingValue::Scalar(min.to_string()),
+        ));
+    }
+    settings
+}
+
+/// The app target's `dependencies:`: Swift package products, then the
+/// embedded extension targets. Returns `(packages, dependencies)`.
+fn app_dependencies_yaml(
+    repos: &[SwiftRepository],
+    extensions: &[ResolvedExtension],
+) -> (String, String) {
+    let (packages, mut dependencies) = swift_package_yaml(repos);
+    if !extensions.is_empty() && dependencies.is_empty() {
+        dependencies.push_str("    dependencies:\n");
+    }
+    for extension in extensions {
+        writeln!(
+            dependencies,
+            "      - target: {}",
+            yaml_string(&extension.name)
+        )
+        .ok();
+        dependencies.push_str("        embed: true\n");
+    }
+    (packages, dependencies)
+}
+
+fn write_settings(yaml: &mut String, settings: &[(&str, SettingValue)]) {
+    for (key, value) in settings {
+        match value {
+            SettingValue::Scalar(v) => {
+                writeln!(yaml, "        {key}: {}", yaml_string(v)).ok();
+            }
+            SettingValue::List(items) => {
+                writeln!(yaml, "        {key}:").ok();
+                for item in items {
+                    writeln!(yaml, "          - {}", yaml_string(item)).ok();
+                }
+            }
+        }
+    }
+}
+
+/// Single-quote `raw` for `sh`.
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 /// `CFBundleShortVersionString` must be up to three dot-separated
@@ -538,14 +757,13 @@ mod tests {
         };
         IosProject::new(&root, "Demo").write_xcodegen_fragment(
             &app(false),
-            &[],
-            None,
-            None,
-            None,
-            &[
-                repo("https://a.example/x/Kit.git", "1.2.0", &["Kit", "KitUI"]),
-                repo("https://b.example/y/Kit", "3.0.0", &["Other"]),
-            ],
+            &FragmentInputs {
+                swift_packages: &[
+                    repo("https://a.example/x/Kit.git", "1.2.0", &["Kit", "KitUI"]),
+                    repo("https://b.example/y/Kit", "3.0.0", &["Other"]),
+                ],
+                ..FragmentInputs::default()
+            },
         );
         let yaml = std::fs::read_to_string(root.join("Demo").join(FRAGMENT_FILE)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -578,7 +796,13 @@ mod tests {
         let project = IosProject::new(&root, "Demo");
         let sounds = project.notification_sounds_path();
         std::fs::create_dir_all(&sounds).unwrap();
-        project.write_xcodegen_fragment(&app(false), &[], None, None, Some(&sounds), &[]);
+        project.write_xcodegen_fragment(
+            &app(false),
+            &FragmentInputs {
+                notification_sounds: Some(&sounds),
+                ..FragmentInputs::default()
+            },
+        );
         let yaml = std::fs::read_to_string(root.join("Demo").join(FRAGMENT_FILE)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert!(
@@ -588,6 +812,69 @@ mod tests {
             ),
             "{yaml}"
         );
+    }
+
+    #[test]
+    fn extensions_become_embedded_targets_building_their_crate() {
+        use crate::ios_extension::{ExtensionCrate, ExtensionPoint};
+
+        let root = std::env::temp_dir().join(format!("istmo-xcodegen-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Demo")).unwrap();
+        std::fs::create_dir_all(root.join("tunnel")).unwrap();
+        std::fs::create_dir_all(root.join("Demo/Plugins/Tunnel/Generated")).unwrap();
+        std::fs::write(root.join("tunnel/Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(root.join(".istmo/extensions/Gone")).unwrap();
+        let project = IosProject::new(&root, "Demo");
+        let extension = ResolvedExtension {
+            name: "DemoPacketTunnel".into(),
+            point: ExtensionPoint::PacketTunnel,
+            bundle_id: Some("dev.istmo.demo.tunnel".into()),
+            app_groups: vec!["group.dev.istmo.demo".into()],
+            principal_class: "IstmoPacketTunnelProvider".into(),
+            sources: vec![root.join("Demo/Plugins/Tunnel/Generated")],
+            rust: ExtensionCrate {
+                package: "demo-tunnel".into(),
+                lib_name: "demo_tunnel".into(),
+                manifest_path: root.join("tunnel/Cargo.toml"),
+            },
+        };
+        project.write_extensions(std::slice::from_ref(&extension));
+        project.write_xcodegen_fragment(
+            &app(false),
+            &FragmentInputs {
+                extensions: std::slice::from_ref(&extension),
+                ..FragmentInputs::default()
+            },
+        );
+        let yaml = std::fs::read_to_string(root.join("Demo").join(FRAGMENT_FILE)).unwrap();
+        let plist = root.join(".istmo/extensions/DemoPacketTunnel/Info.plist");
+        let entitlements =
+            root.join(".istmo/extensions/DemoPacketTunnel/DemoPacketTunnel.entitlements");
+        let wrote = plist.is_file() && entitlements.is_file();
+        let pruned = !root.join(".istmo/extensions/Gone").exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(wrote && pruned);
+        for expected in [
+            "  Demo:\n    dependencies:\n      - target: \"DemoPacketTunnel\"\n        embed: true\n",
+            "  \"DemoPacketTunnel\":\n    type: app-extension\n    platform: iOS\n    deploymentTarget: \"15.0\"\n",
+            "      - path: \"Plugins/Tunnel/Generated\"\n",
+            "      - package: \"IstmoRuntime\"\n        product: \"IstmoRuntime\"\n      - sdk: \"NetworkExtension.framework\"\n",
+            "        INFOPLIST_FILE: \"$(SRCROOT)/.istmo/extensions/DemoPacketTunnel/Info.plist\"\n",
+            "        PRODUCT_BUNDLE_IDENTIFIER: \"dev.istmo.demo.tunnel\"\n",
+            "          - \"-ldemo_tunnel\"\n",
+            "        MARKETING_VERSION: \"0.2.0\"\n        CURRENT_PROJECT_VERSION: \"12\"\n",
+            "          ISTMO_RUST_PACKAGE='demo-tunnel' ISTMO_RUST_LIB='demo_tunnel' \
+             ISTMO_RUST_MANIFEST=\"${PROJECT_DIR}/tunnel/Cargo.toml\" \\\n            \
+             \"${PROJECT_DIR}/.istmo/build-rust.sh\"\n",
+        ] {
+            assert!(yaml.contains(expected), "missing {expected:?} in:\n{yaml}");
+        }
+    }
+
+    #[test]
+    fn shell_quotes_survive_single_quotes() {
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
     #[test]

@@ -22,7 +22,8 @@ pub use crate::emit::{
     emit_wiring_env, emit_with, resolve_wiring,
 };
 pub(crate) use parse::{
-    IstmoToml, expect_bool, expect_integer, expect_string, expect_table, parse_android_permissions,
+    IstmoToml, expect_array_of_tables, expect_bool, expect_integer, expect_string, expect_table,
+    parse_android_permissions,
 };
 pub use plist::{InfoPlistEntry, InfoPlistValue};
 
@@ -430,6 +431,10 @@ pub struct Manifest {
     /// `istmo::assets::plugin(id).read(...)`; the app addresses its own
     /// entries via `istmo::assets::read(...)`.
     pub assets: Vec<AssetEntry>,
+
+    /// `[[ios_extension]]`: what the crate contributes to iOS app
+    /// extension targets (see [`crate::ios_extension`]).
+    pub ios_extensions: Vec<crate::ios_extension::PluginExtension>,
 }
 
 impl Manifest {

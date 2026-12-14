@@ -95,6 +95,7 @@ pub mod extract;
 mod fsx;
 pub mod handover;
 pub mod ios;
+pub mod ios_extension;
 pub mod ios_project;
 pub mod kotlin;
 pub mod kotlin_client;
