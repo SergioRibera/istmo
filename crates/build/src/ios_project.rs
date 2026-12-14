@@ -518,9 +518,11 @@ mod tests {
         assert!(script.starts_with("#!/bin/bash\n"));
         assert!(script.contains("PACKAGE=\"${ISTMO_RUST_PACKAGE:-demo-app}\""));
         assert!(script.contains("LIB_NAME=\"${ISTMO_RUST_LIB:-demo_app}\""));
-        assert!(script.contains(
-            "MANIFEST_PATH=\"${ISTMO_RUST_MANIFEST:-${SCRIPT_DIR}/../../Cargo.toml}\""
-        ));
+        assert!(
+            script.contains(
+                "MANIFEST_PATH=\"${ISTMO_RUST_MANIFEST:-${SCRIPT_DIR}/../../Cargo.toml}\""
+            )
+        );
         assert!(script.contains("rustup target add ${triple}"));
     }
 
