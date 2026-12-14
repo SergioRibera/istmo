@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResult
@@ -70,6 +71,19 @@ import kotlinx.coroutines.withContext
  * app, though: if the app persists a URI itself *after* this backend
  * did, the two share that grant and it goes away when the last handle
  * is released (or at the next start) — the app must take it again.
+ *
+ * # Folders
+ *
+ * `pick_folder` launches `ACTION_OPEN_DOCUMENT_TREE`, which picks one
+ * folder, and persists the tree grant like a file grant. Children are
+ * listed through `DocumentsContract` and addressed with
+ * `buildDocumentUriUsingTree`; their handles count against the tree's
+ * grant, so it stays until the last handle of the folder or of anything
+ * listed from it drops. `bookmark_folder` takes the tree out of the grant
+ * log: the grant then outlives every handle and the process, and
+ * `restore_folder` reopens the folder from its document URI after a
+ * restart. `forget_folder` puts the tree back in the log (released with
+ * its last live handle) or releases it right away when none is live.
  */
 class FilePickerBackendImpl(
     private val activity: ComponentActivity,
@@ -145,14 +159,14 @@ class FilePickerBackendImpl(
     }
 
     override suspend fun open_read(file: NativeHandleId): RawFileHandle {
-        val uri = files[file] ?: throw BackendException(FilePickerError.NotFound("handle $file"))
+        val uri = heldFile(file).uri
         val pfd = openDescriptor(uri, "r")
             ?: throw BackendException(FilePickerError.Io("openFileDescriptor returned null for $uri"))
         return RawFileHandle(pfd.detachFd().toLong())
     }
 
     override suspend fun open_write(file: NativeHandleId): RawFileHandle {
-        val uri = files[file] ?: throw BackendException(FilePickerError.NotFound("handle $file"))
+        val uri = heldFile(file).uri
         val pfd = openDescriptor(uri, "wt")
             ?: throw BackendException(FilePickerError.Io("openFileDescriptor returned null for $uri"))
         return RawFileHandle(pfd.detachFd().toLong())
@@ -164,28 +178,118 @@ class FilePickerBackendImpl(
         withContext(Dispatchers.IO) { resolver.openFileDescriptor(uri, mode) }
 
     override suspend fun path(file: NativeHandleId): String? {
-        // SAF `content://` URIs are not filesystem paths since API 29.
-        // Return null to force callers into `PickedFileReader` / a cache
-        // copy fallback when a real path is required.
+        // SAF `content://` URIs (files and trees alike) are not filesystem
+        // paths since API 29. Return null to force callers into
+        // `PickedFileReader` / a cache copy fallback when a real path is
+        // required.
         if (!files.containsKey(file)) throw BackendException(FilePickerError.NotFound("handle $file"))
         return null
+    }
+
+    override suspend fun pick_folder(config: FolderPickConfig): PickedFolder? {
+        // The tree picker has no title, and its starting folder
+        // (`EXTRA_INITIAL_URI`, API 26+) must be a document URI, which a
+        // path or `file://` hint is not.
+        val result = launch(openDocumentLauncher, Intent(Intent.ACTION_OPEN_DOCUMENT_TREE))
+        val data = result.data ?: return null
+        val tree = data.data ?: return null
+        val document = DocumentsContract.buildDocumentUriUsingTree(
+            tree,
+            DocumentsContract.getTreeDocumentId(tree),
+        )
+        val name = withContext(Dispatchers.IO) { folderName(document) }
+        retain(tree, grantedFlags(data))
+        return PickedFolder(displayName = name, handle = allocHandle(Held.Folder(tree, document)))
+    }
+
+    override suspend fun pick_folders(config: FolderPickConfig): List<PickedFolder> =
+        // `ACTION_OPEN_DOCUMENT_TREE` picks exactly one folder.
+        listOfNotNull(pick_folder(config))
+
+    override suspend fun list_files(folder: NativeHandleId): List<PickedFile> {
+        val held = heldFolder(folder)
+        return children(held).filter { !it.isFolder }.map { child ->
+            retain(held.tree, 0)
+            val uri = DocumentsContract.buildDocumentUriUsingTree(held.tree, child.documentId)
+            PickedFile(
+                displayName = child.name,
+                mimeType = child.mimeType,
+                size = child.size?.toULong(),
+                handle = allocHandle(Held.File(uri, grant = held.tree)),
+            )
+        }
+    }
+
+    override suspend fun list_folders(folder: NativeHandleId): List<PickedFolder> {
+        val held = heldFolder(folder)
+        return children(held).filter { it.isFolder }.map { child ->
+            retain(held.tree, 0)
+            val document = DocumentsContract.buildDocumentUriUsingTree(held.tree, child.documentId)
+            PickedFolder(displayName = child.name, handle = allocHandle(Held.Folder(held.tree, document)))
+        }
+    }
+
+    override suspend fun bookmark_folder(folder: NativeHandleId): FolderBookmark {
+        val held = heldFolder(folder)
+        synchronized(uriRefs) {
+            if (persistedFlags(held.tree) == 0) {
+                throw BackendException(
+                    FilePickerError.PermissionDenied("${held.tree} does not allow a persisted grant"),
+                )
+            }
+            // The app owns the grant from now on: never released by a
+            // handle drop or by the next start's reconciliation.
+            grantLog.edit().remove(held.tree.toString()).commit()
+        }
+        return FolderBookmark(held.document.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    override suspend fun restore_folder(bookmark: FolderBookmark): PickedFolder {
+        val (tree, document) = bookmarkedTree(bookmark)
+        if (persistedFlags(tree) == 0) {
+            throw BackendException(FilePickerError.PermissionDenied("no persisted grant for $tree"))
+        }
+        val name = withContext(Dispatchers.IO) { folderName(document) }
+        retain(tree, 0)
+        return PickedFolder(displayName = name, handle = allocHandle(Held.Folder(tree, document)))
+    }
+
+    override suspend fun forget_folder(bookmark: FolderBookmark) {
+        val (tree, _) = bookmarkedTree(bookmark)
+        synchronized(uriRefs) {
+            val flags = persistedFlags(tree)
+            if (flags == 0) return
+            if ((uriRefs[tree] ?: 0) > 0) {
+                // Live handles still read through the grant: hand it back
+                // to the log, released with the last of them.
+                val key = tree.toString()
+                grantLog.edit().putInt(key, grantLog.getInt(key, 0) or flags).commit()
+            } else {
+                try {
+                    resolver.releasePersistableUriPermission(tree, flags)
+                } catch (_: SecurityException) {
+                    // Already dropped by the system.
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------- HandleReleaser
 
     override fun releaseNativeHandle(handleId: Long) {
-        val uri = files.remove(handleId) ?: return
+        val held = files.remove(handleId) ?: return
         IstmoRuntime.forgetHandle(handleId)
+        val grant = held.grant
         // The grant changes under the same lock as the count: otherwise a
         // concurrent pick of this URI could take its grant just before a
         // late release from the previous last handle drops it.
         synchronized(uriRefs) {
-            val left = (uriRefs[uri] ?: 1) - 1
+            val left = (uriRefs[grant] ?: 1) - 1
             if (left <= 0) {
-                uriRefs.remove(uri)
-                releaseGrant(uri)
+                uriRefs.remove(grant)
+                releaseGrant(grant)
             } else {
-                uriRefs[uri] = left
+                uriRefs[grant] = left
             }
         }
     }
@@ -239,17 +343,127 @@ class FilePickerBackendImpl(
     }
 
     private fun registerAndDescribe(uri: Uri, flags: Int): PickedFile {
-        synchronized(uriRefs) {
-            uriRefs[uri] = (uriRefs[uri] ?: 0) + 1
-            // Not only on the first handle: a later pick of a held URI
-            // may come with write access the first one lacked.
-            takeGrant(uri, flags)
-        }
-        val id = IstmoRuntime.allocHandleId(PLUGIN_ID)
-        files[id] = uri
+        retain(uri, flags)
+        val id = allocHandle(Held.File(uri, grant = uri))
         val (name, size, mime) = describe(uri)
         return PickedFile(displayName = name, mimeType = mime, size = size?.toULong(), handle = id)
     }
+
+    /**
+     * Count one more handle against `grant`, and persist `flags` on it
+     * (none when `flags` is 0: a listed child or a restored bookmark
+     * rides on a grant already held).
+     */
+    private fun retain(grant: Uri, flags: Int) {
+        synchronized(uriRefs) {
+            uriRefs[grant] = (uriRefs[grant] ?: 0) + 1
+            // Not only on the first handle: a later pick of a held URI
+            // may come with write access the first one lacked.
+            if (flags != 0) takeGrant(grant, flags)
+        }
+    }
+
+    private fun allocHandle(held: Held): NativeHandleId {
+        val id = IstmoRuntime.allocHandleId(PLUGIN_ID)
+        files[id] = held
+        return id
+    }
+
+    private fun heldFile(id: NativeHandleId): Held.File =
+        when (val held = files[id]) {
+            is Held.File -> held
+            is Held.Folder -> throw BackendException(
+                FilePickerError.UnsupportedOperation("handle $id is a folder, not a file"),
+            )
+            null -> throw BackendException(FilePickerError.NotFound("handle $id"))
+        }
+
+    private fun heldFolder(id: NativeHandleId): Held.Folder =
+        when (val held = files[id]) {
+            is Held.Folder -> held
+            is Held.File -> throw BackendException(
+                FilePickerError.UnsupportedOperation("handle $id is a file, not a folder"),
+            )
+            null -> throw BackendException(FilePickerError.NotFound("handle $id"))
+        }
+
+    /** Tree and folder document a bookmark names (the document URI, UTF-8). */
+    private fun bookmarkedTree(bookmark: FolderBookmark): Pair<Uri, Uri> {
+        val document = Uri.parse(String(bookmark.bytes, Charsets.UTF_8))
+        val authority = document.authority
+        val treeId = try {
+            DocumentsContract.getTreeDocumentId(document)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        if (authority == null || treeId == null) {
+            throw BackendException(FilePickerError.NotFound("not a folder bookmark"))
+        }
+        return DocumentsContract.buildTreeDocumentUri(authority, treeId) to document
+    }
+
+    private class Child(
+        val documentId: String,
+        val name: String,
+        val mimeType: String?,
+        val size: Long?,
+    ) {
+        val isFolder: Boolean get() = mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+    }
+
+    /** Direct children of `folder`, sorted by name. */
+    private suspend fun children(folder: Held.Folder): List<Child> = withContext(Dispatchers.IO) {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            folder.tree,
+            DocumentsContract.getDocumentId(folder.document),
+        )
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        val cursor = queryDocument(uri, columns)
+            ?: throw BackendException(FilePickerError.Io("query returned null for $uri"))
+        val out = ArrayList<Child>()
+        cursor.use {
+            while (it.moveToNext()) {
+                val id = it.getString(0)
+                if (id != null) {
+                    out += Child(
+                        documentId = id,
+                        name = it.getString(1) ?: id,
+                        mimeType = it.getString(2),
+                        size = if (it.isNull(3)) null else it.getLong(3),
+                    )
+                }
+            }
+        }
+        out.sortedBy { it.name }
+    }
+
+    /** Display name of a folder document; `NotFound` when it is gone. */
+    private fun folderName(document: Uri): String {
+        val cursor = queryDocument(document, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME))
+        cursor?.use {
+            if (it.moveToFirst()) return it.getString(0) ?: DocumentsContract.getDocumentId(document)
+        }
+        throw BackendException(FilePickerError.NotFound("$document"))
+    }
+
+    /**
+     * `ContentResolver.query` with the provider's failures typed: a revoked
+     * grant throws `SecurityException`, a deleted document usually an
+     * `IllegalArgumentException` (wrapping `FileNotFoundException`).
+     */
+    private fun queryDocument(uri: Uri, columns: Array<String>) =
+        try {
+            resolver.query(uri, columns, null, null, null)
+        } catch (e: SecurityException) {
+            throw BackendException(FilePickerError.PermissionDenied(e.message ?: "$uri"))
+        } catch (e: IllegalArgumentException) {
+            throw BackendException(FilePickerError.NotFound(e.message ?: "$uri"))
+        }
 
     // The log is written synchronously (`commit`) *before* a grant is
     // taken and cleared only *after* it is released, so a process killed
@@ -341,12 +555,30 @@ class FilePickerBackendImpl(
         // rebuilt with every host activity, while the handles it handed
         // out keep living on the Rust side and must still resolve (and
         // release) through whichever instance is registered now.
-        private val files = ConcurrentHashMap<Long, Uri>()
+        private val files = ConcurrentHashMap<Long, Held>()
 
-        /** Live handles per URI: picking the same document twice yields two handles, one grant. */
+        /**
+         * Live handles per granted URI (a picked document, or a picked
+         * tree for the folder and everything listed from it): picking the
+         * same document twice yields two handles, one grant.
+         */
         private val uriRefs = HashMap<Uri, Int>()
 
         /** Orphaned grants are reconciled once per process, before any handle exists. */
         private val reconciled = AtomicBoolean(false)
+    }
+
+    /** What a handle id stands for. */
+    private sealed class Held {
+        /** URI whose persisted grant this handle keeps alive (`uriRefs`). */
+        abstract val grant: Uri
+
+        /** A document: picked, saved, or listed from a tree. */
+        class File(val uri: Uri, override val grant: Uri) : Held()
+
+        /** A folder `document` inside the picked `tree`. */
+        class Folder(val tree: Uri, val document: Uri) : Held() {
+            override val grant: Uri get() = tree
+        }
     }
 }
