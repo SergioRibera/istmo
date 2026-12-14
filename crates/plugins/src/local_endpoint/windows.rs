@@ -31,10 +31,15 @@
 //!   user for a per-user endpoint, the pipe's owner for a system one.
 //! - **Admission** — every connection is charged to the user of the
 //!   client process (read from the process before anything is read from
-//!   the pipe) against the server's caps, on the accept thread. Only
-//!   then does a thread of its own read the 9-byte frame header,
-//!   impersonate the client (Windows allows it only after reading from
-//!   the pipe), check its token against the policy, and read the body.
+//!   the pipe) against the server's caps, on the accept thread; that is
+//!   only a claim. Then a thread of its own reads the 9-byte frame
+//!   header, impersonates the client (Windows allows it only after
+//!   reading from the pipe) and accepts its token only if it is the
+//!   client process's own (same user and logon session, a process that
+//!   existed when the pipe connected): a client with dynamic context
+//!   tracking could otherwise present a token it borrowed. The charge
+//!   moves to the confirmed user, the token is checked against the
+//!   policy, and the body is read.
 //! - **Liveness** — every handle is overlapped: each read, write and
 //!   connect waits on an event with a deadline and is cancelled
 //!   (`CancelIoEx`) when it passes, so no client can park a server
@@ -54,7 +59,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
     ERROR_IO_PENDING, ERROR_NONE_MAPPED, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -63,13 +69,16 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted,
     LookupAccountNameW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
-    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, SidTypeGroup, SidTypeUser,
-    SidTypeWellKnownGroup, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
+    SECURITY_ATTRIBUTES, SECURITY_IMPERSONATION_LEVEL, SID_AND_ATTRIBUTES, SID_NAME_USE,
+    SecurityIdentification, SidTypeAlias, SidTypeGroup, SidTypeUser, SidTypeWellKnownGroup,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS,
+    TOKEN_USER, TokenGroups, TokenImpersonationLevel, TokenIntegrityLevel, TokenIsAppContainer,
+    TokenStatistics, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA,
-    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, WriteFile,
+    PIPE_ACCESS_DUPLEX, READ_CONTROL, ReadFile, SECURITY_ANONYMOUS, SECURITY_IDENTIFICATION,
+    WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -78,12 +87,14 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows_sys::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
+use windows_sys::Win32::System::SystemInformation::{
+    ComputerNameNetBIOS, GetComputerNameExW, GetSystemTimeAsFileTime,
+};
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, INFINITE, OpenProcess,
-    OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetProcessTimes,
+    INFINITE, OpenProcess, OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use super::client::CONNECT_BACKOFF;
@@ -107,6 +118,8 @@ const DENY_NETWORK: &str = "(D;;GA;;;NU)";
 const LOCAL_SERVICE_SID: &str = "S-1-5-19";
 /// `NT AUTHORITY\NetworkService`.
 const NETWORK_SERVICE_SID: &str = "S-1-5-20";
+/// Service SIDs and virtual service accounts (`NT SERVICE\…`).
+const SERVICE_SID_PREFIX: &str = "S-1-5-80-";
 
 /// Path of the system pipe `name` served by `server_user` (`None`:
 /// `LocalSystem` or an administrator): inside the `ProtectedPrefix`
@@ -312,16 +325,99 @@ fn token_traits(token: HANDLE) -> io::Result<TokenTraits> {
     })
 }
 
-/// String SID of the user a process runs as.
-fn process_user_sid(process: HANDLE) -> io::Result<String> {
+/// The primary token of `process`, opened for queries.
+fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `process` is a valid process handle with query access;
     // `token` is a valid out-pointer.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = owned(token)?;
-    token_user(token.as_raw_handle())
+    owned(token)
+}
+
+/// String SID of the user a process runs as.
+fn process_user_sid(process: HANDLE) -> io::Result<String> {
+    token_user(process_token(process)?.as_raw_handle())
+}
+
+/// Whether a token's enabled groups make it an administrator's:
+/// `LocalSystem` or an elevated member of `Administrators`.
+fn token_is_admin(token: HANDLE, user: &str) -> io::Result<bool> {
+    Ok(user == SYSTEM_SID
+        || token_groups(token)?
+            .iter()
+            .any(|group| group == ADMINISTRATORS_SID))
+}
+
+/// Logon session (`AuthenticationId`) a token belongs to, as one number.
+fn token_logon_session(token: HANDLE) -> io::Result<u64> {
+    let (buffer, filled) = token_information(token, TokenStatistics)?;
+    let stats = header::<TOKEN_STATISTICS>(&buffer, filled)?;
+    // SAFETY: the buffer starts with a whole `TOKEN_STATISTICS` (checked).
+    let luid = unsafe { (*stats).AuthenticationId };
+    Ok((u64::from(luid.HighPart.cast_unsigned()) << 32) | u64::from(luid.LowPart))
+}
+
+/// Impersonation level of an impersonation token.
+fn token_impersonation_level(token: HANDLE) -> io::Result<SECURITY_IMPERSONATION_LEVEL> {
+    let (buffer, filled) = token_information(token, TokenImpersonationLevel)?;
+    let level = header::<SECURITY_IMPERSONATION_LEVEL>(&buffer, filled)?;
+    // SAFETY: the buffer holds at least one level (checked).
+    Ok(unsafe { *level })
+}
+
+/// A `FILETIME` as one count of 100 ns ticks.
+fn filetime_ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/// The system time now, in `FILETIME` ticks.
+fn now_ticks() -> u64 {
+    let mut now = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `now` is a valid out-pointer; the call cannot fail.
+    unsafe { GetSystemTimeAsFileTime(&raw mut now) };
+    filetime_ticks(now)
+}
+
+/// The process `pid` as a pipe client: its primary token and when it was
+/// created (`FILETIME` ticks).
+struct ClientProcess {
+    token: OwnedHandle,
+    created: u64,
+}
+
+impl ClientProcess {
+    fn open(pid: u32) -> io::Result<Self> {
+        // SAFETY: plain call; the result is checked by `owned`.
+        let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+        let zero = || FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        // SAFETY: the handle has `PROCESS_QUERY_LIMITED_INFORMATION`; every
+        // out-pointer is valid.
+        let ok = unsafe {
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            token: process_token(process.as_raw_handle())?,
+            created: filetime_ticks(created),
+        })
+    }
 }
 
 fn current_user_sid() -> io::Result<String> {
@@ -526,10 +622,29 @@ impl Drop for Impersonation {
     }
 }
 
-/// Credentials of the client connected to `pipe` (server end). The
-/// server must have read from the pipe already: Windows refuses to
-/// impersonate the client before. The pid is for logs only.
-fn client_credentials(pipe: &OwnedHandle) -> io::Result<PeerCredentials> {
+/// Why a client's token is not taken as its identity.
+fn unverified(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("pipe client refused: {what}"),
+    )
+}
+
+/// Credentials of the client connected to `pipe` (server end), which
+/// connected at `connected` (`FILETIME` ticks). The server must have read
+/// from the pipe already: Windows refuses to impersonate the client
+/// before.
+///
+/// The impersonated token is what the client's thread presented, and a
+/// client that opened the pipe with dynamic context tracking can present
+/// a token it borrowed (say, an identification token of `SYSTEM` that
+/// some service handed to a pipe of its own). So it only counts when it
+/// matches the primary token of the client process: same user and same
+/// logon session. The process is found by the pid the pipe recorded at
+/// connect time and must have existed by then, so a reused pid cannot
+/// stand in for it. A client that cannot be checked this way (the server
+/// may not open its process) is refused.
+fn client_credentials(pipe: &OwnedHandle, connected: u64) -> io::Result<PeerCredentials> {
     let token = {
         // SAFETY: `pipe` is the server end of a connected named pipe.
         if unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle()) } == 0 {
@@ -546,16 +661,33 @@ fn client_credentials(pipe: &OwnedHandle) -> io::Result<PeerCredentials> {
         }
         owned(token)?
     };
-    let user = token_user(token.as_raw_handle())?;
-    let groups = token_groups(token.as_raw_handle())?;
-    let traits = token_traits(token.as_raw_handle())?;
+    let token = token.as_raw_handle();
+    if token_impersonation_level(token)? < SecurityIdentification {
+        return Err(unverified("anonymous token"));
+    }
+    let pid = client_pid(pipe).ok_or_else(|| unverified("no client process id"))?;
+    let process = ClientProcess::open(pid)
+        .map_err(|err| unverified(&format!("its process could not be checked: {err}")))?;
+    if process.created > connected {
+        return Err(unverified("its process id was reused"));
+    }
+    let user = token_user(token)?;
+    if token_user(process.token.as_raw_handle())? != user
+        || token_logon_session(process.token.as_raw_handle())? != token_logon_session(token)?
+    {
+        return Err(unverified(
+            "its token is not its process's own (impersonating someone else)",
+        ));
+    }
+    let groups = token_groups(token)?;
+    let traits = token_traits(token)?;
     Ok(PeerCredentials::new(
         UserId::from_canonical_sid(user),
         groups
             .into_iter()
             .map(GroupId::from_canonical_sid)
             .collect(),
-        client_pid(pipe),
+        Some(pid),
         traits,
     ))
 }
@@ -569,20 +701,21 @@ fn client_pid(pipe: &OwnedHandle) -> Option<u32> {
 }
 
 /// Who a new connection claims to be before anything is read from it:
-/// the user of the client process. A claim only — the pid may be reused
-/// — until the client's own token is read.
+/// the user of the client process and whether its token is an
+/// administrator's. A claim only — the pid may be reused — until
+/// [`client_credentials`] checks the client's own token.
 fn client_applicant(pipe: &OwnedHandle) -> Applicant {
-    client_pid(pipe)
-        .and_then(|pid| {
-            // SAFETY: plain call; the result is checked by `owned`.
-            let process =
-                owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
-            process_user_sid(process.as_raw_handle()).ok()
-        })
-        .map_or(Applicant::Unknown, |sid| Applicant::Claimed {
-            user: UserId::from_canonical_sid(sid),
-            admin: false,
-        })
+    let claim = client_pid(pipe).and_then(|pid| {
+        let process = ClientProcess::open(pid).ok()?;
+        let token = process.token.as_raw_handle();
+        let user = token_user(token).ok()?;
+        let admin = token_is_admin(token, &user).ok()?;
+        Some((user, admin))
+    });
+    claim.map_or(Applicant::Unknown, |(user, admin)| Applicant::Claimed {
+        user: UserId::from_canonical_sid(user),
+        admin,
+    })
 }
 
 fn current_session() -> io::Result<u32> {
@@ -616,6 +749,9 @@ pub(super) struct Location {
     /// String SID of the configured server account, also trusted.
     server_user: Option<String>,
     scope: Scope,
+    /// The server runs as an account other services share and has no
+    /// service SID to narrow the DACL to.
+    shared_server: bool,
 }
 
 impl Location {
@@ -633,6 +769,7 @@ impl Location {
             me,
             server_user: None,
             scope: Scope::User,
+            shared_server: false,
         })
     }
 
@@ -654,7 +791,11 @@ impl Location {
         let client_ace = client
             .map(|client| format!("(A;;0x{CLIENT_ACCESS:x};;;{client})"))
             .unwrap_or_default();
-        let sddl = format!("D:P{DENY_NETWORK}(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{me}){client_ace}");
+        let server = ServerAces::of(&me);
+        let sddl = format!(
+            "D:P{DENY_NETWORK}(A;;GA;;;SY)(A;;GA;;;BA){}{client_ace}",
+            server.aces
+        );
         Ok(Self {
             wide: wide(&path),
             path,
@@ -662,12 +803,16 @@ impl Location {
             me,
             server_user: server_user.map(|user| user.sid().to_owned()),
             scope: Scope::System,
+            shared_server: server.shared,
         })
     }
 
     /// Open the client end, overlapped. `SECURITY_IDENTIFICATION` (std
     /// adds `SECURITY_SQOS_PRESENT`) lets the server learn who we are but
-    /// never act as us, in case the pipe belongs to an impostor.
+    /// never act as us, in case the pipe belongs to an impostor. Without
+    /// `SECURITY_CONTEXT_TRACKING` the server sees the identity this
+    /// thread had when it opened the pipe (static tracking), never one
+    /// it impersonates later.
     fn open_client(&self) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options
@@ -680,6 +825,17 @@ impl Location {
             options.access_mode(CLIENT_ACCESS);
         }
         options.open(&self.path)
+    }
+
+    /// Open the pipe only to read its owner: `READ_CONTROL` and an
+    /// anonymous identity, so whoever holds the name learns nothing
+    /// about this process (a service would otherwise hand a squatter an
+    /// identification token of `SYSTEM`).
+    fn open_anonymously(&self) -> io::Result<File> {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .security_qos_flags(SECURITY_ANONYMOUS)
+            .open(&self.path)
     }
 
     /// Whether the process serving `pipe` may answer us.
@@ -700,6 +856,59 @@ impl Location {
             || owner == self.me
             || self.server_user.as_deref() == Some(owner)
     }
+}
+
+/// What the DACL of a system pipe grants the account the server runs
+/// as.
+struct ServerAces {
+    aces: String,
+    /// Granted to an account other services share.
+    shared: bool,
+}
+
+impl ServerAces {
+    /// Everything for the server's account — including creating pipe
+    /// instances, which also lets a process serve the pipe's clients.
+    /// `LocalService` and `NetworkService` are shared by many services,
+    /// so for them that right goes to this service's own service SIDs
+    /// (`NT SERVICE\…`, in the token of a service whose SID type is
+    /// unrestricted) and the account itself only gets client access.
+    /// Without a service SID the account keeps full access and `shared`
+    /// is set, so the server can warn.
+    fn of(me: &str) -> Self {
+        if me != LOCAL_SERVICE_SID && me != NETWORK_SERVICE_SID {
+            return Self {
+                aces: format!("(A;;GA;;;{me})"),
+                shared: false,
+            };
+        }
+        let services = own_service_sids().unwrap_or_default();
+        if services.is_empty() {
+            return Self {
+                aces: format!("(A;;GA;;;{me})"),
+                shared: true,
+            };
+        }
+        let aces: Vec<String> = services
+            .iter()
+            .map(|sid| format!("(A;;GA;;;{sid})"))
+            .chain(std::iter::once(format!("(A;;0x{CLIENT_ACCESS:x};;;{me})")))
+            .collect();
+        Self {
+            aces: aces.concat(),
+            shared: false,
+        }
+    }
+}
+
+/// Service SIDs (`S-1-5-80-…`) enabled in this process's token.
+fn own_service_sids() -> io::Result<Vec<String>> {
+    // SAFETY: the pseudo-handle of the current process needs no closing.
+    let token = process_token(unsafe { GetCurrentProcess() })?;
+    Ok(token_groups(token.as_raw_handle())?
+        .into_iter()
+        .filter(|sid| sid.starts_with(SERVICE_SID_PREFIX))
+        .collect())
 }
 
 /// A manual-reset event.
@@ -1027,6 +1236,16 @@ pub(super) enum Claim {
 }
 
 pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
+    if location.shared_server {
+        tracing::warn!(
+            target: "istmo.endpoint",
+            pipe = %location.path,
+            account = %location.me,
+            "serving as a shared service account without a service SID: every service of \
+             that account may create instances of this pipe and answer its clients; give \
+             the service an unrestricted SID type or run it as a virtual NT SERVICE account"
+        );
+    }
     let security =
         PipeSecurity::new(&location.sddl).map_err(EndpointError::io("building the pipe DACL"))?;
     match create_instance(&location.wide, &security, true) {
@@ -1048,7 +1267,7 @@ pub(super) fn claim(location: Location) -> Result<Claim, EndpointError> {
 /// another instance of the service, or a squatter, which is logged
 /// loudly with its owner since the service cannot start until it is gone.
 fn diagnose_taken(location: &Location, denied: io::Error) -> Result<Claim, EndpointError> {
-    match location.open_client() {
+    match location.open_anonymously() {
         Err(err) if is_os_error(&err, ERROR_FILE_NOT_FOUND) => Err(EndpointError::Io {
             op: "creating the pipe (its namespace takes LocalSystem, an administrator or the configured service account)",
             source: denied,
@@ -1158,6 +1377,8 @@ fn serve(endpoint: Endpoint, core: &Arc<Core>, stop: &Event) {
     let mut pending = first;
     while !core.is_stopping() {
         let outcome = wait_for_client(&pending, &connected, stop);
+        // Every process that connected to this instance existed by now.
+        let connected_at = now_ticks();
         if matches!(outcome, Ok(false)) || core.is_stopping() {
             break;
         }
@@ -1173,7 +1394,7 @@ fn serve(endpoint: Endpoint, core: &Arc<Core>, stop: &Event) {
         };
         let client = std::mem::replace(&mut pending, next);
         match outcome {
-            Ok(_) => admit(client, core),
+            Ok(_) => admit(client, connected_at, core),
             Err(err) => {
                 // e.g. `ERROR_NO_DATA`: the client left before we
                 // accepted; its instance is dropped and replaced.
@@ -1189,7 +1410,7 @@ fn serve(endpoint: Endpoint, core: &Arc<Core>, stop: &Event) {
 /// Admit or turn away one connected client, on the accept thread: only
 /// the client process's user is read here. A refused client's instance
 /// is closed at once; its requester sees the pipe close and retries.
-fn admit(pipe: OwnedHandle, core: &Arc<Core>) {
+fn admit(pipe: OwnedHandle, connected: u64, core: &Arc<Core>) {
     let applicant = client_applicant(&pipe);
     let Ok(ticket) = core.admit(&applicant) else {
         if core.warn.allow() {
@@ -1198,7 +1419,9 @@ fn admit(pipe: OwnedHandle, core: &Arc<Core>) {
         return;
     };
     match Pipe::new(pipe) {
-        Ok(pipe) => core.spawn(pipe, ticket, |pipe| client_credentials(&pipe.handle)),
+        Ok(pipe) => core.spawn(pipe, ticket, move |pipe| {
+            client_credentials(&pipe.handle, connected)
+        }),
         Err(err) => {
             if core.warn.allow() {
                 tracing::warn!(target: "istmo.endpoint", %err, "preparing a client pipe");
@@ -1242,6 +1465,32 @@ mod tests {
         PipeSecurity::new(&any.sddl).unwrap();
         PipeSecurity::new(&admins.sddl).unwrap();
         PipeSecurity::new(&user.sddl).unwrap();
+    }
+
+    #[test]
+    fn shared_service_accounts_are_flagged_without_a_service_sid() {
+        // A test process has no service SID.
+        let shared = ServerAces::of(LOCAL_SERVICE_SID);
+        assert!(shared.shared);
+        assert_eq!(shared.aces, format!("(A;;GA;;;{LOCAL_SERVICE_SID})"));
+        let own = ServerAces::of("S-1-5-80-1-2-3-4-5");
+        assert!(!own.shared);
+        assert_eq!(own.aces, "(A;;GA;;;S-1-5-80-1-2-3-4-5)");
+    }
+
+    #[test]
+    fn connection_times_compare_as_filetime_ticks() {
+        let before = now_ticks();
+        // SAFETY: pseudo-handle of this process; no closing needed.
+        let me = ClientProcess::open(unsafe { GetCurrentProcessId() }).unwrap();
+        assert!(me.created <= before, "this process existed before now");
+        assert_eq!(
+            filetime_ticks(FILETIME {
+                dwLowDateTime: 2,
+                dwHighDateTime: 1
+            }),
+            (1 << 32) + 2
+        );
     }
 
     #[test]

@@ -204,6 +204,19 @@ impl SystemEndpoint {
     /// another user could create first. Requesters refuse such a
     /// squatter, but the service cannot start until it is gone (it logs
     /// the squatter's account).
+    ///
+    /// A server that is not `LocalSystem` or an administrator can usually
+    /// not open other users' processes, which the Windows server needs to
+    /// verify each client, so it refuses clients of other users: keep the
+    /// default for a service all users talk to. Where a dedicated account
+    /// is needed, prefer a virtual `NT SERVICE\<service>` account to
+    /// `LocalService` / `NetworkService`: those are shared by many
+    /// services, and trusting one trusts all of them — any service of
+    /// that account could create the pipe in its protected namespace
+    /// before this one starts and answer its requesters. While serving,
+    /// the right to create further pipe instances goes to the service's
+    /// own service SID when its token has one (an unrestricted service
+    /// SID type), else to the whole account, with a warning.
     #[must_use]
     pub fn with_server_user(mut self, user: UserId) -> Self {
         self.server_user = Some(ServerUser::Id(user));
