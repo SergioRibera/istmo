@@ -62,6 +62,14 @@ done
 cp "$root/crates/media/tests/golden/istmo_media_types.swift.expected" "$work/app/istmo_media_types.swift"
 typecheck "every plugin in one app" "$work/app"/*.swift
 
+# First-party contracts with Swift goldens of their own.
+mkdir "$work/service-control"
+for part in types codecs host; do
+    cp "$root/crates/plugins/tests/golden/service_control_$part.swift.expected" \
+        "$work/service-control/service_control_$part.swift"
+done
+typecheck "service_control host" "$work/service-control"/*.swift
+
 mkdir "$work/background"
 for kind in processing refresh voip; do
     cp "$golden/ios_background_$kind.swift.expected" "$work/background/$kind.swift"

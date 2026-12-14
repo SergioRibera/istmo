@@ -11,10 +11,13 @@ open class Service : android.content.Context() {
     fun startForeground(id: Int, notification: Notification, foregroundServiceType: Int) {}
     fun stopSelf() {}
     fun stopSelf(startId: Int) {}
+    fun stopForeground(flags: Int) {}
 
     companion object {
         const val START_STICKY: Int = 1
         const val START_NOT_STICKY: Int = 2
+        const val STOP_FOREGROUND_REMOVE: Int = 1
+        const val STOP_FOREGROUND_DETACH: Int = 2
     }
 }
 
@@ -52,6 +55,8 @@ class NotificationChannel(id: String, name: CharSequence, importance: Int)
 open class NotificationManager {
     fun createNotificationChannel(channel: NotificationChannel) {}
     fun areNotificationsEnabled(): Boolean = true
+    fun getNotificationChannel(channelId: String): NotificationChannel? = null
+    fun notify(id: Int, notification: Notification) {}
 
     companion object {
         const val IMPORTANCE_LOW: Int = 2
@@ -66,5 +71,16 @@ class PendingIntent {
         @JvmStatic
         fun getService(context: android.content.Context, requestCode: Int, intent: android.content.Intent, flags: Int): PendingIntent =
             PendingIntent()
+    }
+}
+
+open class ActivityManager {
+    @Deprecated("Only the caller's own services since API 26")
+    open fun getRunningServices(maxNum: Int): List<RunningServiceInfo> = emptyList()
+
+    open class RunningServiceInfo {
+        @JvmField var service: android.content.ComponentName = android.content.ComponentName("", "")
+        @JvmField var pid: Int = 0
+        @JvmField var started: Boolean = false
     }
 }

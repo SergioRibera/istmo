@@ -17,19 +17,19 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
 };
 
-use crate::system_services::{SystemServiceError, SystemServiceState, SystemServiceStatus};
+use crate::service::{ServiceControlError, ServiceState, ServiceStatus};
 
 fn last_error() -> WIN32_ERROR {
     // SAFETY: reads the calling thread's last-error value; no arguments.
     unsafe { GetLastError() }
 }
 
-fn os_error(call: &'static str, code: WIN32_ERROR) -> SystemServiceError {
+fn os_error(call: &'static str, code: WIN32_ERROR) -> ServiceControlError {
     if code == ERROR_ACCESS_DENIED {
-        SystemServiceError::AccessDenied
+        ServiceControlError::AccessDenied
     } else {
         let message = std::io::Error::from_raw_os_error(code.cast_signed());
-        SystemServiceError::Platform(format!("{call} failed: {message}"))
+        ServiceControlError::Platform(format!("{call} failed: {message}"))
     }
 }
 
@@ -46,13 +46,13 @@ impl Drop for Handle {
         // SAFETY: the handle came from `OpenSCManagerW` or `OpenServiceW`
         // and is closed exactly once, here.
         if unsafe { CloseServiceHandle(self.0) } == 0 {
-            tracing::debug!(target: "istmo.system_services", code = last_error(), "CloseServiceHandle failed");
+            tracing::debug!(target: "istmo.service_control", code = last_error(), "CloseServiceHandle failed");
         }
     }
 }
 
 impl Handle {
-    fn manager() -> Result<Self, SystemServiceError> {
+    fn manager() -> Result<Self, ServiceControlError> {
         // SAFETY: null machine and database names select the active
         // database of this machine.
         let handle = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
@@ -64,7 +64,7 @@ impl Handle {
     }
 
     /// The service `name`, `None` when there is none.
-    fn service(&self, name: &str, access: u32) -> Result<Option<Self>, SystemServiceError> {
+    fn service(&self, name: &str, access: u32) -> Result<Option<Self>, ServiceControlError> {
         let wide_name = wide(name);
         // SAFETY: `self` is an open manager handle; the name is
         // NUL-terminated and outlives the call.
@@ -79,13 +79,13 @@ impl Handle {
     }
 }
 
-fn open(name: &str, access: u32) -> Result<Handle, SystemServiceError> {
+fn open(name: &str, access: u32) -> Result<Handle, ServiceControlError> {
     Handle::manager()?
         .service(name, access)?
-        .ok_or_else(|| SystemServiceError::NotInstalled(name.to_owned()))
+        .ok_or_else(|| ServiceControlError::NotInstalled(name.to_owned()))
 }
 
-pub(super) fn start(name: &str) -> Result<(), SystemServiceError> {
+pub(super) fn start(name: &str) -> Result<(), ServiceControlError> {
     let service = open(name, SERVICE_START)?;
     // SAFETY: an open service handle with `SERVICE_START`; no arguments.
     if unsafe { StartServiceW(service.0, 0, ptr::null()) } != 0 {
@@ -97,7 +97,7 @@ pub(super) fn start(name: &str) -> Result<(), SystemServiceError> {
     }
 }
 
-pub(super) fn stop(name: &str) -> Result<(), SystemServiceError> {
+pub(super) fn stop(name: &str) -> Result<(), ServiceControlError> {
     let service = open(name, SERVICE_STOP)?;
     let mut status = SERVICE_STATUS {
         dwServiceType: 0,
@@ -119,9 +119,9 @@ pub(super) fn stop(name: &str) -> Result<(), SystemServiceError> {
     }
 }
 
-pub(super) fn status(name: &str) -> Result<SystemServiceStatus, SystemServiceError> {
+pub(super) fn status(name: &str) -> Result<ServiceStatus, ServiceControlError> {
     let Some(service) = Handle::manager()?.service(name, SERVICE_QUERY_STATUS)? else {
-        return Ok(SystemServiceStatus::NOT_INSTALLED);
+        return Ok(ServiceStatus::NOT_INSTALLED);
     };
     let mut info = SERVICE_STATUS_PROCESS {
         dwServiceType: 0,
@@ -152,17 +152,17 @@ pub(super) fn status(name: &str) -> Result<SystemServiceStatus, SystemServiceErr
         return Err(os_error("QueryServiceStatusEx", last_error()));
     }
     let state = match info.dwCurrentState {
-        SERVICE_RUNNING | SERVICE_PAUSED | SERVICE_PAUSE_PENDING => SystemServiceState::Running,
-        SERVICE_START_PENDING | SERVICE_CONTINUE_PENDING => SystemServiceState::Starting,
-        SERVICE_STOP_PENDING => SystemServiceState::Stopping,
+        SERVICE_RUNNING | SERVICE_PAUSED | SERVICE_PAUSE_PENDING => ServiceState::Running,
+        SERVICE_START_PENDING | SERVICE_CONTINUE_PENDING => ServiceState::Starting,
+        SERVICE_STOP_PENDING => ServiceState::Stopping,
         SERVICE_STOPPED
             if info.dwWin32ExitCode != 0 && info.dwWin32ExitCode != ERROR_SERVICE_NEVER_STARTED =>
         {
-            SystemServiceState::Failed
+            ServiceState::Failed
         }
-        _ => SystemServiceState::Stopped,
+        _ => ServiceState::Stopped,
     };
-    Ok(SystemServiceStatus {
+    Ok(ServiceStatus {
         state,
         pid: (info.dwProcessId != 0).then_some(info.dwProcessId),
     })

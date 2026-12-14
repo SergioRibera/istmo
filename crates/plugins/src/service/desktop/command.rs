@@ -2,7 +2,7 @@
 
 use std::process::{Command, Stdio};
 
-use crate::system_services::SystemServiceError;
+use crate::service::ServiceControlError;
 
 /// A finished tool run.
 #[derive(Debug)]
@@ -24,13 +24,15 @@ pub(super) struct Tool(pub(super) &'static str);
 
 impl Tool {
     /// Run with `args`, whatever the exit status.
-    pub(super) fn output(self, args: &[&str]) -> Result<Output, SystemServiceError> {
-        tracing::debug!(target: "istmo.system_services", program = self.0, ?args, "running service manager");
+    pub(super) fn output(self, args: &[&str]) -> Result<Output, ServiceControlError> {
+        tracing::debug!(target: "istmo.service_control", program = self.0, ?args, "running service manager");
         let output = Command::new(self.0)
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|err| SystemServiceError::Platform(format!("cannot run {}: {err}", self.0)))?;
+            .map_err(|err| {
+                ServiceControlError::Platform(format!("cannot run {}: {err}", self.0))
+            })?;
         Ok(Output {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -39,11 +41,11 @@ impl Tool {
     }
 
     /// The error for a failed run.
-    pub(super) fn failure(self, args: &[&str], output: &Output) -> SystemServiceError {
+    pub(super) fn failure(self, args: &[&str], output: &Output) -> ServiceControlError {
         let code = output
             .code
             .map_or_else(|| "a signal".to_owned(), |code| format!("status {code}"));
-        SystemServiceError::Platform(format!(
+        ServiceControlError::Platform(format!(
             "{} {} exited with {code}: {}",
             self.0,
             args.join(" "),

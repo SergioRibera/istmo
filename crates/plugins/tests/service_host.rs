@@ -8,8 +8,21 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use istmo_core::Runtime;
-use istmo_plugins::{Readiness, ServiceContext, ServiceHost, ServiceHostError};
+use istmo_core::{IstmoError, Runtime, codec};
+use istmo_plugins::{
+    Readiness, ServiceContext, ServiceControlError, ServiceHost, ServiceHostError,
+};
+
+fn domain(err: IstmoError) -> ServiceControlError {
+    match err {
+        IstmoError::PluginError { bytes } => {
+            codec::decode::<ServiceControlError>(&bytes)
+                .expect("typed error")
+                .0
+        }
+        other => panic!("expected a domain error, got {other:?}"),
+    }
+}
 
 #[istmo_macros::service(
     name = "test.daemon",
@@ -58,6 +71,20 @@ impl Daemon for TestDaemon {
             }
             Mode::StopSelf => {
                 assert_eq!(ctx.service_id(), "test.daemon");
+                // The host answers for its own service and still serves
+                // the by-name calls.
+                let other = ctx.control().stop_self("other.daemon".to_owned()).await;
+                assert_eq!(
+                    other.map_err(domain),
+                    Err(ServiceControlError::UnknownService(
+                        "other.daemon".to_owned()
+                    ))
+                );
+                let by_name = ctx.control().status("--now".to_owned()).await;
+                assert_eq!(
+                    by_name.map_err(domain),
+                    Err(ServiceControlError::InvalidName("--now".to_owned()))
+                );
                 ctx.ready()?;
                 ctx.stop_self()
                     .await

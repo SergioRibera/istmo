@@ -73,6 +73,30 @@ for name in "$golden"/packaged_*.kt.expected; do
 done
 compile packaged "$work/packaged"/*.kt
 
+# First-party contracts (`crates/plugins/tests/golden`), as the
+# `android-multi` example generates them into `dev.istmo.multi.gen`, with
+# its `istmo.service_control` backend and the SDK stubs it needs.
+plugins_golden="$root/crates/plugins/tests/golden"
+multi="$root/examples/android-multi"
+mkdir "$work/service-control"
+for part in types codecs host; do
+    {
+        echo "package dev.istmo.multi.gen"
+        echo
+        # Only the runtime types the file names: an unused import warns.
+        for import in BackendException Bincode HandleReleaser IstmoBytesOut IstmoFrameSender \
+            IstmoGeneratedApi IstmoRuntime NativeHandleId PluginException PluginHandler PluginResult; do
+            if grep -v '^ *//' "$plugins_golden/service_control_$part.kt.expected" | grep -qw "$import"; then
+                echo "import dev.istmo.runtime.$import"
+            fi
+        done
+        echo
+        cat "$plugins_golden/service_control_$part.kt.expected"
+    } > "$work/service-control/service_control_$part.kt"
+done
+compile service-control "$work/service-control"/*.kt "$multi"/tests/kotlin-stubs/*.kt \
+    "$multi/android/app/src/main/java/dev/istmo/multi/ServiceControlBackendImpl.kt"
+
 # Services and workers declare their own package.
 mkdir "$work/background"
 for name in service_foreground worker_backup; do

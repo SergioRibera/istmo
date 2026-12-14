@@ -1,14 +1,14 @@
 //! Reading `systemctl show` and `launchctl print`. Compiled on Linux and
 //! macOS so both parsers are tested on either.
 
-use super::{SystemServiceState, SystemServiceStatus};
+use crate::service::{ServiceState, ServiceStatus};
 
 /// `systemctl show` `Key=value` lines.
 #[cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, reason = "Linux only; tested on macOS too")
 )]
-pub(super) fn systemctl_show(text: &str) -> SystemServiceStatus {
+pub(super) fn systemctl_show(text: &str) -> ServiceStatus {
     let mut load = "";
     let mut active = "";
     let mut pid = None;
@@ -21,16 +21,16 @@ pub(super) fn systemctl_show(text: &str) -> SystemServiceStatus {
         }
     }
     if load == "not-found" {
-        return SystemServiceStatus::NOT_INSTALLED;
+        return ServiceStatus::NOT_INSTALLED;
     }
     let state = match active {
-        "active" | "reloading" | "refreshing" => SystemServiceState::Running,
-        "activating" => SystemServiceState::Starting,
-        "deactivating" => SystemServiceState::Stopping,
-        "failed" => SystemServiceState::Failed,
-        _ => SystemServiceState::Stopped,
+        "active" | "reloading" | "refreshing" => ServiceState::Running,
+        "activating" => ServiceState::Starting,
+        "deactivating" => ServiceState::Stopping,
+        "failed" => ServiceState::Failed,
+        _ => ServiceState::Stopped,
     };
-    SystemServiceStatus { state, pid }
+    ServiceStatus { state, pid }
 }
 
 /// The top-level `state = …`, `pid = …` and `last exit code = …` lines
@@ -40,7 +40,7 @@ pub(super) fn systemctl_show(text: &str) -> SystemServiceStatus {
     not(target_os = "macos"),
     allow(dead_code, reason = "macOS only; tested on Linux too")
 )]
-pub(super) fn launchctl_print(text: &str) -> SystemServiceStatus {
+pub(super) fn launchctl_print(text: &str) -> ServiceStatus {
     let mut state = "";
     let mut pid = None;
     let mut failed = false;
@@ -59,13 +59,13 @@ pub(super) fn launchctl_print(text: &str) -> SystemServiceStatus {
         }
     }
     let state = match state {
-        "running" => SystemServiceState::Running,
-        "spawn scheduled" | "spawning" => SystemServiceState::Starting,
-        _ if failed => SystemServiceState::Failed,
-        _ => SystemServiceState::Stopped,
+        "running" => ServiceState::Running,
+        "spawn scheduled" | "spawning" => ServiceState::Starting,
+        _ if failed => ServiceState::Failed,
+        _ => ServiceState::Stopped,
     };
-    SystemServiceStatus {
-        pid: pid.filter(|_| state == SystemServiceState::Running),
+    ServiceStatus {
+        pid: pid.filter(|_| state == ServiceState::Running),
         state,
     }
 }
@@ -78,25 +78,25 @@ mod tests {
     fn show_output() {
         assert_eq!(
             systemctl_show("LoadState=loaded\nActiveState=active\nMainPID=4242\n"),
-            SystemServiceStatus {
-                state: SystemServiceState::Running,
+            ServiceStatus {
+                state: ServiceState::Running,
                 pid: Some(4242),
             }
         );
         assert_eq!(
             systemctl_show("LoadState=loaded\nActiveState=failed\nMainPID=0\n"),
-            SystemServiceStatus {
-                state: SystemServiceState::Failed,
+            ServiceStatus {
+                state: ServiceState::Failed,
                 pid: None,
             }
         );
         assert_eq!(
             systemctl_show("LoadState=not-found\nActiveState=inactive\nMainPID=0\n"),
-            SystemServiceStatus::NOT_INSTALLED
+            ServiceStatus::NOT_INSTALLED
         );
         assert_eq!(
             systemctl_show("LoadState=loaded\nActiveState=activating\nMainPID=7\n").state,
-            SystemServiceState::Starting
+            ServiceState::Starting
         );
     }
 
@@ -115,14 +115,14 @@ mod tests {
                        }\n";
         assert_eq!(
             launchctl_print(running),
-            SystemServiceStatus {
-                state: SystemServiceState::Running,
+            ServiceStatus {
+                state: ServiceState::Running,
                 pid: Some(812),
             }
         );
         let crashed = "system/x = {\n\tstate = not running\n\tlast exit code = 1\n}\n";
-        assert_eq!(launchctl_print(crashed).state, SystemServiceState::Failed);
+        assert_eq!(launchctl_print(crashed).state, ServiceState::Failed);
         let clean = "system/x = {\n\tstate = not running\n\tlast exit code = 0\n}\n";
-        assert_eq!(launchctl_print(clean).state, SystemServiceState::Stopped);
+        assert_eq!(launchctl_print(clean).state, ServiceState::Stopped);
     }
 }

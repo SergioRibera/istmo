@@ -20,10 +20,8 @@ use flume::{Receiver, Sender};
 use istmo_core::codec::{self, Encode};
 use istmo_core::{CallHandle, Dispatch, IstmoError, Plugin, Runtime};
 
-use super::{
-    HOST_LINK_KEY, NotificationSpec, ServiceControl, ServiceControlError, ServiceControlHost,
-    ServiceManager, WakelockToken,
-};
+use super::desktop::DesktopServiceControl;
+use super::{HOST_LINK_KEY, ServiceControlHost, ServiceManager};
 
 #[cfg(target_os = "linux")]
 mod notify;
@@ -111,10 +109,12 @@ impl ServiceHost {
 
     /// Register `adapter` on `runtime` and run its service until it stops.
     ///
-    /// Also registers the desktop `istmo.service_control` host, so
-    /// `stop_self` stops the process; foreground notification calls
-    /// succeed and do nothing, wake locks fail with
-    /// [`ServiceControlError::Platform`].
+    /// Replaces the runtime's [`DesktopServiceControl`] with one that also
+    /// answers the self-oriented calls for this service: `stop_self`
+    /// stops the process, foreground notification calls succeed and do
+    /// nothing, wake locks fail with
+    /// [`ServiceControlError::Platform`](super::ServiceControlError::Platform).
+    /// The by-name calls keep working.
     ///
     /// # Errors
     ///
@@ -153,9 +153,9 @@ impl ServiceHost {
             exit: exit_tx,
         });
         runtime.register_typed_host(HOST_LINK_KEY, Arc::clone(&link));
-        runtime.register_host(ServiceControlHost::new(DesktopServiceControl {
-            link: Arc::clone(&link),
-        }));
+        runtime.register_host(ServiceControlHost::new(DesktopServiceControl::hosting(
+            Arc::clone(&link),
+        )));
         runtime.register_host(adapter);
         tracing::debug!(
             target: "istmo.service",
@@ -416,77 +416,7 @@ impl HostLink {
         let _ = self.exit.try_send(outcome);
     }
 
-    fn request_stop(&self) {
+    pub(crate) fn request_stop(&self) {
         self.stop.trigger();
-    }
-}
-
-/// `istmo.service_control` for a desktop-hosted service: `stop_self` stops
-/// the host; there is no foreground notification to show and no wake
-/// lock to take.
-#[derive(Debug)]
-struct DesktopServiceControl {
-    link: Arc<HostLink>,
-}
-
-impl DesktopServiceControl {
-    fn known(&self, service_id: &str) -> Result<(), ServiceControlError> {
-        if service_id == self.link.service_id {
-            Ok(())
-        } else {
-            Err(ServiceControlError::UnknownService(service_id.to_owned()))
-        }
-    }
-}
-
-impl ServiceControl for DesktopServiceControl {
-    async fn start_foreground(
-        &self,
-        service_id: String,
-        _spec: NotificationSpec,
-    ) -> Result<(), ServiceControlError> {
-        self.known(&service_id)
-    }
-
-    async fn update_notification(
-        &self,
-        service_id: String,
-        _spec: NotificationSpec,
-    ) -> Result<(), ServiceControlError> {
-        self.known(&service_id)
-    }
-
-    async fn stop_foreground(
-        &self,
-        service_id: String,
-        _remove_notification: bool,
-    ) -> Result<(), ServiceControlError> {
-        self.known(&service_id)
-    }
-
-    async fn acquire_wakelock(
-        &self,
-        service_id: String,
-        _tag: String,
-    ) -> Result<WakelockToken, ServiceControlError> {
-        self.known(&service_id)?;
-        Err(ServiceControlError::Platform(
-            "wake locks are not available to desktop services".to_owned(),
-        ))
-    }
-
-    async fn release_wakelock(
-        &self,
-        service_id: String,
-        _token: WakelockToken,
-    ) -> Result<(), ServiceControlError> {
-        self.known(&service_id)
-    }
-
-    async fn stop_self(&self, service_id: String) -> Result<(), ServiceControlError> {
-        self.known(&service_id)?;
-        tracing::info!(target: "istmo.service", service_id, "service asked to stop");
-        self.link.request_stop();
-        Ok(())
     }
 }
