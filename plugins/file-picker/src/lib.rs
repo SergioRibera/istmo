@@ -432,7 +432,7 @@ pub trait FilePicker {
     /// Give back the access a bookmark holds. On Android the persisted
     /// tree grant is released once no handle of that folder (or of
     /// anything listed from it) is alive; elsewhere bookmarks hold no
-    /// system resource and this only checks the bookmark.
+    /// system resource and this does nothing.
     async fn forget_folder(&self, bookmark: FolderBookmark) -> Result<(), FilePickerError>;
 }
 

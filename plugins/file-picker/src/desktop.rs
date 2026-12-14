@@ -597,9 +597,9 @@ impl FilePicker for DesktopFilePicker {
         self.register_folder(dir)
     }
 
-    async fn forget_folder(&self, bookmark: FolderBookmark) -> Result<(), FilePickerError> {
-        // A path holds no system resource; only check it is one of ours.
-        PathBookmark::try_from(&bookmark).map(drop)
+    async fn forget_folder(&self, _bookmark: FolderBookmark) -> Result<(), FilePickerError> {
+        // A path holds no system resource.
+        Ok(())
     }
 }
 
