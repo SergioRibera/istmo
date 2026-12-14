@@ -180,6 +180,8 @@ struct Limits {
     max_clients_per_user: usize,
     max_subscribers: usize,
     event_queue: usize,
+    event_bytes: usize,
+    total_event_bytes: usize,
     request_budget: Duration,
     reply_wait: Duration,
 }
@@ -192,6 +194,8 @@ impl Default for Limits {
             max_clients_per_user: 4,
             max_subscribers: 64,
             event_queue: 64,
+            event_bytes: 4 << 20,
+            total_event_bytes: 32 << 20,
             request_budget: Duration::from_millis(1500),
             reply_wait: Duration::from_secs(5),
         }
@@ -245,6 +249,28 @@ macro_rules! limit_builders {
         #[must_use]
         pub fn with_event_queue(mut self, events: usize) -> Self {
             self.limits.event_queue = events.max(1);
+            self
+        }
+
+        /// Bytes of events the server keeps queued for one subscriber.
+        /// A subscriber with events still pending that would go over it
+        /// is disconnected like one whose queue is full; an idle one
+        /// always takes the next event, whatever its size. Default 4 MiB.
+        #[must_use]
+        pub const fn with_event_bytes(mut self, bytes: usize) -> Self {
+            self.limits.event_bytes = bytes;
+            self
+        }
+
+        /// Bytes of events the server keeps queued for all subscribers
+        /// together (an event queued for several of them counts once).
+        /// Once over it, every subscriber that still has events pending
+        /// is disconnected and its queue freed; idle ones still get the
+        /// new event. Server memory for events thus stays below this
+        /// plus one event per subscriber. Default 32 MiB.
+        #[must_use]
+        pub const fn with_total_event_bytes(mut self, bytes: usize) -> Self {
+            self.limits.total_event_bytes = bytes;
             self
         }
 

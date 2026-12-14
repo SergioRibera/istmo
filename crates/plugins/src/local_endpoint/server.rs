@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -290,13 +290,75 @@ impl Subscriber {
     }
 }
 
+/// One encoded event, shared by every queue it was published to. Counts
+/// towards the server's queued event bytes until the last queue lets go.
+struct Frame {
+    bytes: Vec<u8>,
+    total: Arc<AtomicUsize>,
+}
+
+impl Frame {
+    fn new(bytes: Vec<u8>, total: &Arc<AtomicUsize>) -> Self {
+        total.fetch_add(bytes.len(), Ordering::AcqRel);
+        Self {
+            bytes,
+            total: Arc::clone(total),
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes.len(), Ordering::AcqRel);
+    }
+}
+
+/// A frame waiting in (or being written from) one subscriber's queue.
+/// Counts towards that subscriber's pending bytes until it is dropped.
+struct Queued {
+    frame: Arc<Frame>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Queued {
+    fn new(frame: &Arc<Frame>, pending: &Arc<AtomicUsize>) -> Self {
+        pending.fetch_add(frame.bytes.len(), Ordering::AcqRel);
+        Self {
+            frame: Arc::clone(frame),
+            pending: Arc::clone(pending),
+        }
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.pending
+            .fetch_sub(self.frame.bytes.len(), Ordering::AcqRel);
+    }
+}
+
 struct Entry {
     id: u64,
     subscriber: Subscriber,
-    queue: flume::Sender<Arc<[u8]>>,
+    queue: flume::Sender<Queued>,
+    /// The receiving end too, so a dropped subscriber's backlog is freed
+    /// at once instead of when its connection thread notices.
+    backlog: flume::Receiver<Queued>,
+    /// Bytes queued for this subscriber, including the event being
+    /// written.
+    pending: Arc<AtomicUsize>,
     /// Set when the subscriber fell behind: its connection closes
     /// instead of delivering what is still queued.
     dropped: AtomicBool,
+}
+
+impl Entry {
+    /// Disconnect a subscriber that fell behind and free its backlog.
+    fn drop_behind(&self, registry: &Registry) {
+        self.dropped.store(true, Ordering::Release);
+        registry.remove(self.id);
+        drop(self.backlog.drain());
+    }
 }
 
 /// The live subscriptions of a server.
@@ -305,14 +367,19 @@ struct Registry {
     next_id: AtomicU64,
     entries: Mutex<Vec<Arc<Entry>>>,
     closed: AtomicBool,
+    /// Bytes of event frames held by any queue, each frame counted once.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Registry {
-    fn add(&self, subscriber: Subscriber, queue: flume::Sender<Arc<[u8]>>) -> Arc<Entry> {
+    fn add(&self, subscriber: Subscriber, event_queue: usize) -> Arc<Entry> {
+        let (queue, backlog) = flume::bounded(event_queue);
         let entry = Arc::new(Entry {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             subscriber,
             queue,
+            backlog,
+            pending: Arc::default(),
             dropped: AtomicBool::new(false),
         });
         lock(&self.entries).push(Arc::clone(&entry));
@@ -325,8 +392,20 @@ impl Registry {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        lock(&self.entries).clear();
+        let entries = std::mem::take(&mut *lock(&self.entries));
+        for entry in entries {
+            drop(entry.backlog.drain());
+        }
     }
+}
+
+/// What publishing did with an event for one subscriber.
+enum Delivery {
+    Queued,
+    /// Its queue is full or holds too many bytes: it is disconnected.
+    Behind,
+    /// Its connection already ended.
+    Gone,
 }
 
 /// Removes a subscription from the registry when its connection ends.
@@ -345,8 +424,11 @@ impl Drop for Registered<'_> {
 ///
 /// Cheap to clone; usable from any thread. Publishing never blocks on a
 /// subscriber: one
-/// whose queue ([`super::SystemEndpoint::with_event_queue`]) is full is
-/// disconnected and must subscribe again (and read the state afresh).
+/// whose queue is full ([`super::SystemEndpoint::with_event_queue`],
+/// [`super::SystemEndpoint::with_event_bytes`]), or that still has
+/// events pending while the server holds more than
+/// [`super::SystemEndpoint::with_total_event_bytes`], is disconnected and
+/// must subscribe again (and read the state afresh).
 #[derive(Clone)]
 pub struct EventPublisher {
     core: Arc<Core>,
@@ -385,21 +467,36 @@ impl EventPublisher {
         event: &[u8],
         filter: impl Fn(&Subscriber) -> bool,
     ) -> Result<usize, EndpointError> {
-        // Encoded once and shared by every queue.
-        let frame: Arc<[u8]> =
-            wire::encode(Kind::Event, event, self.core.limits.max_message_len)?.into();
+        let limits = &self.core.limits;
         let registry = &self.core.registry;
+        let encoded = wire::encode(Kind::Event, event, limits.max_message_len)?;
+        let len = encoded.len();
+        // Checked before this frame counts: over the total, only idle
+        // subscribers take more.
+        let over_total = registry.queued.load(Ordering::Acquire) + len > limits.total_event_bytes;
+        // Encoded once and shared by every queue.
+        let frame = Arc::new(Frame::new(encoded, &registry.queued));
         let entries = lock(&registry.entries).clone();
         let mut delivered = 0;
         for entry in entries {
             if entry.dropped.load(Ordering::Acquire) || !filter(&entry.subscriber) {
                 continue;
             }
-            match entry.queue.try_send(Arc::clone(&frame)) {
-                Ok(()) => delivered += 1,
-                Err(flume::TrySendError::Full(_)) => {
-                    entry.dropped.store(true, Ordering::Release);
-                    registry.remove(entry.id);
+            let pending = entry.pending.load(Ordering::Acquire);
+            let behind = pending > 0 && (over_total || pending + len > limits.event_bytes);
+            let outcome = if behind {
+                Delivery::Behind
+            } else {
+                match entry.queue.try_send(Queued::new(&frame, &entry.pending)) {
+                    Ok(()) => Delivery::Queued,
+                    Err(flume::TrySendError::Full(_)) => Delivery::Behind,
+                    Err(flume::TrySendError::Disconnected(_)) => Delivery::Gone,
+                }
+            };
+            match outcome {
+                Delivery::Queued => delivered += 1,
+                Delivery::Behind => {
+                    entry.drop_behind(registry);
                     if self.core.warn.allow() {
                         tracing::warn!(
                             target: "istmo.endpoint",
@@ -408,10 +505,17 @@ impl EventPublisher {
                         );
                     }
                 }
-                Err(flume::TrySendError::Disconnected(_)) => registry.remove(entry.id),
+                Delivery::Gone => registry.remove(entry.id),
             }
         }
         Ok(delivered)
+    }
+
+    /// Bytes of events queued for all subscribers, each event counted
+    /// once.
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        self.core.registry.queued.load(Ordering::Acquire)
     }
 
     /// How many subscribers are connected.
@@ -618,11 +722,13 @@ impl Core {
         }
         let budget = self.limits.request_budget;
         let max = self.limits.max_message_len;
-        let (queue, events) = flume::bounded(self.limits.event_queue);
         let registered = Registered {
             registry: &self.registry,
-            entry: self.registry.add(Subscriber { peer, topics }, queue),
+            entry: self
+                .registry
+                .add(Subscriber { peer, topics }, self.limits.event_queue),
         };
+        let events = registered.entry.backlog.clone();
         let subscriber = &registered.entry.subscriber;
         let Some(snapshot) = self.service.subscribe(&subscriber.peer, &subscriber.topics) else {
             return Ok(());
@@ -638,12 +744,15 @@ impl Core {
                 return Ok(());
             }
             match events.recv_timeout(POLL) {
-                Ok(frame) => {
+                Ok(queued) => {
                     if registered.entry.dropped.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    std::io::Write::write_all(&mut Timed::within(conn, budget), &frame)
-                        .map_err(EndpointError::read("sending an event"))?;
+                    std::io::Write::write_all(
+                        &mut Timed::within(conn, budget),
+                        &queued.frame.bytes,
+                    )
+                    .map_err(EndpointError::read("sending an event"))?;
                 }
                 // A subscriber never writes after subscribing: anything
                 // readable is its hang-up (or a protocol breach).
@@ -679,6 +788,30 @@ mod tests {
         } else {
             format!("S-1-5-21-1-2-3-{id}")
         })
+    }
+
+    fn peer(id: u32) -> PeerCredentials {
+        #[cfg(unix)]
+        return PeerCredentials::new(user(id), Vec::new(), None);
+        #[cfg(windows)]
+        return PeerCredentials::new(
+            user(id),
+            Vec::new(),
+            None,
+            crate::local_endpoint::credentials::TokenTraits::default(),
+        );
+    }
+
+    /// Register a subscriber that never reads, as its connection thread
+    /// would.
+    fn stalled_subscriber(core: &Core, id: u32) -> Arc<Entry> {
+        core.registry.add(
+            Subscriber {
+                peer: peer(id),
+                topics: id.to_be_bytes().to_vec(),
+            },
+            core.limits.event_queue,
+        )
     }
 
     fn core(limits: Limits) -> Arc<Core> {
@@ -755,6 +888,67 @@ mod tests {
         let _third = core.admit(Account::User(user(1003))).unwrap();
         drop(first);
         assert!(second.become_subscriber());
+    }
+
+    /// Frame of a 40-byte event: 9 bytes of header.
+    const FRAME: usize = 49;
+
+    #[test]
+    fn a_subscriber_over_its_event_bytes_is_dropped_and_its_backlog_freed() {
+        let core = core(Limits {
+            event_bytes: 2 * FRAME,
+            ..Limits::default()
+        });
+        let publisher = core.publisher();
+        let held: Vec<_> = (1..=3).map(|id| stalled_subscriber(&core, id)).collect();
+        assert_eq!(publisher.publish(&[0; 40]).unwrap(), 3);
+        assert_eq!(publisher.publish(&[1; 40]).unwrap(), 3);
+        // Shared frames count once, however many queues hold them.
+        assert_eq!(publisher.queued_bytes(), 2 * FRAME);
+        assert_eq!(publisher.publish(&[2; 40]).unwrap(), 0);
+        assert_eq!(publisher.subscribers(), 0);
+        assert!(
+            held.iter()
+                .all(|entry| entry.dropped.load(Ordering::Acquire))
+        );
+        assert_eq!(publisher.queued_bytes(), 0, "backlogs freed at once");
+    }
+
+    #[test]
+    fn over_the_total_only_idle_subscribers_take_more() {
+        let core = core(Limits {
+            total_event_bytes: 2 * FRAME,
+            ..Limits::default()
+        });
+        let publisher = core.publisher();
+        let first = stalled_subscriber(&core, 1);
+        let second = stalled_subscriber(&core, 2);
+        let only = |id: u32| move |subscriber: &Subscriber| subscriber.topics() == id.to_be_bytes();
+        assert_eq!(publisher.publish_to(&[0; 40], only(1)).unwrap(), 1);
+        assert_eq!(publisher.publish_to(&[1; 40], only(1)).unwrap(), 1);
+        // Over the total: the idle subscriber still gets its event...
+        assert_eq!(publisher.publish_to(&[2; 40], only(2)).unwrap(), 1);
+        assert_eq!(publisher.queued_bytes(), 3 * FRAME);
+        // ...but every subscriber with events pending is let go.
+        assert_eq!(publisher.publish(&[3; 40]).unwrap(), 0);
+        assert!(first.dropped.load(Ordering::Acquire));
+        assert!(second.dropped.load(Ordering::Acquire));
+        assert_eq!(publisher.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn a_full_event_queue_drops_the_subscriber() {
+        let core = core(Limits {
+            event_queue: 2,
+            ..Limits::default()
+        });
+        let publisher = core.publisher();
+        let entry = stalled_subscriber(&core, 1);
+        assert_eq!(publisher.publish(b"a").unwrap(), 1);
+        assert_eq!(publisher.publish(b"b").unwrap(), 1);
+        assert_eq!(publisher.publish(b"c").unwrap(), 0);
+        assert!(entry.dropped.load(Ordering::Acquire));
+        assert_eq!(publisher.queued_bytes(), 0);
     }
 
     #[test]
