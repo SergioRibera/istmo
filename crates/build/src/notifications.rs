@@ -33,7 +33,7 @@
 //!   merged into the `istmo:plugins` blocks, and the sounds staged in
 //!   `ios/.istmo/NotificationSounds` with the static channels.
 //! - **Desktop / web** — `cargo::rustc-env` values for the app crate
-//!   ([`AppNotifications::emit_desktop`]), read by the plugin's
+//!   ([`AppNotifications::desktop_env_lines`]), read by the plugin's
 //!   `static_channels!()`.
 
 use std::fmt;
