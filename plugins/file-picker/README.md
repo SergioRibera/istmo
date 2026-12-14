@@ -9,6 +9,11 @@ Native file pickers from Rust, for the
 | iOS | `UIDocumentPickerViewController` (`native/ios/FilePickerBackendImpl.swift`) |
 | Desktop | `DesktopFilePicker` over `rfd`: `IFileOpenDialog`, `NSOpenPanel`, XDG portal |
 
+Folders too: `ACTION_OPEN_DOCUMENT_TREE` on Android (one folder per
+pick), `UIDocumentPickerViewController` for `UTType.folder` on iOS,
+`FOS_PICKFOLDERS` / `NSOpenPanel` directories / portal
+`directory: true` on desktop.
+
 The plugin declares no `[min_versions]`.
 
 ## Install
@@ -30,6 +35,19 @@ if let Some(file) = picker.pick_file_owned(PickConfig::default()).await? {
     let file = Arc::new(file);
     let mut text = String::new();
     file.open_reader(&picker).await?.read_to_string(&mut text)?;
+}
+```
+
+Folders list their direct children and can be bookmarked to reopen
+after a restart:
+
+```rust,ignore
+use istmo_file_picker::FolderPickConfig;
+
+if let Some(folder) = picker.pick_folder_owned(FolderPickConfig::default()).await? {
+    let files = folder.list_files(&picker).await?; // Vec<OwnedPickedFile>
+    let subfolders = folder.list_folders(&picker).await?;
+    let bookmark = folder.bookmark(&picker).await?; // store `bookmark.bytes`
 }
 ```
 
@@ -64,6 +82,9 @@ with write access upgrades its grant. Only access modes the backend
 added itself are released — a grant the app already persisted for that
 document is left alone. Android keeps one grant per document and app,
 so a grant the app persists for the same document *while* a handle is
-live is shared and goes away with it.
+live is shared and goes away with it. A folder's tree grant covers
+every child listed from it and is released with the last of their
+handles, unless the folder was bookmarked: then the app owns the grant
+until `forget_folder`.
 
 Full guide: <https://sergioribera.rs/istmo/plugins/file-picker/>

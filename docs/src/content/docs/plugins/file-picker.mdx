@@ -1,6 +1,6 @@
 ---
 title: File Picker
-description: Open, multi-select and save files through the native pickers — Storage Access Framework, UIDocumentPicker, NSOpenPanel, IFileOpenDialog and the XDG portal — and read or write them through std::io.
+description: Open, multi-select and save files, and pick folders, through the native pickers — Storage Access Framework, UIDocumentPicker, NSOpenPanel, IFileOpenDialog and the XDG portal — and read or write them through std::io.
 sidebar:
   order: 6
 ---
@@ -21,6 +21,8 @@ have no filesystem path.
 | macOS | `NSOpenPanel` / `NSSavePanel` (through `rfd`) | `Some` |
 | Windows | `IFileOpenDialog` / `IFileSaveDialog` (through `rfd`) | `Some` |
 | Linux | XDG Desktop Portal `org.freedesktop.portal.FileChooser` (through `rfd`) | `Some` |
+
+Folders are picked too: see [Folders](#folders).
 
 The plugin declares no `[min_versions]`. File descriptors only make
 sense inside the process that opened them, so the plugin is pinned to
@@ -126,6 +128,83 @@ Every backend confirms before overwriting an existing file, whatever
 `NSSavePanel`, the XDG portal) always ask, and SAF and the iOS picker
 never overwrite silently.
 
+## Folders
+
+`pick_folder_owned` / `pick_folders_owned` return `OwnedPickedFolder`s
+(a `NativeHandle<FolderRef>`, distinct from `FileRef` at compile time).
+A folder lists its direct children, sorted by name: files come back as
+ordinary `OwnedPickedFile`s, readable and writable like picked ones,
+and sub-folders as more `OwnedPickedFolder`s.
+
+```rust
+use std::io::Read;
+use std::sync::Arc;
+
+use istmo_file_picker::FolderPickConfig;
+
+if let Some(folder) = picker.pick_folder_owned(FolderPickConfig::default()).await? {
+    for file in folder.list_files(&picker).await? {
+        let file = Arc::new(file);
+        let mut bytes = Vec::new();
+        file.open_reader(&picker).await?.read_to_end(&mut bytes)?;
+    }
+    for sub in folder.list_folders(&picker).await? {
+        tracing::info!("sub-folder {}", sub.display_name);
+    }
+}
+```
+
+| Platform | Picker | Several folders | Children |
+| -------- | ------ | --------------- | -------- |
+| Android | `ACTION_OPEN_DOCUMENT_TREE` | no: one per pick | `DocumentsContract` under the tree grant |
+| iOS | `UIDocumentPickerViewController` for `UTType.folder` | yes | `FileManager` under the folder's security scope |
+| macOS | `NSOpenPanel` choosing directories (through `rfd`) | yes | `std::fs::read_dir` |
+| Windows | `IFileOpenDialog` with `FOS_PICKFOLDERS` (through `rfd`) | yes | `std::fs::read_dir` |
+| Linux | portal `OpenFile` with `directory: true`, zenity fallback (through `rfd`) | yes | `std::fs::read_dir` |
+
+- `FolderPickConfig::allow_multiple` is honoured by `pick_folders`
+  where the platform allows it; Android's tree picker always returns
+  one folder.
+- `dialog_title` is shown by the desktop dialogs; `start_directory_hint`
+  by the desktop dialogs and iOS (`directoryURL`). Android ignores both.
+- A listed child keeps the access it needs on its own: dropping the
+  folder does not invalidate files listed from it. On Android they all
+  count against the tree grant, which is released with the last handle
+  of the folder or of anything listed from it; on iOS they share the
+  folder's security scope the same way.
+- `path` works on folder handles: `Some` on desktop and iOS, `None` on
+  Android. `open_read` / `open_write` on a folder (or `list_files` on a
+  file) fail with `FilePickerError::UnsupportedOperation`.
+- Desktop listings follow symlinks and skip entries that cannot be
+  stat'ed (dangling links).
+
+### Keep access across restarts
+
+`OwnedPickedFolder::bookmark` returns a `FolderBookmark`: opaque bytes
+the app stores wherever it likes and later hands to
+`FolderBookmark::restore` (or `restore_folder_owned`).
+
+```rust
+let bookmark = folder.bookmark(&picker).await?;
+store(&bookmark.bytes);
+// …after a restart:
+let folder = FolderBookmark { bytes: load() }.restore(&picker).await?;
+```
+
+| Platform | Bookmark | `forget_folder` |
+| -------- | -------- | --------------- |
+| Android | the folder's document URI; the tree grant stays persisted after every handle drops | releases the grant (once no handle of that tree is alive) |
+| iOS | `URL.bookmarkData()` of the security-scoped URL | nothing to release |
+| Desktop | the path, in the platform's encoding | nothing to release |
+
+`restore` fails with `FilePickerError::NotFound` when the folder is gone
+and `PermissionDenied` when its grant was revoked (Android).
+`bookmark` fails with `PermissionDenied` on an Android provider that
+does not allow persisted grants. A bookmark only means something to the
+backend and device that made it. A sandboxed macOS app would need
+security-scoped bookmarks, which the desktop backend does not create:
+its bookmarks reopen a path the process may already read.
+
 ## Readers and writers
 
 `PickedFileReader` implements `Read` + `Seek`; `PickedFileWriter`
@@ -184,6 +263,9 @@ fn picker_error(err: IstmoError) -> Option<FilePickerError> {
 `FilePickerError` directly; transport failures come back as
 `FilePickerError::Backend`.
 
+`OwnedPickedFolder::list_files` / `list_folders` / `bookmark` and
+`FolderBookmark::restore` decode it the same way.
+
 ## Wire the backend
 
 :::note[Android package]
@@ -207,7 +289,8 @@ before the activity reaches `STARTED`. Use `IstmoGameActivity`, or call
   them when the last handle of that document drops, or at the next app
   start for handles a killed process left behind. Picking a held
   document again with write access upgrades its grant. Grants the app
-  had already persisted itself are left alone.
+  had already persisted itself are left alone. A bookmarked folder's
+  tree grant belongs to the app until `forget_folder`.
 
 **iOS** — nothing to wire: `IstmoApp.run()` (or
 `IstmoPluginRegistry.registerAll()`) registers a `FilePickerDispatcher`

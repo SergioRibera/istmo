@@ -1,6 +1,6 @@
 ---
 title: File Picker
-description: Abre, selecciona varios y guarda archivos con los selectores nativos — Storage Access Framework, UIDocumentPicker, NSOpenPanel, IFileOpenDialog y el portal XDG — y léelos o escríbelos con std::io.
+description: Abre, selecciona varios y guarda archivos, y elige carpetas, con los selectores nativos — Storage Access Framework, UIDocumentPicker, NSOpenPanel, IFileOpenDialog y el portal XDG — y léelos o escríbelos con std::io.
 sidebar:
   order: 6
 ---
@@ -22,6 +22,8 @@ Android, que no tienen ruta en el sistema de archivos.
 | macOS | `NSOpenPanel` / `NSSavePanel` (vía `rfd`) | `Some` |
 | Windows | `IFileOpenDialog` / `IFileSaveDialog` (vía `rfd`) | `Some` |
 | Linux | XDG Desktop Portal `org.freedesktop.portal.FileChooser` (vía `rfd`) | `Some` |
+
+También se eligen carpetas: ver [Carpetas](#carpetas).
 
 El plugin no declara `[min_versions]`. Un file descriptor solo tiene
 sentido dentro del proceso que lo abrió, así que el plugin está fijado
@@ -130,6 +132,86 @@ diga lo que diga `overwrite_prompt`: los diálogos de escritorio
 (`IFileSaveDialog`, `NSSavePanel`, el portal XDG) siempre preguntan, y
 SAF y el selector de iOS nunca sobrescriben sin avisar.
 
+## Carpetas
+
+`pick_folder_owned` / `pick_folders_owned` devuelven
+`OwnedPickedFolder`s (un `NativeHandle<FolderRef>`, distinto de
+`FileRef` en tiempo de compilación). Una carpeta lista sus hijos
+directos, ordenados por nombre: los archivos llegan como
+`OwnedPickedFile`s normales, que se leen y escriben igual que los
+elegidos, y las subcarpetas como más `OwnedPickedFolder`s.
+
+```rust
+use std::io::Read;
+use std::sync::Arc;
+
+use istmo_file_picker::FolderPickConfig;
+
+if let Some(folder) = picker.pick_folder_owned(FolderPickConfig::default()).await? {
+    for file in folder.list_files(&picker).await? {
+        let file = Arc::new(file);
+        let mut bytes = Vec::new();
+        file.open_reader(&picker).await?.read_to_end(&mut bytes)?;
+    }
+    for sub in folder.list_folders(&picker).await? {
+        tracing::info!("subcarpeta {}", sub.display_name);
+    }
+}
+```
+
+| Plataforma | Selector | Varias carpetas | Hijos |
+| ---------- | -------- | --------------- | ----- |
+| Android | `ACTION_OPEN_DOCUMENT_TREE` | no: una por selección | `DocumentsContract` bajo el permiso del árbol |
+| iOS | `UIDocumentPickerViewController` para `UTType.folder` | sí | `FileManager` bajo el security scope de la carpeta |
+| macOS | `NSOpenPanel` eligiendo directorios (vía `rfd`) | sí | `std::fs::read_dir` |
+| Windows | `IFileOpenDialog` con `FOS_PICKFOLDERS` (vía `rfd`) | sí | `std::fs::read_dir` |
+| Linux | portal `OpenFile` con `directory: true`, zenity como respaldo (vía `rfd`) | sí | `std::fs::read_dir` |
+
+- `pick_folders` respeta `FolderPickConfig::allow_multiple` donde la
+  plataforma lo permite; el selector de árboles de Android siempre
+  devuelve una carpeta.
+- Los diálogos de escritorio muestran `dialog_title`;
+  `start_directory_hint` lo usan el escritorio e iOS (`directoryURL`).
+  Android ignora ambos.
+- Un hijo listado conserva por sí mismo el acceso que necesita: soltar
+  la carpeta no invalida los archivos listados desde ella. En Android
+  todos cuentan contra el permiso del árbol, que se libera con el
+  último handle de la carpeta o de cualquier cosa listada desde ella;
+  en iOS comparten igual el security scope de la carpeta.
+- `path` funciona con handles de carpeta: `Some` en escritorio e iOS,
+  `None` en Android. `open_read` / `open_write` sobre una carpeta (o
+  `list_files` sobre un archivo) fallan con
+  `FilePickerError::UnsupportedOperation`.
+- Los listados de escritorio siguen symlinks y omiten las entradas a
+  las que no se puede hacer stat (enlaces rotos).
+
+### Conservar el acceso entre reinicios
+
+`OwnedPickedFolder::bookmark` devuelve un `FolderBookmark`: bytes
+opacos que la app guarda donde quiera y luego pasa a
+`FolderBookmark::restore` (o `restore_folder_owned`).
+
+```rust
+let bookmark = folder.bookmark(&picker).await?;
+store(&bookmark.bytes);
+// …tras un reinicio:
+let folder = FolderBookmark { bytes: load() }.restore(&picker).await?;
+```
+
+| Plataforma | Bookmark | `forget_folder` |
+| ---------- | -------- | --------------- |
+| Android | la URI de documento de la carpeta; el permiso del árbol sigue persistido aunque caigan todos los handles | libera el permiso (cuando no queda ningún handle de ese árbol) |
+| iOS | `URL.bookmarkData()` de la URL con security scope | nada que liberar |
+| Escritorio | la ruta, en la codificación de la plataforma | nada que liberar |
+
+`restore` falla con `FilePickerError::NotFound` si la carpeta ya no
+existe y con `PermissionDenied` si se revocó su permiso (Android).
+`bookmark` falla con `PermissionDenied` en un proveedor de Android que
+no permite permisos persistidos. Un bookmark solo significa algo para
+el backend y el dispositivo que lo creó. Una app de macOS con sandbox
+necesitaría security-scoped bookmarks, que el backend de escritorio no
+crea: sus bookmarks reabren una ruta que el proceso ya puede leer.
+
 ## Lectores y escritores
 
 `PickedFileReader` implementa `Read` + `Seek`; `PickedFileWriter`
@@ -189,6 +271,9 @@ fn picker_error(err: IstmoError) -> Option<FilePickerError> {
 directamente; los fallos de transporte llegan como
 `FilePickerError::Backend`.
 
+`OwnedPickedFolder::list_files` / `list_folders` / `bookmark` y
+`FolderBookmark::restore` lo decodifican igual.
+
 ## Conectar el backend
 
 :::note[Paquete de Android]
@@ -215,7 +300,8 @@ llama a `IstmoHost.onCreate(this)` desde tu propia `ComponentActivity`.
   arranque para los handles que dejó un proceso terminado. Volver a
   elegir un documento retenido con acceso de escritura amplía su
   permiso. Los permisos que la app ya había persistido por su cuenta no
-  se tocan.
+  se tocan. El permiso del árbol de una carpeta con bookmark pertenece a
+  la app hasta `forget_folder`.
 
 **iOS** — no hay nada que conectar: `IstmoApp.run()` (o
 `IstmoPluginRegistry.registerAll()`) registra un `FilePickerDispatcher`
