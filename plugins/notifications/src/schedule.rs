@@ -38,10 +38,21 @@ pub trait Wakeup: Send + Sync {
     fn arm(&self, deadline_ms: Option<i64>);
 }
 
-/// The field to blame when a trigger has no occurrence.
+/// The field to blame when a trigger has no occurrence. Only the hosts
+/// Rust runs itself (desktop, web, the testing fake) report it.
+#[cfg(any(
+    not(any(target_os = "android", target_os = "ios")),
+    feature = "testing",
+    test
+))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NeverFires(&'static str);
 
+#[cfg(any(
+    not(any(target_os = "android", target_os = "ios")),
+    feature = "testing",
+    test
+))]
 impl From<NeverFires> for crate::NotificationError {
     fn from(dead: NeverFires) -> Self {
         crate::InvalidField::new(dead.0, crate::Problem::OutOfRange).into()
@@ -99,6 +110,11 @@ impl Trigger {
 
     /// The error a host answers when this trigger has no occurrence
     /// (a calendar rule past its `until_ms`, or matching no day).
+    #[cfg(any(
+        not(any(target_os = "android", target_os = "ios")),
+        feature = "testing",
+        test
+    ))]
     pub(crate) const fn never_fires(&self) -> NeverFires {
         NeverFires(match self {
             Self::Calendar(rule) if rule.until_ms.is_some() => "trigger.until_ms",
