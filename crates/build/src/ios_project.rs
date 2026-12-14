@@ -322,12 +322,16 @@ fn render_build_script(app: &AppMetadata, crate_dir: &str) -> String {
 # Xcode pre-build phase: compiles the Rust static library for every
 # architecture Xcode builds and stages it where LIBRARY_SEARCH_PATHS
 # expects it.
+#
+# Another target (an app extension linking its own Rust crate) reuses it
+# with ISTMO_RUST_PACKAGE, ISTMO_RUST_LIB and ISTMO_RUST_MANIFEST set in
+# its Run Script phase.
 set -euo pipefail
 
-PACKAGE="{package}"
-LIB_NAME="{lib}"
 SCRIPT_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
-MANIFEST_PATH="${{SCRIPT_DIR}}/{crate_dir}/Cargo.toml"
+PACKAGE="${{ISTMO_RUST_PACKAGE:-{package}}}"
+LIB_NAME="${{ISTMO_RUST_LIB:-{lib}}}"
+MANIFEST_PATH="${{ISTMO_RUST_MANIFEST:-${{SCRIPT_DIR}}/{crate_dir}/Cargo.toml}}"
 
 : "${{PLATFORM_NAME:=iphonesimulator}}"
 : "${{ARCHS:=arm64}}"
@@ -512,9 +516,11 @@ mod tests {
     fn build_script_bakes_package_and_relative_crate_dir() {
         let script = render_build_script(&app(false), "../..");
         assert!(script.starts_with("#!/bin/bash\n"));
-        assert!(script.contains("PACKAGE=\"demo-app\""));
-        assert!(script.contains("LIB_NAME=\"demo_app\""));
-        assert!(script.contains("MANIFEST_PATH=\"${SCRIPT_DIR}/../../Cargo.toml\""));
+        assert!(script.contains("PACKAGE=\"${ISTMO_RUST_PACKAGE:-demo-app}\""));
+        assert!(script.contains("LIB_NAME=\"${ISTMO_RUST_LIB:-demo_app}\""));
+        assert!(script.contains(
+            "MANIFEST_PATH=\"${ISTMO_RUST_MANIFEST:-${SCRIPT_DIR}/../../Cargo.toml}\""
+        ));
         assert!(script.contains("rustup target add ${triple}"));
     }
 
