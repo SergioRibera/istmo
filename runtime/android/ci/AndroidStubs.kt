@@ -12,6 +12,7 @@ open class Context {
     open val applicationInfo: android.content.pm.ApplicationInfo get() = android.content.pm.ApplicationInfo()
     open val resources: android.content.res.Resources get() = android.content.res.Resources()
     open fun getSystemService(name: String): Any? = null
+    open fun <T> getSystemService(serviceClass: Class<T>): T? = null
     open fun checkSelfPermission(permission: String): Int = -1
     open fun getSharedPreferences(name: String, mode: Int): SharedPreferences = SharedPreferences()
     open fun startService(service: Intent): ComponentName? = null
@@ -43,6 +44,9 @@ open class Intent() {
     fun addFlags(flags: Int): Intent = this
     fun putExtra(name: String, value: ByteArray?): Intent = this
     fun getByteArrayExtra(name: String): ByteArray? = null
+    fun getIntExtra(name: String, defaultValue: Int): Int = defaultValue
+
+    val categories: Set<String>? get() = null
 
     val action: String? get() = intentAction
 

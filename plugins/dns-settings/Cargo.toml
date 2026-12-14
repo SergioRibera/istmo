@@ -1,0 +1,43 @@
+[package]
+name = "istmo-dns-settings"
+version = "0.1.1-alpha.10"
+description = "System-wide encrypted DNS for the istmo framework: iOS NEDNSSettingsManager DNS-over-HTTPS and DNS-over-TLS without a VPN."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["istmo", "dns", "doh", "dot", "networkextension"]
+categories = ["network-programming", "api-bindings"]
+links = "istmo_dns_settings"
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+pollster = { workspace = true }
+flume = { workspace = true }
+
+[lints.rust]
+# Toolchains older than clippy 1.100 do not know `unused_async_trait_impl`.
+unknown_lints = { level = "allow", priority = -2 }
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+redundant_pub_crate = "allow"
+# Plugin traits are async; sync backends implement them with `async fn`
+# rather than hand-built `std::future::ready` futures.
+unused_async_trait_impl = "allow"

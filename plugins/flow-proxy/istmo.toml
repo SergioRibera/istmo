@@ -1,0 +1,19 @@
+# App side: the DNS proxy configuration and the MDM-installed app proxies.
+[[plugin]]
+id = "istmo.flow_proxy"
+client_type = "::istmo_flow_proxy::FlowProxyClient"
+default_deployment = "local"
+# Android has no app or DNS proxy provider API (see README).
+targets = ["ios"]
+
+# Extension side: hosted by `IstmoAppProxyProvider` / `IstmoDNSProxyProvider`
+# in their app extensions (`templates/ios-flow-proxy`).
+[[plugin]]
+id = "istmo.flow_proxy.provider"
+client_type = "::istmo_flow_proxy::ProxyProviderClient"
+default_deployment = "local"
+targets = ["ios"]
+
+[min_versions]
+# NEDNSProxyManager: iOS 11; the Swift runtime package: iOS 14.
+ios = "14.0"

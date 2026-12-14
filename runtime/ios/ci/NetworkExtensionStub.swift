@@ -81,10 +81,14 @@ open class NEDNSSettings: NSObject {
 
 open class NEDNSOverHTTPSSettings: NEDNSSettings {
     open var serverURL: URL?
+    @available(iOS 16.0, macOS 13.0, *)
+    open var identityReference: Data? { get { nil } set {} }
 }
 
 open class NEDNSOverTLSSettings: NEDNSSettings {
     open var serverName: String?
+    @available(iOS 16.0, macOS 13.0, *)
+    open var identityReference: Data? { get { nil } set {} }
 }
 
 open class NEProxyServer: NSObject {

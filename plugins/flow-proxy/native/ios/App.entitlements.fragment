@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- The app configures its DNS proxy (NEDNSProxyManager) and reads the
+         app proxy configurations MDM installed; its extensions carry the
+         matching value. -->
+    <key>com.apple.developer.networking.networkextension</key>
+    <array>
+        <string>app-proxy-provider</string>
+        <string>dns-proxy</string>
+    </array>
+</dict>
+</plist>

@@ -239,6 +239,8 @@ check-generated-native:
     runtime/ios/ci/typecheck-goldens.sh
     scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
     scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel
+    scripts/check-plugin-native.sh system-vpn dev.istmo.plugins.systemvpn system_vpn
+    for plugin in relay dns-settings flow-proxy; do SKIP_KOTLIN=1 scripts/check-plugin-native.sh "$plugin"; done
     plugins/notifications/tests/native/android/check.sh
 
 # ---- Docs -----------------------------------------------------------
