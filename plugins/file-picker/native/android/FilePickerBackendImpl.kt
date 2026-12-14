@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
@@ -16,6 +17,7 @@ import dev.istmo.runtime.BackendException
 import dev.istmo.runtime.HandleReleaser
 import dev.istmo.runtime.IstmoRuntime
 import dev.istmo.runtime.NativeHandleId
+import java.io.FileNotFoundException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -84,6 +86,20 @@ import kotlinx.coroutines.withContext
  * `restore_folder` reopens the folder from its document URI after a
  * restart. `forget_folder` puts the tree back in the log (released with
  * its last live handle) or releases it right away when none is live.
+ *
+ * # Changing folders
+ *
+ * A tree is `content://`, so Rust's `std::fs` cannot touch it: create,
+ * rename, move, copy and delete go through `DocumentsContract` here,
+ * after checking the document's `FLAG_SUPPORTS_*` /
+ * `FLAG_DIR_SUPPORTS_CREATE` so a provider that cannot do it fails with
+ * `UnsupportedOperation` up front. Providers pick a free name on
+ * collisions themselves; the name reported back is read from the result.
+ * Results are addressed through the *target* folder's tree, whose grant
+ * covers them, and a renamed or moved item's handle is pointed at its
+ * new document. Moving needs the item's parent document, so only items
+ * listed from or created in a folder can move; copy and move stay within
+ * one provider and need API 24.
  */
 class FilePickerBackendImpl(
     private val activity: ComponentActivity,
@@ -215,7 +231,7 @@ class FilePickerBackendImpl(
                 displayName = child.name,
                 mimeType = child.mimeType,
                 size = child.size?.toULong(),
-                handle = allocHandle(Held.File(uri, grant = held.tree)),
+                handle = allocHandle(Held.File(uri, grant = held.tree, parent = held.document)),
             )
         }
     }
@@ -225,7 +241,10 @@ class FilePickerBackendImpl(
         return children(held).filter { it.isFolder }.map { child ->
             retain(held.tree, 0)
             val document = DocumentsContract.buildDocumentUriUsingTree(held.tree, child.documentId)
-            PickedFolder(displayName = child.name, handle = allocHandle(Held.Folder(held.tree, document)))
+            PickedFolder(
+                displayName = child.name,
+                handle = allocHandle(Held.Folder(held.tree, document, parent = held.document)),
+            )
         }
     }
 
@@ -271,6 +290,119 @@ class FilePickerBackendImpl(
                     // Already dropped by the system.
                 }
             }
+        }
+    }
+
+    override suspend fun create_file(folder: NativeHandleId, name: String, mime_type: String?): PickedFile {
+        val held = heldFolder(folder)
+        checkName(name)
+        val (uri, described) = withContext(Dispatchers.IO) {
+            requireFlags(held.document, DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE, "creating entries")
+            val uri = provider("create $name in ${held.document}") {
+                DocumentsContract.createDocument(resolver, held.document, mime_type ?: DEFAULT_MIME, name)
+            }
+            uri to describe(uri)
+        }
+        val (displayName, size, mime) = described
+        retain(held.tree, 0)
+        val handle = allocHandle(Held.File(uri, grant = held.tree, parent = held.document))
+        return PickedFile(displayName = displayName, mimeType = mime, size = size?.toULong(), handle = handle)
+    }
+
+    override suspend fun create_folder(parent: NativeHandleId, name: String): PickedFolder {
+        val held = heldFolder(parent)
+        checkName(name)
+        val (document, displayName) = withContext(Dispatchers.IO) {
+            requireFlags(held.document, DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE, "creating entries")
+            val document = provider("create folder $name in ${held.document}") {
+                DocumentsContract.createDocument(
+                    resolver,
+                    held.document,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    name,
+                )
+            }
+            document to folderName(document)
+        }
+        retain(held.tree, 0)
+        return PickedFolder(
+            displayName = displayName,
+            handle = allocHandle(Held.Folder(held.tree, document, parent = held.document)),
+        )
+    }
+
+    override suspend fun rename(item: NativeHandleId, name: String): String {
+        val held = heldAny(item)
+        checkName(name)
+        val (document, displayName) = withContext(Dispatchers.IO) {
+            requireFlags(held.document, DocumentsContract.Document.FLAG_SUPPORTS_RENAME, "renaming")
+            // The provider may give the document a new id: the old URI is
+            // then gone and only the returned one names it.
+            val document = provider("rename ${held.document}") {
+                DocumentsContract.renameDocument(resolver, held.document, name)
+            }
+            document to folderName(document)
+        }
+        rebind(item, held, held.at(document, held.grant, held.parent))
+        return displayName
+    }
+
+    override suspend fun move_to(item: NativeHandleId, folder: NativeHandleId): String {
+        val held = heldAny(item)
+        val target = heldFolder(folder)
+        val parent = held.parent ?: throw BackendException(
+            FilePickerError.UnsupportedOperation(
+                "${held.document} has no known parent: only entries listed from or created in a folder can move",
+            ),
+        )
+        requireTransfer(held, target, "move")
+        val (document, displayName) = withContext(Dispatchers.IO) {
+            requireFlags(held.document, DocumentsContract.Document.FLAG_SUPPORTS_MOVE, "moving")
+            val moved = provider("move ${held.document} to ${target.document}") {
+                DocumentsContract.moveDocument(resolver, held.document, parent, target.document)
+            }
+            val document = inTree(target, moved)
+            document to folderName(document)
+        }
+        rebind(item, held, held.at(document, target.tree, target.document))
+        return displayName
+    }
+
+    override suspend fun copy_file(file: NativeHandleId, folder: NativeHandleId): PickedFile {
+        val held = heldFile(file)
+        val target = heldFolder(folder)
+        val (uri, described) = withContext(Dispatchers.IO) {
+            val uri = copyInto(held, target)
+            uri to describe(uri)
+        }
+        val (displayName, size, mime) = described
+        retain(target.tree, 0)
+        val handle = allocHandle(Held.File(uri, grant = target.tree, parent = target.document))
+        return PickedFile(displayName = displayName, mimeType = mime, size = size?.toULong(), handle = handle)
+    }
+
+    override suspend fun copy_folder(source: NativeHandleId, folder: NativeHandleId): PickedFolder {
+        val held = heldFolder(source)
+        val target = heldFolder(folder)
+        val (document, displayName) = withContext(Dispatchers.IO) {
+            val document = copyInto(held, target)
+            document to folderName(document)
+        }
+        retain(target.tree, 0)
+        return PickedFolder(
+            displayName = displayName,
+            handle = allocHandle(Held.Folder(target.tree, document, parent = target.document)),
+        )
+    }
+
+    override suspend fun delete(item: NativeHandleId) {
+        val held = heldAny(item)
+        withContext(Dispatchers.IO) {
+            requireFlags(held.document, DocumentsContract.Document.FLAG_SUPPORTS_DELETE, "deleting")
+            val deleted = provider("delete ${held.document}") {
+                DocumentsContract.deleteDocument(resolver, held.document)
+            }
+            if (!deleted) throw BackendException(FilePickerError.Io("provider did not delete ${held.document}"))
         }
     }
 
@@ -387,6 +519,102 @@ class FilePickerBackendImpl(
             null -> throw BackendException(FilePickerError.NotFound("handle $id"))
         }
 
+    private fun heldAny(id: NativeHandleId): Held =
+        files[id] ?: throw BackendException(FilePickerError.NotFound("handle $id"))
+
+    /**
+     * Point handle `id` from `old` to `new`, moving its count to `new`'s
+     * grant. A handle released meanwhile stays released: `replace` only
+     * succeeds while `old` is still the live entry.
+     */
+    private fun rebind(id: NativeHandleId, old: Held, new: Held) {
+        synchronized(uriRefs) {
+            if (!files.replace(id, old, new) || old.grant == new.grant) return
+            uriRefs[new.grant] = (uriRefs[new.grant] ?: 0) + 1
+            val left = (uriRefs[old.grant] ?: 1) - 1
+            if (left <= 0) {
+                uriRefs.remove(old.grant)
+                releaseGrant(old.grant)
+            } else {
+                uriRefs[old.grant] = left
+            }
+        }
+    }
+
+    /** `name` must be one path component, the rule every backend applies. */
+    private fun checkName(name: String) {
+        if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\u0000')) {
+            throw BackendException(FilePickerError.InvalidName(name))
+        }
+    }
+
+    /**
+     * Fail with `UnsupportedOperation` unless `document` advertises every
+     * bit of `flags` in `COLUMN_FLAGS`.
+     */
+    private fun requireFlags(document: Uri, flags: Int, what: String) {
+        val cursor = queryDocument(document, arrayOf(DocumentsContract.Document.COLUMN_FLAGS))
+            ?: throw BackendException(FilePickerError.Io("query returned null for $document"))
+        val advertised = cursor.use {
+            if (!it.moveToFirst()) throw BackendException(FilePickerError.NotFound("$document"))
+            if (it.isNull(0)) 0 else it.getInt(0)
+        }
+        if ((advertised and flags) != flags) {
+            throw BackendException(FilePickerError.UnsupportedOperation("$document does not support $what"))
+        }
+    }
+
+    /** Copy and move: API 24+, one provider, never a folder into itself. */
+    private fun requireTransfer(source: Held, target: Held.Folder, what: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            throw BackendException(FilePickerError.UnsupportedOperation("$what needs Android 7.0 (API 24)"))
+        }
+        if (source.document.authority != target.document.authority) {
+            throw BackendException(
+                FilePickerError.UnsupportedOperation("$what only works within one document provider"),
+            )
+        }
+    }
+
+    private fun copyInto(source: Held, target: Held.Folder): Uri {
+        requireTransfer(source, target, "copy")
+        requireFlags(source.document, DocumentsContract.Document.FLAG_SUPPORTS_COPY, "copying")
+        val copied = provider("copy ${source.document} to ${target.document}") {
+            DocumentsContract.copyDocument(resolver, source.document, target.document)
+        }
+        return inTree(target, copied)
+    }
+
+    /**
+     * `document` addressed through `folder`'s tree: the framework builds
+     * a copy / move result on the *source* URI's tree, whose grant may not
+     * cover the target.
+     */
+    private fun inTree(folder: Held.Folder, document: Uri): Uri =
+        DocumentsContract.buildDocumentUriUsingTree(folder.tree, DocumentsContract.getDocumentId(document))
+
+    /**
+     * Run a `DocumentsContract` call with the provider's refusals typed.
+     * Apps targeting API 26+ get the provider's runtime exceptions
+     * rethrown; other failures come back as `null`.
+     */
+    private fun <T : Any> provider(what: String, call: () -> T?): T {
+        val result = try {
+            call()
+        } catch (e: SecurityException) {
+            throw BackendException(FilePickerError.PermissionDenied("$what: ${e.message}"))
+        } catch (e: FileNotFoundException) {
+            throw BackendException(FilePickerError.NotFound("$what: ${e.message}"))
+        } catch (e: UnsupportedOperationException) {
+            throw BackendException(FilePickerError.UnsupportedOperation("$what: ${e.message}"))
+        } catch (e: IllegalArgumentException) {
+            throw BackendException(FilePickerError.NotFound("$what: ${e.message}"))
+        } catch (e: IllegalStateException) {
+            throw BackendException(FilePickerError.Backend("$what: ${e.message}"))
+        }
+        return result ?: throw BackendException(FilePickerError.Io("$what: the provider refused"))
+    }
+
     /** Tree and folder document a bookmark names (the document URI, UTF-8). */
     private fun bookmarkedTree(bookmark: FolderBookmark): Pair<Uri, Uri> {
         val document = Uri.parse(String(bookmark.bytes, Charsets.UTF_8))
@@ -442,7 +670,7 @@ class FilePickerBackendImpl(
         out.sortedBy { it.name }
     }
 
-    /** Display name of a folder document; `NotFound` when it is gone. */
+    /** Display name of a document (folder or not); `NotFound` when it is gone. */
     private fun folderName(document: Uri): String {
         val cursor = queryDocument(document, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME))
         cursor?.use {
@@ -550,6 +778,7 @@ class FilePickerBackendImpl(
     companion object {
         private const val PLUGIN_ID = "istmo.file_picker"
         private const val GRANT_PREFS = "dev.istmo.plugins.filepicker.grants"
+        private const val DEFAULT_MIME = "application/octet-stream"
 
         // Handle state is per process, not per backend: the backend is
         // rebuilt with every host activity, while the handles it handed
@@ -573,12 +802,31 @@ class FilePickerBackendImpl(
         /** URI whose persisted grant this handle keeps alive (`uriRefs`). */
         abstract val grant: Uri
 
-        /** A document: picked, saved, or listed from a tree. */
-        class File(val uri: Uri, override val grant: Uri) : Held()
+        /** The document itself. */
+        abstract val document: Uri
+
+        /**
+         * Folder document this one sits in, when known (listed or created
+         * in a folder): `moveDocument` needs it.
+         */
+        abstract val parent: Uri?
+
+        /** The same kind of entry, now `document` under `grant`. */
+        abstract fun at(document: Uri, grant: Uri, parent: Uri?): Held
+
+        /** A document: picked, saved, or listed from / created in a tree. */
+        class File(val uri: Uri, override val grant: Uri, override val parent: Uri? = null) : Held() {
+            override val document: Uri get() = uri
+
+            override fun at(document: Uri, grant: Uri, parent: Uri?): Held = File(document, grant, parent)
+        }
 
         /** A folder `document` inside the picked `tree`. */
-        class Folder(val tree: Uri, val document: Uri) : Held() {
+        class Folder(val tree: Uri, override val document: Uri, override val parent: Uri? = null) : Held() {
             override val grant: Uri get() = tree
+
+            // A folder's grant is always its tree's.
+            override fun at(document: Uri, grant: Uri, parent: Uri?): Held = Folder(grant, document, parent)
         }
     }
 }
