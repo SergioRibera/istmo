@@ -1,18 +1,70 @@
-//! Long-running background service control channel.
+//! Long-running background services: defined with
+//! [`#[istmo::service]`](../../../istmo_macros/attr.service.html),
+//! controlled through one contract, `istmo.service_control`
+//! ([`ServiceControl`]).
 //!
-//! The runtime exposes a [`ServiceControl`] client that platform code
-//! can use to start, stop and re-enter a
-//! [`#[istmo::service]`](../../../istmo_macros/attr.service.html)
-//! adapter. The service impl receives a [`ServiceContext`] with a
-//! [`StopNotifier`] and helper [`WakeLock`] handles.
+//! - **From inside**, the service's `on_start` gets a [`ServiceContext`]:
+//!   its stop signal, foreground notification, wake locks, `stop_self`
+//!   and, on desktop, readiness and the systemd watchdog.
+//! - **From outside** (an app watching its own daemon), a
+//!   [`ServiceControlClient`] asks for a service's
+//!   [`status`](ServiceControl::status) and
+//!   [`start`](ServiceControl::start)s or [`stop`](ServiceControl::stop)s
+//!   it by name.
+//!
+//! | Platform | By-name calls | Self-oriented calls |
+//! |---|---|---|
+//! | Linux, macOS, Windows | systemd, launchd, the SCM (`DesktopServiceControl`, registered on every runtime) | the service a `ServiceHost` runs in this process |
+//! | Android | the app's own `#[istmo::service]` classes (Kotlin backend) | the running Android `Service` |
+//! | iOS, web | [`ServiceControlError::Unsupported`] ([`UnavailableServiceControl`]) | [`ServiceControlError::Platform`] |
+//!
+//! On desktop, `ServiceHost` runs a service as the process of a system
+//! service: under systemd, launchd or the Windows Service Control
+//! Manager, or in the foreground of a terminal.
 
+use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use flume::{Receiver, Sender, bounded};
 use istmo_core::{CancelToken, IstmoError, Runtime, codec};
 use istmo_macros::{message, plugin};
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod desktop;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod host;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+mod no_host;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use desktop::DesktopServiceControl;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use host::HostLink;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use host::{Readiness, ServiceHost, ServiceHostError};
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+use no_host::HostLink;
+
+/// Key of the desktop host's link in the runtime's typed slots.
+const HOST_LINK_KEY: &str = "istmo.service_host";
+
+/// What runs the process of a service hosted on desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ServiceManager {
+    /// systemd, with a notification socket (`NOTIFY_SOCKET`).
+    Systemd,
+    /// launchd, running the job of the host's name (`XPC_SERVICE_NAME`).
+    Launchd,
+    /// The Windows Service Control Manager.
+    WindowsScm,
+    /// A terminal or anything else; `SIGTERM` / `SIGINT` (Ctrl+C on
+    /// Windows) stop it.
+    Foreground,
+}
 
 /// Wire identifier for the service-control plugin.
 pub const SERVICE_CONTROL_PLUGIN_ID: &str = "istmo.service_control";
@@ -60,16 +112,67 @@ impl From<u64> for WakelockToken {
     }
 }
 
+/// Where a service is in its life cycle.
+#[message(wincode = "::wincode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServiceState {
+    /// No service of this name.
+    NotInstalled,
+    /// Installed and not running.
+    Stopped,
+    /// Starting (systemd `activating`, Windows `START_PENDING`).
+    Starting,
+    /// Running (for systemd `Type=notify`, also ready).
+    Running,
+    /// Stopping (systemd `deactivating`, Windows `STOP_PENDING`).
+    Stopping,
+    /// Not running after a failure: a crash, a non-zero exit or a failed
+    /// start.
+    Failed,
+}
+
+/// The state of a service and its main process.
+#[message(wincode = "::wincode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ServiceStatus {
+    /// Life-cycle state.
+    pub state: ServiceState,
+    /// Main process id while it runs.
+    pub pid: Option<u32>,
+}
+
+impl ServiceStatus {
+    /// No service of that name.
+    pub const NOT_INSTALLED: Self = Self {
+        state: ServiceState::NotInstalled,
+        pid: None,
+    };
+}
+
 /// Failure reported by the platform's service-control host.
 #[message(wincode = "::wincode")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceControlError {
-    /// No service is registered under this id.
+    /// No running service is registered under this id (self-oriented
+    /// calls).
     UnknownService(String),
     /// The platform refused the wake lock.
     WakelockDenied(String),
     /// Any other platform failure.
     Platform(String),
+    /// Not a service name: 1 to 256 ASCII letters, digits, `.`, `-`, `_`
+    /// and `@`, starting with a letter or digit.
+    InvalidName(String),
+    /// No service of this name: not installed on desktop, not one of the
+    /// app's `#[istmo::service]`s on Android.
+    NotInstalled(String),
+    /// The system's policy does not let this process do it (polkit,
+    /// launchd's system domain, the service's security descriptor); an
+    /// elevated process may.
+    AccessDenied,
+    /// This platform cannot control services by name (iOS, the web, or a
+    /// Linux without systemd as PID 1).
+    Unsupported,
 }
 
 impl core::fmt::Display for ServiceControlError {
@@ -78,14 +181,22 @@ impl core::fmt::Display for ServiceControlError {
             Self::UnknownService(id) => write!(f, "unknown service `{id}`"),
             Self::WakelockDenied(msg) => write!(f, "wakelock denied: {msg}"),
             Self::Platform(msg) => write!(f, "service control platform error: {msg}"),
+            Self::InvalidName(name) => write!(f, "invalid service name `{name}`"),
+            Self::NotInstalled(name) => write!(f, "service `{name}` is not installed"),
+            Self::AccessDenied => f.write_str("not allowed to control the service"),
+            Self::Unsupported => f.write_str("services cannot be controlled by name here"),
         }
     }
 }
 
 impl std::error::Error for ServiceControlError {}
 
-/// Platform side of a running service: foreground notification, wake
-/// locks and self-stop.
+/// Platform side of services, from inside and from outside.
+///
+/// A running service calls the self-oriented methods with its service id
+/// (foreground notification, wake locks, self-stop); anyone calls
+/// [`status`](Self::status), [`start`](Self::start) and
+/// [`stop`](Self::stop) with a service name.
 #[plugin(name = "istmo.service_control", crate = "::istmo_core")]
 pub trait ServiceControl {
     /// Promote `service_id` to a foreground service showing `spec`.
@@ -125,11 +236,29 @@ pub trait ServiceControl {
 
     /// Stop the platform service hosting `service_id`.
     async fn stop_self(&self, service_id: String) -> Result<(), ServiceControlError>;
+
+    /// The state of service `name`; [`ServiceState::NotInstalled`] when
+    /// there is none. Needs no privileges. `name` is the systemd unit,
+    /// launchd label or Windows service name on desktop, the
+    /// `#[istmo::service]` plugin id on Android.
+    #[istmo_macros::blocking]
+    async fn status(&self, name: String) -> Result<ServiceStatus, ServiceControlError>;
+
+    /// Ask the platform to start service `name`. systemd waits until it
+    /// is up; launchd, Windows and Android return once the start was
+    /// requested.
+    #[istmo_macros::blocking]
+    async fn start(&self, name: String) -> Result<(), ServiceControlError>;
+
+    /// Ask the platform to stop service `name`. A desktop service stays
+    /// installed and starts again at the next boot when it is enabled.
+    #[istmo_macros::blocking]
+    async fn stop(&self, name: String) -> Result<(), ServiceControlError>;
 }
 
-/// Host for platforms without foreground services (desktop, web):
-/// every call fails with [`ServiceControlError::Platform`] naming the
-/// missing backend.
+/// Host for platforms without services (iOS, web): the by-name calls fail
+/// with [`ServiceControlError::Unsupported`], the self-oriented ones with
+/// [`ServiceControlError::Platform`] naming the missing backend.
 ///
 /// ```rust,ignore
 /// runtime.register_host(ServiceControlHost::new(UnavailableServiceControl));
@@ -189,6 +318,18 @@ impl ServiceControl for UnavailableServiceControl {
     async fn stop_self(&self, _service_id: String) -> Result<(), ServiceControlError> {
         Err(Self::error())
     }
+
+    async fn status(&self, _name: String) -> Result<ServiceStatus, ServiceControlError> {
+        Err(ServiceControlError::Unsupported)
+    }
+
+    async fn start(&self, _name: String) -> Result<(), ServiceControlError> {
+        Err(ServiceControlError::Unsupported)
+    }
+
+    async fn stop(&self, _name: String) -> Result<(), ServiceControlError> {
+        Err(ServiceControlError::Unsupported)
+    }
 }
 
 /// Sending half of a service's stop signal.
@@ -222,6 +363,8 @@ pub struct ServiceContext {
     stop_rx: Receiver<()>,
     stopped_flag: AtomicBool,
     cancel: CancelToken,
+    /// The desktop host running this service, `None` elsewhere.
+    host: Option<Arc<HostLink>>,
 }
 
 impl ServiceContext {
@@ -243,12 +386,72 @@ impl ServiceContext {
         runtime.declare_plugin(SERVICE_CONTROL_PLUGIN_ID);
         let control = ServiceControlClient::from_runtime(&runtime)
             .expect("invariant: the plugin was declared just above");
+        let host = runtime
+            .typed_host::<HostLink>(HOST_LINK_KEY)
+            .filter(|host| host.service_id() == service_id);
         Self {
             control,
             service_id,
             stop_rx,
             stopped_flag: AtomicBool::new(false),
             cancel,
+            host,
+        }
+    }
+
+    /// What runs this process, when a desktop `ServiceHost` runs the
+    /// service; `None` on mobile.
+    #[must_use]
+    pub fn manager(&self) -> Option<ServiceManager> {
+        self.host.as_ref().map(|host| host.manager())
+    }
+
+    /// Tell the service manager the service is up: systemd `READY=1`
+    /// (what `Type=notify` waits for), Windows `SERVICE_RUNNING` (stop and
+    /// shutdown controls are accepted from then on). Only needed with
+    /// `Readiness::Explicit`; later calls do nothing. Nothing under
+    /// launchd, in the foreground or on mobile.
+    ///
+    /// # Errors
+    ///
+    /// The service manager could not be told.
+    pub fn ready(&self) -> io::Result<()> {
+        self.host.as_ref().map_or(Ok(()), |host| host.ready())
+    }
+
+    /// One status line for `systemctl status` (`STATUS=`). Nothing
+    /// elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// systemd could not be told.
+    pub fn set_status(&self, text: &str) -> io::Result<()> {
+        self.host.as_ref().map_or(Ok(()), |host| host.status(text))
+    }
+
+    /// How often systemd expects [`watchdog`](Self::watchdog)
+    /// (`WatchdogSec=`), `None` without a watchdog. Ping at half of it.
+    #[must_use]
+    pub fn watchdog_interval(&self) -> Option<Duration> {
+        self.host.as_ref().and_then(|host| host.watchdog_interval())
+    }
+
+    /// Tell systemd the service is alive (`WATCHDOG=1`). Call it from the
+    /// loop whose progress proves the service works, not from a timer.
+    ///
+    /// # Errors
+    ///
+    /// systemd could not be told.
+    pub fn watchdog(&self) -> io::Result<()> {
+        self.host.as_ref().map_or(Ok(()), |host| host.watchdog())
+    }
+
+    /// Where `#[istmo::service]` adapters report how `on_start` ended.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __exit_reporter(&self) -> ServiceExit {
+        ServiceExit {
+            host: self.host.clone(),
         }
     }
 
@@ -361,6 +564,22 @@ impl ServiceContext {
             return true;
         }
         false
+    }
+}
+
+/// How `on_start` ended, for the desktop host waiting on it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ServiceExit {
+    host: Option<Arc<HostLink>>,
+}
+
+impl ServiceExit {
+    /// `on_start` returned `outcome` (the error's debug text on failure).
+    pub fn finished(self, outcome: Result<(), String>) {
+        if let Some(host) = self.host {
+            host.finished(outcome);
+        }
     }
 }
 

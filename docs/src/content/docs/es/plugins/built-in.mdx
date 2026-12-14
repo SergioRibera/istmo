@@ -36,7 +36,7 @@ Tienen dos formas:
 | `AdMobClient` | `istmo.admob` | llamadas (con estado) | backend nativo de la app |
 | `ActivityResultsClient` | `istmo.activity_results` | llamadas | backend nativo de la app |
 | `TaskSchedulerClient` | `istmo.task_scheduler` | llamadas | backend nativo de la app |
-| `ServiceControlClient` | `istmo.service_control` | llamadas | lo usa [`#[istmo::service]`](/istmo/es/writing-plugins/services-workers/) |
+| `ServiceControlClient` | `istmo.service_control` | llamadas | `DesktopServiceControl` en todo runtime de escritorio (por nombre, más el servicio propio del `ServiceHost`); backend nativo de la app en Android |
 
 ## Declara lo que usas
 
@@ -346,7 +346,7 @@ de esperar a un lado nativo que no existe:
 | `AdMobHost::new(UnavailableAdMob)` | `AdError::Internal` |
 | `ActivityResultsHost::new(UnavailableActivityResults)` | `ActivityLaunchError::NoActivityFound` |
 | `TaskSchedulerHost::new(UnavailableTaskScheduler)` | `TaskSchedulerError::Platform` |
-| `ServiceControlHost::new(UnavailableServiceControl)` | `ServiceControlError::Platform` |
+| `ServiceControlHost::new(UnavailableServiceControl)` | `ServiceControlError::Unsupported` (por nombre), `ServiceControlError::Platform` (sobre sí mismo) |
 | `LiveActivityHost::new(UnavailableLiveActivity)` (`istmo-live-activity`) | `ActivityError::NotSupported`; nunca habilitado, nada que restaurar |
 
 ```rust
@@ -463,9 +463,26 @@ let handle = TaskSchedulerClient::acquire()?
 
 ### Control de servicios
 
-`ServiceControlClient` (`start_foreground`, `update_notification`,
-`stop_foreground`, `acquire_wakelock`, `release_wakelock`, `stop_self`)
-es lo que llama `ServiceContext` bajo `#[istmo::service]`; usa
-`ctx.set_foreground(spec)`, `ctx.acquire_wakelock(tag)` y compañía en
-vez del cliente. Ver
-[Servicios y workers](/istmo/es/writing-plugins/services-workers/).
+`istmo.service_control` es el único contrato para servicios, desde
+dentro y desde fuera:
+
+- **Desde dentro**, un `#[istmo::service]` en marcha llama a los métodos
+  sobre sí mismo (`start_foreground`, `update_notification`,
+  `stop_foreground`, `acquire_wakelock`, `release_wakelock`,
+  `stop_self`) con su propio id de servicio. Usa
+  `ctx.set_foreground(spec)`, `ctx.acquire_wakelock(tag)` y compañía en
+  su `ServiceContext` en vez del cliente.
+- **Desde fuera**, `ServiceControlClient::status(name)` informa el
+  estado de un servicio (`ServiceStatus { state, pid }`,
+  `ServiceState::NotInstalled` si no existe) y `start(name)` /
+  `stop(name)` lo inician o detienen donde la plataforma se lo permite a
+  la app; un rechazo es `ServiceControlError::AccessDenied`.
+
+En escritorio el nombre es la unidad de systemd, la etiqueta de launchd
+o el nombre del servicio de Windows, y no hay que registrar nada: todo
+runtime recibe `DesktopServiceControl`. En Android el nombre es el id de
+plugin de uno de los `#[istmo::service]` de la propia app y responde el
+backend Kotlin de la app; iOS y la web responden
+`ServiceControlError::Unsupported`. Ver
+[Servicios y workers](/istmo/es/writing-plugins/services-workers/) y
+[Despliegue en escritorio](/istmo/es/advanced/desktop-deployment/#estado-y-control-del-servicio-desde-la-app).

@@ -62,8 +62,8 @@
 //! - [`native_deps`] — Gradle / `SwiftPM` dependency aggregation.
 //! - [`ios`] — iOS background mode + entitlements contract.
 //! - [`service`] / [`worker`] — Android service / worker artefacts.
-//! - [`desktop`] — systemd unit, launchd plist, Windows sc.exe and
-//!   XDG `.desktop` generators.
+//! - [`desktop`] — systemd unit (with typed identity and sandboxing),
+//!   launchd plist, Windows sc.exe and XDG `.desktop` generators.
 //! - [`entitlements`] — Apple entitlements plist builder.
 //! - [`apple_plist`] — per-plugin `Info.plist` / entitlements fragments
 //!   merged into the host app.
@@ -130,9 +130,9 @@ pub use crate::contract::{
     StructDef, TypeDef, TypeRef,
 };
 pub use crate::desktop::{
-    DesktopAppContract, DesktopServiceContract, RestartPolicy, ServiceScope, StartType,
-    WindowsServiceArtifacts, generate_desktop_entry, generate_launchd_plist, generate_systemd_unit,
-    generate_windows_service,
+    DesktopAppContract, DesktopServiceContract, RestartPolicy, ServiceContractError, ServiceScope,
+    StartType, WindowsServiceArtifacts, generate_desktop_entry, generate_launchd_plist,
+    generate_systemd_unit, generate_windows_service,
 };
 pub use crate::doc_extract::{
     FieldDoc, PluginTypeDoc, PluginTypeDocKind, VariantDoc, extract_from_file,
@@ -183,7 +183,9 @@ pub use crate::plugin_registry::{
     RegistryEntry, generate_kotlin_plugin_registry, generate_swift_plugin_registry,
 };
 pub use crate::rust::generate_rust_types;
-pub use crate::service::{AndroidServiceArtifacts, ServiceContract, generate_android_service};
+pub use crate::service::{
+    AndroidServiceArtifacts, SERVICE_ID_META_DATA, ServiceContract, generate_android_service,
+};
 pub use crate::swift::{generate_swift, generate_swift_client};
 pub use crate::swift_host::generate_swift_host;
 pub use crate::swift_types::{

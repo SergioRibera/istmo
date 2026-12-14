@@ -75,12 +75,51 @@ Reglas que la macro aplica:
 | `set_foreground(spec)`, `update_notification(spec)`, `stop_foreground(remove)` | Notificación de foreground (`NotificationSpec`). |
 | `acquire_wakelock(tag)` | Un `WakeLock`, liberado con `release().await` o al soltarlo. |
 | `stop_self()` | Pide a la plataforma que detenga el servicio. |
+| `ready()` | Avisa que el servicio está listo (`READY=1` de systemd, `SERVICE_RUNNING` de Windows); no hace nada en móvil. |
+| `set_status(text)` | Una línea de estado para `systemctl status`; no hace nada en otros sistemas. |
+| `watchdog()`, `watchdog_interval()` | `WATCHDOG=1` de systemd y el `WatchdogSec=` que espera. |
+| `manager()` | El gestor de servicios de escritorio que ejecuta el proceso (`ServiceManager`), `None` en móvil. |
 
-Las llamadas a la plataforma pasan por el plugin
-`istmo.service_control` (`ServiceControl` en `istmo::plugins`). El
-runtime no trae backend nativo para él: genera su dispatcher pasando
-`istmo_plugins_schema::service_control()` en
-`AppOpts::extra_contracts` e impleméntalo en Kotlin / Swift.
+### Controlar un servicio: `istmo.service_control`
+
+Un solo contrato, `istmo.service_control` (`ServiceControl` en
+`istmo::plugins`), cubre un servicio por ambos lados:
+
+- **Desde dentro**, los métodos de `ServiceContext` de arriba lo llaman
+  con el id propio del servicio.
+- **Desde fuera**, `ServiceControlClient` pregunta por un servicio por
+  nombre:
+
+```rust
+use istmo::plugins::{ServiceControlClient, ServiceState};
+
+let control = ServiceControlClient::from_runtime(&runtime)?;
+let status = control.status("myapp.sync".into()).await?; // ServiceStatus { state, pid }
+if status.state != ServiceState::Running {
+    control.start("myapp.sync".into()).await?;
+}
+// control.stop("myapp.sync".into()).await?;
+```
+
+| Plataforma | Nombre | Backend |
+|---|---|---|
+| Linux, macOS, Windows | unidad de systemd, etiqueta de launchd, nombre del servicio de Windows | `DesktopServiceControl`, en todo runtime sin registrar nada; dentro de un `ServiceHost` también responde a las llamadas sobre sí mismo ([Despliegue en escritorio](/istmo/es/advanced/desktop-deployment/#ejecutar-como-servicio-servicehost)) |
+| Android | el id de plugin del `#[istmo::service]` (`myapp.sync`); solo los servicios de la propia app | el backend Kotlin de la app: genera su dispatcher pasando `istmo_plugins_schema::service_control()` en `AppOpts::extra_contracts`; `examples/android-multi` trae uno |
+| iOS, web | — | `UnavailableServiceControl`: `ServiceControlError::Unsupported` |
+
+Los errores son `ServiceControlError`: `UnknownService` (una llamada
+sobre sí mismo para un servicio que este proceso no ejecuta),
+`InvalidName`, `NotInstalled`, `AccessDenied` (la política del sistema lo
+rechazó; un proceso elevado puede lograrlo), `Unsupported`,
+`WakelockDenied` y `Platform`.
+
+En Android el backend encuentra la clase de un servicio por el id de
+plugin que lleva su elemento `<service>` generado
+(`<meta-data android:name="dev.istmo.service.id" …/>`,
+`IstmoRuntime.SERVICE_ID_META_DATA`), lo inicia con
+`startForegroundService` (o `startService` sin tipo de primer plano) y lo
+detiene con `stopService`; `status` es `Running` mientras el servicio
+está registrado en `IstmoRuntime` o lo lista `ActivityManager`.
 
 Registra el servicio con `istmo::runtime!`:
 
@@ -134,7 +173,8 @@ handover de manifests y escribe:
   `[app] android_package`); el nombre de la librería es el `[lib] name`
   del crate, o su nombre de paquete con `-` reemplazado por `_`.
 - `android/app/src/main/AndroidManifest.services.xml` — el elemento
-  `<service …/>` de cada servicio declarado.
+  `<service>` de cada servicio declarado, con su id de plugin como
+  meta-data `dev.istmo.service.id`.
 
 Si tu `android/app/src/main/AndroidManifest.xml` contiene los
 marcadores

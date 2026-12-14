@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use istmo_build::{
     Arg, BackgroundKind, ContinuousMode, Contract, DesktopAppContract, DesktopServiceContract,
@@ -990,6 +991,141 @@ fn windows_system_install_script_matches_golden() {
         "desktop_system_daemon_windows_install",
         "ps1",
         &out.install_script,
+    );
+}
+
+/// The acequia coordinator: a hardened system daemon with a dynamic user,
+/// only `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE`, and its state in
+/// `/var/lib`.
+fn coordinator_service() -> DesktopServiceContract {
+    use istmo_build::desktop::{
+        AddressFamily, Capability, DeviceAccess, DeviceAllow, ManagedDirectory, ProcessType,
+        ProtectHome, ProtectSystem, SystemdServiceType, WindowsAccount,
+    };
+
+    let mut c = DesktopServiceContract::new(
+        "acequia-coordinator",
+        "acequia coordinator",
+        "/usr/bin/acequia-coordinator",
+    );
+    "dev.acequia.coordinator".clone_into(&mut c.label);
+    c.scope = ServiceScope::System;
+    c.start_type = StartType::Auto;
+    c.restart = RestartPolicy::OnFailure;
+    c.restart_delay = Some(Duration::from_secs(5));
+    c.args = vec![
+        "--config".to_owned(),
+        "/etc/acequia-coordinator/coordinator.toml".to_owned(),
+    ];
+    c.env = vec![
+        (
+            "XDG_STATE_HOME".to_owned(),
+            "/var/lib/acequia-coordinator".to_owned(),
+        ),
+        (
+            "XDG_CONFIG_HOME".to_owned(),
+            "/etc/acequia-coordinator".to_owned(),
+        ),
+    ];
+    c.after = vec!["network-online.target".to_owned()];
+
+    let systemd = &mut c.systemd;
+    systemd.service_type = SystemdServiceType::Notify;
+    systemd.dynamic_user = true;
+    systemd.wants = vec!["network-online.target".to_owned()];
+    systemd.watchdog = Some(Duration::from_secs(30));
+    systemd.ambient_capabilities = vec![Capability::NetAdmin, Capability::NetBindService];
+    systemd.capability_bounding_set = Some(systemd.ambient_capabilities.clone());
+    systemd.hardening.no_new_privileges = true;
+    systemd.hardening.protect_system = Some(ProtectSystem::Strict);
+    systemd.hardening.protect_home = Some(ProtectHome::Yes);
+    systemd.hardening.private_tmp = true;
+    systemd.device_allow = vec![DeviceAllow::new("/dev/net/tun", DeviceAccess::READ_WRITE)];
+    systemd.restrict_address_families = vec![
+        AddressFamily::Inet,
+        AddressFamily::Inet6,
+        AddressFamily::Netlink,
+        AddressFamily::Unix,
+    ];
+    systemd.system_call_filter = vec!["@system-service".to_owned()];
+    systemd.directories.state = ManagedDirectory::new("acequia-coordinator", Some(0o700));
+    systemd.directories.configuration = ManagedDirectory::new("acequia-coordinator", None);
+    systemd.directories.logs = ManagedDirectory::new("acequia-coordinator", None);
+
+    c.launchd.process_type = Some(ProcessType::Interactive);
+    c.launchd.stderr_path = Some("/var/log/acequia-coordinator.log".to_owned());
+
+    c.windows.account = Some(WindowsAccount::LocalSystem);
+    c.windows.failure_actions_on_non_crash = true;
+    c.windows_dependencies = vec!["Tcpip".to_owned()];
+    c
+}
+
+/// The services file of an app shipping the coordinator and the indexer:
+/// the format nix-bundle-app imports.
+#[test]
+fn desktop_services_json_matches_golden() {
+    let services = istmo_build::desktop::DesktopServices::from(vec![
+        coordinator_service(),
+        system_daemon_service(),
+    ]);
+    assert_matches(
+        "desktop_services",
+        "json",
+        &services.to_json().expect("valid services"),
+    );
+}
+
+#[test]
+fn emit_writes_the_desktop_services_file() {
+    let root = std::env::temp_dir().join(format!("istmo-desktop-services-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    istmo_build::emit_app_with(istmo_build::AppOpts {
+        root: Some(root.clone()),
+        android: Some(false),
+        ios: Some(false),
+        desktop_services: vec![coordinator_service(), system_daemon_service()],
+        ..istmo_build::AppOpts::default()
+    });
+    let written = fs::read_to_string(root.join(istmo_build::desktop::DESKTOP_SERVICES_FILE))
+        .expect("services file");
+    assert_eq!(
+        written,
+        fs::read_to_string(golden_dir().join("desktop_services.json.expected")).unwrap()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn coordinator_contract_is_valid() {
+    assert_eq!(coordinator_service().validate(), Ok(()));
+}
+
+#[test]
+fn systemd_coordinator_unit_matches_golden() {
+    assert_matches(
+        "desktop_coordinator_systemd",
+        "service",
+        &generate_systemd_unit(&coordinator_service()),
+    );
+}
+
+#[test]
+fn launchd_coordinator_plist_matches_golden() {
+    assert_matches(
+        "desktop_coordinator_launchd",
+        "plist",
+        &generate_launchd_plist(&coordinator_service()),
+    );
+}
+
+#[test]
+fn windows_coordinator_install_script_matches_golden() {
+    assert_matches(
+        "desktop_coordinator_windows_install",
+        "ps1",
+        &generate_windows_service(&coordinator_service()).install_script,
     );
 }
 

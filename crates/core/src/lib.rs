@@ -104,4 +104,5 @@ pub mod __private {
     pub use crate::runtime::encode_hosted_stream;
     pub use crate::runtime::typed_call_cancellable;
     pub use crate::runtime::typed_catch_unwind;
+    pub use crate::runtime::{DefaultHostsInstaller, register_default_hosts};
 }

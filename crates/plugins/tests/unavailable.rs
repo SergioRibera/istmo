@@ -86,3 +86,21 @@ fn service_control_reports_the_missing_platform() {
         ServiceControlError::Platform(_)
     ));
 }
+
+#[test]
+fn service_control_by_name_is_unsupported() {
+    let rt = Runtime::mock()
+        .host(ServiceControlHost::new(UnavailableServiceControl))
+        .runtime;
+    let client = ServiceControlClient::from_runtime(&rt).expect("declared");
+    for result in [
+        pollster::block_on(client.status("acequia-service".to_owned())).map(drop),
+        pollster::block_on(client.start("acequia-service".to_owned())),
+        pollster::block_on(client.stop("acequia-service".to_owned())),
+    ] {
+        assert_eq!(
+            domain::<ServiceControlError>(result.unwrap_err()),
+            ServiceControlError::Unsupported
+        );
+    }
+}

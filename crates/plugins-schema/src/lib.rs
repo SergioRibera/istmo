@@ -122,6 +122,20 @@ pub fn permissions() -> Contract {
     }
 }
 
+/// A `service_control` method taking a service `name`.
+fn by_name(method: &str, returns: TypeRef) -> Method {
+    Method {
+        name: method.to_owned(),
+        kind: MethodKind::Unary,
+        args: vec![Arg {
+            name: "name".to_owned(),
+            ty: TypeRef::String,
+        }],
+        returns,
+        error: Some(named("ServiceControlError")),
+    }
+}
+
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn service_control() -> Contract {
@@ -219,6 +233,9 @@ pub fn service_control() -> Contract {
                 returns: TypeRef::Unit,
                 error: Some(named("ServiceControlError")),
             },
+            by_name("status", named("ServiceStatus")),
+            by_name("start", TypeRef::Unit),
+            by_name("stop", TypeRef::Unit),
         ],
         init: None,
         shared: Vec::new(),
@@ -237,11 +254,33 @@ pub fn service_control() -> Contract {
             ),
             struct_of("WakelockToken", vec![field("token", TypeRef::U64)]),
             enum_of(
+                "ServiceState",
+                vec![
+                    unit_variant("NotInstalled"),
+                    unit_variant("Stopped"),
+                    unit_variant("Starting"),
+                    unit_variant("Running"),
+                    unit_variant("Stopping"),
+                    unit_variant("Failed"),
+                ],
+            ),
+            struct_of(
+                "ServiceStatus",
+                vec![
+                    field("state", named("ServiceState")),
+                    field("pid", opt(TypeRef::U32)),
+                ],
+            ),
+            enum_of(
                 "ServiceControlError",
                 vec![
                     payload_variant("UnknownService", TypeRef::String),
                     payload_variant("WakelockDenied", TypeRef::String),
                     payload_variant("Platform", TypeRef::String),
+                    payload_variant("InvalidName", TypeRef::String),
+                    payload_variant("NotInstalled", TypeRef::String),
+                    unit_variant("AccessDenied"),
+                    unit_variant("Unsupported"),
                 ],
             ),
         ],

@@ -87,15 +87,38 @@ fn app_control_contract() -> Contract {
     }
 }
 
+/// `body` under `package`, importing the runtime types it names (an
+/// unused import is a Kotlin warning).
 fn with_package_and_imports(package: &str, body: &str) -> String {
-    let imports = "\
-import dev.istmo.runtime.BackendException\n\
-import dev.istmo.runtime.Bincode\n\
-import dev.istmo.runtime.HandleReleaser\n\
-import dev.istmo.runtime.IstmoRuntime\n\
-import dev.istmo.runtime.PluginException\n\
-import dev.istmo.runtime.PluginHandler\n\
-import dev.istmo.runtime.PluginResult\n";
+    const RUNTIME_SYMBOLS: [&str; 11] = [
+        "BackendException",
+        "Bincode",
+        "HandleReleaser",
+        "IstmoBytesOut",
+        "IstmoFrameSender",
+        "IstmoGeneratedApi",
+        "IstmoRuntime",
+        "NativeHandleId",
+        "PluginException",
+        "PluginHandler",
+        "PluginResult",
+    ];
+    let code: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    let names = |symbol: &str| {
+        code.iter().any(|line| {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word == symbol)
+        })
+    };
+    let mut imports = String::new();
+    for symbol in RUNTIME_SYMBOLS.iter().filter(|symbol| names(symbol)) {
+        imports.push_str("import dev.istmo.runtime.");
+        imports.push_str(symbol);
+        imports.push('\n');
+    }
     format!("package {package}\n\n{imports}\n{body}")
 }
 

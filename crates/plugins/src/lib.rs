@@ -18,7 +18,10 @@
 //!   `ActivityResultLauncher` equivalent.
 //! - [`admob`] — Google `AdMob` banner / interstitial / rewarded ads, plus
 //!   the [`BannerSlot`] driver.
-//! - [`service`] — long-running background service control channel.
+//! - [`service`] — `istmo.service_control`: a running service's calls on
+//!   itself, and status / start / stop of a service by name; on desktop
+//!   `ServiceHost`, which runs a service under systemd, launchd or the
+//!   Windows Service Control Manager.
 //! - [`worker`] — one-shot scheduled task hooks.
 //! - [`task_scheduler`] — enqueue and cancel platform-scheduled tasks.
 //!
@@ -166,10 +169,13 @@ pub use crate::safe_area::SafeAreaPublisher;
 pub use crate::safe_area::{
     EdgeInsets, SAFE_AREA_CHANNEL, SAFE_AREA_PLUGIN_ID, SafeArea, SafeAreaInsets, SafeAreaStream,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use crate::service::{DesktopServiceControl, Readiness, ServiceHost, ServiceHostError};
 pub use crate::service::{
     NotificationSpec, SERVICE_CONTROL_PLUGIN_ID, ServiceContext, ServiceControl,
-    ServiceControlClient, ServiceControlError, ServiceControlHost, StopNotifier,
-    UnavailableServiceControl, WakeLock, WakelockToken, stop_channel,
+    ServiceControlClient, ServiceControlError, ServiceControlHost, ServiceExit, ServiceManager,
+    ServiceState, ServiceStatus, StopNotifier, UnavailableServiceControl, WakeLock, WakelockToken,
+    stop_channel,
 };
 pub use crate::storage_info::{
     ExternalMedium, ExternalStorage, STORAGE_INFO_CHANNEL, STORAGE_INFO_PLUGIN_ID, StorageInfo,

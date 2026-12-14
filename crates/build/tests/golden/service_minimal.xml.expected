@@ -2,4 +2,6 @@
 <!-- service plugin id: myapp.sync -->
 <service
     android:name="com.example.myapp.sync.SyncService"
-    android:exported="false" />
+    android:exported="false">
+    <meta-data android:name="dev.istmo.service.id" android:value="myapp.sync" />
+</service>

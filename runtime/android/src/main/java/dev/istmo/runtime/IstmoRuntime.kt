@@ -21,6 +21,14 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 
 object IstmoRuntime {
 
+    /**
+     * `<meta-data>` name under which every generated `#[istmo::service]`
+     * `<service>` element carries its plugin id, so an
+     * `istmo.service_control` backend can find the class of a service it
+     * is asked about by name.
+     */
+    const val SERVICE_ID_META_DATA: String = "dev.istmo.service.id"
+
     private const val NO_INSTANCE_ID = 0L
     private const val SAFE_AREA_CHANNEL = "istmo.safe_area"
 

@@ -24,6 +24,8 @@
         <service
             android:name="dev.istmo.multi.SyncService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync">
+            <meta-data android:name="dev.istmo.service.id" android:value="dev.istmo.multi.sync" />
+        </service>
     </application>
 </manifest>

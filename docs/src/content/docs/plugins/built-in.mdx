@@ -36,7 +36,7 @@ come in two shapes:
 | `AdMobClient` | `istmo.admob` | calls (stateful) | app-supplied native backend |
 | `ActivityResultsClient` | `istmo.activity_results` | calls | app-supplied native backend |
 | `TaskSchedulerClient` | `istmo.task_scheduler` | calls | app-supplied native backend |
-| `ServiceControlClient` | `istmo.service_control` | calls | used by [`#[istmo::service]`](/istmo/writing-plugins/services-workers/) |
+| `ServiceControlClient` | `istmo.service_control` | calls | `DesktopServiceControl` on every desktop runtime (by name, plus the `ServiceHost`'s own service); app-supplied native backend on Android |
 
 ## Declare what you use
 
@@ -344,7 +344,7 @@ side that does not exist:
 | `AdMobHost::new(UnavailableAdMob)` | `AdError::Internal` |
 | `ActivityResultsHost::new(UnavailableActivityResults)` | `ActivityLaunchError::NoActivityFound` |
 | `TaskSchedulerHost::new(UnavailableTaskScheduler)` | `TaskSchedulerError::Platform` |
-| `ServiceControlHost::new(UnavailableServiceControl)` | `ServiceControlError::Platform` |
+| `ServiceControlHost::new(UnavailableServiceControl)` | `ServiceControlError::Unsupported` (by name), `ServiceControlError::Platform` (self-oriented) |
 | `LiveActivityHost::new(UnavailableLiveActivity)` (`istmo-live-activity`) | `ActivityError::NotSupported`; never enabled, nothing to restore |
 
 ```rust
@@ -461,9 +461,24 @@ let handle = TaskSchedulerClient::acquire()?
 
 ### Service control
 
-`ServiceControlClient` (`start_foreground`, `update_notification`,
-`stop_foreground`, `acquire_wakelock`, `release_wakelock`, `stop_self`)
-is what `ServiceContext` calls under `#[istmo::service]`; use
-`ctx.set_foreground(spec)`, `ctx.acquire_wakelock(tag)` and friends
-rather than the client. See
-[Services and workers](/istmo/writing-plugins/services-workers/).
+`istmo.service_control` is the one contract for services, from inside
+and from outside:
+
+- **Inside**, a running `#[istmo::service]` calls the self-oriented
+  methods (`start_foreground`, `update_notification`, `stop_foreground`,
+  `acquire_wakelock`, `release_wakelock`, `stop_self`) with its own
+  service id. Use `ctx.set_foreground(spec)`, `ctx.acquire_wakelock(tag)`
+  and friends on its `ServiceContext` rather than the client.
+- **Outside**, `ServiceControlClient::status(name)` reports a service
+  (`ServiceStatus { state, pid }`, `ServiceState::NotInstalled` when
+  there is none) and `start(name)` / `stop(name)` start or stop it where
+  the platform lets the app; a refusal is
+  `ServiceControlError::AccessDenied`.
+
+On desktop the name is the systemd unit, launchd label or Windows service
+name and nothing needs registering: every runtime gets
+`DesktopServiceControl`. On Android the name is the plugin id of one of
+the app's own `#[istmo::service]`s and the app's Kotlin backend answers;
+iOS and the web answer `ServiceControlError::Unsupported`. See
+[Services and workers](/istmo/writing-plugins/services-workers/) and
+[Desktop deployment](/istmo/advanced/desktop-deployment/#service-status-and-control-from-the-app).

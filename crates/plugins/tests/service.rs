@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use istmo_core::{CancelToken, Runtime};
 use istmo_plugins::{
-    NotificationSpec, ServiceContext, ServiceControl, ServiceControlError, ServiceControlHost,
-    WakelockToken, stop_channel,
+    NotificationSpec, ServiceContext, ServiceControl, ServiceControlClient, ServiceControlError,
+    ServiceControlHost, ServiceState, ServiceStatus, WakelockToken, stop_channel,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -94,6 +94,25 @@ impl ServiceControl for MockControl {
     async fn stop_self(&self, service_id: String) -> Result<(), ServiceControlError> {
         self.inner.lock().unwrap().stops.push(service_id);
         Ok(())
+    }
+
+    async fn status(&self, name: String) -> Result<ServiceStatus, ServiceControlError> {
+        if name == "sync" {
+            Ok(ServiceStatus {
+                state: ServiceState::Running,
+                pid: Some(7),
+            })
+        } else {
+            Ok(ServiceStatus::NOT_INSTALLED)
+        }
+    }
+
+    async fn start(&self, name: String) -> Result<(), ServiceControlError> {
+        Err(ServiceControlError::NotInstalled(name))
+    }
+
+    async fn stop(&self, _name: String) -> Result<(), ServiceControlError> {
+        Err(ServiceControlError::AccessDenied)
     }
 }
 
@@ -233,4 +252,29 @@ fn stop_self_reaches_host() {
     pollster::block_on(ctx.stop_self()).unwrap();
     let snap = mock.snapshot();
     assert_eq!(snap.stops, vec!["myapp.sync".to_owned()]);
+}
+
+/// The by-name calls cross the wire (they are `#[blocking]`): status and
+/// typed errors come back decoded.
+#[test]
+fn by_name_calls_reach_host() {
+    let (rt, _mock) = runtime_with_mock();
+    let client = ServiceControlClient::from_runtime(&rt).expect("declared");
+    assert_eq!(
+        pollster::block_on(client.status("sync".to_owned())).unwrap(),
+        ServiceStatus {
+            state: ServiceState::Running,
+            pid: Some(7),
+        }
+    );
+    let err = pollster::block_on(client.stop("sync".to_owned())).unwrap_err();
+    let istmo_core::IstmoError::PluginError { bytes } = err else {
+        panic!("expected a domain error, got {err:?}");
+    };
+    assert_eq!(
+        istmo_core::codec::decode::<ServiceControlError>(&bytes)
+            .unwrap()
+            .0,
+        ServiceControlError::AccessDenied
+    );
 }

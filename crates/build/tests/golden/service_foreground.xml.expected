@@ -4,4 +4,6 @@
     android:name="com.example.myapp.backup.BackupService"
     android:exported="false"
     android:foregroundServiceType="dataSync"
-    android:permission="com.example.myapp.BACKUP" />
+    android:permission="com.example.myapp.BACKUP">
+    <meta-data android:name="dev.istmo.service.id" android:value="myapp.backup" />
+</service>

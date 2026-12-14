@@ -524,6 +524,24 @@ impl std::fmt::Debug for Runtime {
 
 static GLOBAL: OnceLock<Arc<Runtime>> = OnceLock::new();
 
+/// Registers the hosts a linked crate provides to every runtime of the
+/// process; see [`register_default_hosts`].
+pub type DefaultHostsInstaller = fn(&Arc<Runtime>);
+
+/// Installers [`build`] runs on every new runtime, in registration order.
+static DEFAULT_HOSTS: Mutex<Vec<DefaultHostsInstaller>> = Mutex::new(Vec::new());
+
+/// Run `installer` on every runtime built from now on.
+///
+/// Covers [`Runtime::init`] and [`Runtime::mock`]; it runs before the app
+/// registers its own hosts, which replace these. For first-party crates
+/// whose platform backend every app gets (the desktop
+/// `istmo.service_control`); they call it from a static initializer,
+/// before `main`.
+pub fn register_default_hosts(installer: DefaultHostsInstaller) {
+    lock(&DEFAULT_HOSTS).push(installer);
+}
+
 /// Early events submitted by the platform before [`Runtime::init`]
 /// ran — e.g. a share intent or deep link delivered to an `Activity`
 /// whose `onCreate` executes before Rust boots. Replayed in order by
@@ -2907,6 +2925,10 @@ fn build(config: RuntimeConfig) -> RuntimeInit {
         spill,
         peer_credits: Mutex::new(HashMap::new()),
     });
+    let installers = lock(&DEFAULT_HOSTS).clone();
+    for install in installers {
+        install(&runtime);
+    }
     RuntimeInit {
         runtime,
         outbound: outbound_rx,
