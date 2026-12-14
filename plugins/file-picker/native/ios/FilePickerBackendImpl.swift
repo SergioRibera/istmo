@@ -27,6 +27,21 @@ import UniformTypeIdentifiers
 /// anything listed from it is released. `bookmark_folder` returns the
 /// folder's bookmark data, which `restore_folder` resolves (and starts
 /// accessing) after a restart.
+///
+/// Creating, renaming, moving, copying and deleting entries run inside
+/// `NSFileCoordinator` writes: Apple requires file coordination for
+/// documents outside the app container, and File Provider extensions
+/// (iCloud Drive, third-party providers) learn about changes through it.
+/// A plain POSIX write on the path would not tell them. Like Android
+/// providers, a taken name becomes `name (1).ext` instead of being
+/// replaced. A renamed or moved entry's handle is pointed at its new URL;
+/// handles listed from inside a renamed or moved folder are not. Renaming
+/// the picked folder itself can lose its security scope (pick it again).
+///
+/// `open_read` / `open_write` hand out a raw descriptor and so cannot
+/// stay inside a coordinated block for the whole read or write; writing a
+/// document that lives in a non-replicated File Provider may then not
+/// reach the provider.
 public final class FilePickerBackendImpl: FilePickerBackend, HandleReleaser {
 
     #if canImport(UIKit)
@@ -158,6 +173,78 @@ public final class FilePickerBackendImpl: FilePickerBackend, HandleReleaser {
         // Bookmark data holds no system resource: nothing to give back.
     }
 
+    // ------------------------------------------------------- folder changes
+
+    public func create_file(folder: NativeHandleId, name: String, mime_type: String?) async throws -> FilePicker.PickedFile {
+        let entry = try lookup(folder, kind: .folder)
+        let url = try Self.claim(in: entry.url, name: name) { target in
+            try Self.coordinatedWrite(target, options: .forReplacing) { url in
+                try Data().write(to: url, options: .withoutOverwriting)
+            }
+        }
+        return registerFile(url: url, scope: entry.scope)
+    }
+
+    public func create_folder(parent: NativeHandleId, name: String) async throws -> FilePicker.PickedFolder {
+        let entry = try lookup(parent, kind: .folder)
+        let url = try Self.claim(in: entry.url, name: name) { target in
+            try Self.coordinatedWrite(target, options: .forReplacing) { url in
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            }
+        }
+        return registerFolder(url: url, scope: entry.scope)
+    }
+
+    public func rename(item: NativeHandleId, name: String) async throws -> String {
+        let entry = try lookup(item, kind: nil)
+        try Self.checkName(name)
+        if name == entry.url.lastPathComponent {
+            return name
+        }
+        let url = try Self.claim(in: entry.url.deletingLastPathComponent(), name: name) { target in
+            try Self.coordinatedMove(entry.url, to: target)
+        }
+        rebind(item, to: Entry(url: url, kind: entry.kind, scope: entry.scope))
+        return url.lastPathComponent
+    }
+
+    public func move_to(item: NativeHandleId, folder: NativeHandleId) async throws -> String {
+        let entry = try lookup(item, kind: nil)
+        let target = try lookup(folder, kind: .folder)
+        try Self.refuseInto(entry, target)
+        let url = try Self.claim(in: target.url, name: entry.url.lastPathComponent) { destination in
+            try Self.coordinatedMove(entry.url, to: destination)
+        }
+        // The target folder's scope covers the entry from now on.
+        rebind(item, to: Entry(url: url, kind: entry.kind, scope: target.scope))
+        return url.lastPathComponent
+    }
+
+    public func copy_file(file: NativeHandleId, folder: NativeHandleId) async throws -> FilePicker.PickedFile {
+        let entry = try lookup(file, kind: .file)
+        let target = try lookup(folder, kind: .folder)
+        let url = try copy(entry, into: target)
+        return registerFile(url: url, scope: target.scope)
+    }
+
+    public func copy_folder(source: NativeHandleId, folder: NativeHandleId) async throws -> FilePicker.PickedFolder {
+        let entry = try lookup(source, kind: .folder)
+        let target = try lookup(folder, kind: .folder)
+        let url = try copy(entry, into: target)
+        return registerFolder(url: url, scope: target.scope)
+    }
+
+    public func delete(item: NativeHandleId) async throws {
+        let entry = try lookup(item, kind: nil)
+        do {
+            try Self.coordinatedWrite(entry.url, options: .forDeleting) { url in
+                try FileManager.default.removeItem(at: url)
+            }
+        } catch {
+            throw Self.typed(error, "delete \(entry.url.path)")
+        }
+    }
+
     // ------------------------------------------------------- HandleReleaser
 
     public func releaseNativeHandle(_ handleId: UInt64) {
@@ -181,6 +268,156 @@ public final class FilePickerBackendImpl: FilePickerBackend, HandleReleaser {
             throw FilePicker.FilePickerError.unsupportedOperation("handle \(id) is a folder, not a file")
         case (.folder, .file):
             throw FilePicker.FilePickerError.unsupportedOperation("handle \(id) is a file, not a folder")
+        }
+    }
+
+    /// Point a live handle at its entry's new place; a handle released
+    /// meanwhile stays released.
+    private func rebind(_ id: NativeHandleId, to entry: Entry) {
+        queue.sync {
+            if files[id] != nil {
+                files[id] = entry
+            }
+        }
+    }
+
+    private func copy(_ entry: Entry, into target: Entry) throws -> URL {
+        try Self.refuseInto(entry, target)
+        return try Self.claim(in: target.url, name: entry.url.lastPathComponent) { destination in
+            var coordinationError: NSError?
+            var copyError: Error?
+            NSFileCoordinator().coordinate(
+                readingItemAt: entry.url, options: [],
+                writingItemAt: destination, options: .forReplacing,
+                error: &coordinationError
+            ) { from, to in
+                do {
+                    try FileManager.default.copyItem(at: from, to: to)
+                } catch {
+                    copyError = error
+                }
+            }
+            if let coordinationError {
+                throw coordinationError
+            }
+            if let copyError {
+                throw copyError
+            }
+        }
+    }
+
+    /// Free names tried after the requested one, as Android's local
+    /// storage provider bounds its own search.
+    private static let maxSuffix = 99
+
+    /// `name` must be one path component, the rule every backend applies.
+    private static func checkName(_ name: String) throws {
+        if name.isEmpty || name == "." || name == ".." || name.contains("/") || name.contains("\0") {
+            throw FilePicker.FilePickerError.invalidName(name)
+        }
+    }
+
+    /// `name`, then `stem (1).ext` up to `maxSuffix`. A leading dot starts
+    /// a hidden name, not an extension.
+    private static func candidates(_ name: String) -> [String] {
+        var stem = Substring(name)
+        var ext: Substring?
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+            stem = name[..<dot]
+            ext = name[name.index(after: dot)...]
+        }
+        return [name] + (1...maxSuffix).map { n in
+            if let ext {
+                return "\(stem) (\(n)).\(ext)"
+            }
+            return "\(stem) (\(n))"
+        }
+    }
+
+    /// Run `attempt` on `name` inside `folder`, then on its free variants,
+    /// until one is not taken; returns the URL that was used.
+    private static func claim(in folder: URL, name: String, _ attempt: (URL) throws -> Void) throws -> URL {
+        try checkName(name)
+        for candidate in candidates(name) {
+            let url = folder.appendingPathComponent(candidate)
+            if FileManager.default.fileExists(atPath: url.path) {
+                continue
+            }
+            do {
+                try attempt(url)
+                return url
+            } catch where isFileExists(error) {
+                continue
+            } catch {
+                throw typed(error, "\(candidate) in \(folder.path)")
+            }
+        }
+        throw FilePicker.FilePickerError.io("no free name for \(name) in \(folder.path)")
+    }
+
+    private static func isFileExists(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return (ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteFileExistsError)
+            || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(EEXIST))
+    }
+
+    /// A folder cannot be copied or moved into itself or below itself.
+    private static func refuseInto(_ entry: Entry, _ target: Entry) throws {
+        guard entry.kind == .folder else { return }
+        let source = entry.url.standardizedFileURL.path
+        let destination = target.url.standardizedFileURL.path
+        if destination == source || destination.hasPrefix(source + "/") {
+            throw FilePicker.FilePickerError.unsupportedOperation("\(source) cannot go into itself")
+        }
+    }
+
+    /// `body` inside a coordinated write of `url`.
+    private static func coordinatedWrite(
+        _ url: URL,
+        options: NSFileCoordinator.WritingOptions,
+        _ body: (URL) throws -> Void
+    ) throws {
+        var coordinationError: NSError?
+        var bodyError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: url, options: options, error: &coordinationError) { url in
+            do {
+                try body(url)
+            } catch {
+                bodyError = error
+            }
+        }
+        if let coordinationError {
+            throw coordinationError
+        }
+        if let bodyError {
+            throw bodyError
+        }
+    }
+
+    /// Move `source` to the free `target`, telling file presenters (and
+    /// File Provider extensions) about the move.
+    private static func coordinatedMove(_ source: URL, to target: URL) throws {
+        let coordinator = NSFileCoordinator()
+        var coordinationError: NSError?
+        var moveError: Error?
+        coordinator.coordinate(
+            writingItemAt: source, options: .forMoving,
+            writingItemAt: target, options: .forReplacing,
+            error: &coordinationError
+        ) { from, to in
+            do {
+                coordinator.item(at: from, willMoveTo: to)
+                try FileManager.default.moveItem(at: from, to: to)
+                coordinator.item(at: from, didMoveTo: to)
+            } catch {
+                moveError = error
+            }
+        }
+        if let coordinationError {
+            throw coordinationError
+        }
+        if let moveError {
+            throw moveError
         }
     }
 
@@ -241,7 +478,7 @@ public final class FilePickerBackendImpl: FilePickerBackend, HandleReleaser {
         switch ns.code {
         case NSFileReadNoSuchFileError, NSFileNoSuchFileError:
             return .notFound("\(context): \(error)")
-        case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
+        case NSFileReadNoPermissionError, NSFileWriteNoPermissionError, NSFileWriteVolumeReadOnlyError:
             return .permissionDenied("\(context): \(error)")
         default:
             return .io("\(context): \(error)")
@@ -437,6 +674,27 @@ public final class FilePickerBackendImpl: FilePickerBackend, HandleReleaser {
         throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
     }
     public func forget_folder(bookmark: FilePicker.FolderBookmark) async throws {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func create_file(folder: NativeHandleId, name: String, mime_type: String?) async throws -> FilePicker.PickedFile {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func create_folder(parent: NativeHandleId, name: String) async throws -> FilePicker.PickedFolder {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func rename(item: NativeHandleId, name: String) async throws -> String {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func move_to(item: NativeHandleId, folder: NativeHandleId) async throws -> String {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func copy_file(file: NativeHandleId, folder: NativeHandleId) async throws -> FilePicker.PickedFile {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func copy_folder(source: NativeHandleId, folder: NativeHandleId) async throws -> FilePicker.PickedFolder {
+        throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
+    }
+    public func delete(item: NativeHandleId) async throws {
         throw FilePicker.FilePickerError.unsupportedOperation("file-picker requires UIKit")
     }
     public func releaseNativeHandle(_ handleId: UInt64) {}
