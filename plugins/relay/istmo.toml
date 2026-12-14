@@ -1,0 +1,11 @@
+[plugin]
+id = "istmo.relay"
+client_type = "::istmo_relay::RelayClient"
+default_deployment = "local"
+# Android has no app API for system relays.
+targets = ["ios"]
+
+[min_versions]
+# The app runs on iOS 14 with the Swift runtime package; NERelayManager
+# needs iOS 17 and answers `Unsupported` below it.
+ios = "14.0"
