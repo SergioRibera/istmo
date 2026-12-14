@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  istmo.vpn — merged into every variant's manifest by the istmo Gradle
+  plugin `io.github.sergioribera.istmo`. Only adds the service; the
+  permissions come from the plugin's `istmo.toml`.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- The tunnel. Only the system binds it (BIND_VPN_SERVICE); the
+             `android.net.VpnService` action lets it be picked for
+             always-on, which starts it without the app. `systemExempted`
+             is the foreground type VPN apps may use when an app installs
+             an ongoing notification (`IstmoVpnService.notificationFactory`). -->
+        <service
+            android:name="dev.istmo.plugins.vpn.tunnel.IstmoVpnService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
+        </service>
+    </application>
+</manifest>
