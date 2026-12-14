@@ -365,11 +365,19 @@ impl From<&fs::Metadata> for FileId {
     }
 }
 
-impl FileId {
-    fn at(path: &Path) -> Option<Self> {
-        fs::symlink_metadata(path)
-            .ok()
-            .map(|meta| Self::from(&meta))
+impl From<&libc::stat> for FileId {
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        reason = "`dev_t` / `ino_t` are `i32` / `u64` on Apple and `u64` elsewhere; \
+                  widened like std's `MetadataExt`"
+    )]
+    fn from(stat: &libc::stat) -> Self {
+        Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        }
     }
 }
 
@@ -1152,7 +1160,7 @@ mod tests {
         let paths = Location::user(&key).unwrap();
         fs::remove_file(&paths.socket).unwrap();
         let rebound = Instant::now();
-        while FileId::at(&paths.socket).is_none() {
+        while fs::symlink_metadata(&paths.socket).is_err() {
             assert!(
                 rebound.elapsed() < CHECK_EVERY * 3,
                 "socket never came back"
@@ -1167,7 +1175,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            FileId::at(&paths.socket).is_none(),
+            fs::symlink_metadata(&paths.socket).is_err(),
             "own socket removed on exit"
         );
         cleanup(&key);

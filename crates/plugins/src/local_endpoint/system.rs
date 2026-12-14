@@ -184,7 +184,10 @@ impl SystemEndpoint {
     /// The server refuses a directory that is not owned by root (or, for
     /// a server that does not run as root, by its own user) or that its
     /// group or other users can write to: anyone who can write to it
-    /// could plant, replace or remove the endpoint's files.
+    /// could plant, replace or remove the endpoint's files. Outside Linux
+    /// (which binds through a descriptor) the directories above it must
+    /// be root's too and closed to renames by other users (sticky, or
+    /// writable by `wheel` / `daemon` at most).
     #[cfg(unix)]
     #[must_use]
     pub fn with_directory(mut self, directory: impl Into<PathBuf>) -> Self {

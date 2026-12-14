@@ -8,6 +8,14 @@
 //! then renamed into place: nobody else can enter the staging directory,
 //! so nothing can be planted under the name being chmodded, and
 //! `rename` replaces a symlink at the final name instead of following it.
+//!
+//! `bind` itself takes a path. On Linux that path goes through the
+//! staging directory's descriptor (`/proc/self/fd/<fd>/s`), so renaming
+//! a directory above it cannot redirect the bind. Elsewhere the path is
+//! spelled out, so a system directory is only accepted when every
+//! directory above it is root's (or this user's) and nobody else can
+//! rename its entries (not writable by others, or sticky; group-writable
+//! only for the `wheel` / `daemon` groups, as macOS's `/var/run` is).
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -95,6 +103,42 @@ fn denied(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what)
 }
 
+/// Whether a directory above an endpoint directory is safe: owned by root
+/// (or by this user, when this process is not root), and nobody else can
+/// rename or replace its entries.
+fn is_safe_ancestor(meta: &std::fs::Metadata) -> bool {
+    const STICKY: u32 = 0o1000;
+    let me = euid();
+    let owner = meta.uid() == 0 || (me != 0 && meta.uid() == me);
+    let mode = meta.mode();
+    let sticky = mode & STICKY != 0;
+    // `wheel` and `daemon`: system groups, no user is a member.
+    let group = mode & 0o020 == 0 || sticky || meta.gid() <= 1;
+    let other = mode & 0o002 == 0 || sticky;
+    meta.is_dir() && owner && group && other
+}
+
+/// Refuse `path` when a directory above it is not safe
+/// ([`is_safe_ancestor`]): whoever can rename one could redirect a bind
+/// made through the path.
+#[cfg_attr(
+    all(any(target_os = "linux", target_os = "android"), not(test)),
+    expect(dead_code, reason = "Linux binds through the staging descriptor")
+)]
+fn check_ancestors(path: &Path) -> io::Result<()> {
+    let real = std::fs::canonicalize(path)?;
+    for ancestor in real.ancestors().skip(1) {
+        if !is_safe_ancestor(&std::fs::symlink_metadata(ancestor)?) {
+            return Err(denied(format!(
+                "{} lies under {}, which users other than root can rename entries of",
+                path.display(),
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A directory holding endpoint files, checked once and then used only
 /// through its descriptor.
 #[derive(Debug)]
@@ -170,6 +214,8 @@ impl EndpointDir {
         let me = euid();
         let trusted_owner = meta.uid() == 0 || (me != 0 && meta.uid() == me);
         if meta.is_dir() && trusted_owner && meta.mode() & 0o022 == 0 {
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            check_ancestors(&path)?;
             Ok(Self { fd, path })
         } else {
             Err(denied(format!(
@@ -185,9 +231,23 @@ impl EndpointDir {
         self.path.join(name)
     }
 
-    /// Identity of the entry `name`, without following a symlink.
+    /// Identity of the entry `name`, without following a symlink
+    /// (`fstatat` on the directory's descriptor).
     pub(super) fn file_id(&self, name: &str) -> Option<FileId> {
-        FileId::at(&self.join(name))
+        let name = cstring(name.as_bytes()).ok()?;
+        // SAFETY: `stat` is plain old data, valid when zeroed.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is NUL-terminated; the descriptor is live; `stat`
+        // is a valid out-pointer.
+        let rc = unsafe {
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                name.as_ptr(),
+                &raw mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        (rc == 0).then(|| FileId::from(&stat))
     }
 
     /// Open (or create, `0600`) the lock file `name`. It must be a
@@ -324,7 +384,7 @@ impl Staging {
     /// socket just bound. A bind that went elsewhere (the path was
     /// swapped under us) makes the `*at` calls fail instead.
     fn bind(&self, mode: libc::mode_t, gid: Option<u32>) -> io::Result<UnixListener> {
-        let listener = UnixListener::bind(self.path.join("s"))?;
+        let listener = UnixListener::bind(self.bind_path())?;
         // SAFETY: the descriptor is owned by `listener`.
         check(unsafe { libc::listen(listener.as_raw_fd(), BACKLOG) })?;
         listener.set_nonblocking(true)?;
@@ -347,9 +407,75 @@ impl Staging {
         Ok(listener)
     }
 
+    /// Path to bind the socket at: through the staging directory's
+    /// descriptor where `/proc` offers one, so no directory above can be
+    /// swapped in between; else its path (whose ancestors were checked).
+    fn bind_path(&self) -> PathBuf {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let via_fd = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()));
+            // `/proc` may be missing in a minimal sandbox.
+            if via_fd.is_dir() {
+                return via_fd.join("s");
+            }
+        }
+        self.path.join("s")
+    }
+
     fn remove(self, dir: &EndpointDir) {
         if let Err(err) = dir.remove_stale(&self.name) {
             tracing::debug!(target: "istmo.endpoint", %err, "removing the staging directory");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+
+    #[test]
+    fn ancestors_others_can_rename_entries_of_are_refused() {
+        if euid() == 0 {
+            // Root's own directories are trusted whatever their mode.
+            return;
+        }
+        let top = std::env::temp_dir().join(format!("istmo-test-ancestors-{}", std::process::id()));
+        drop(fs::remove_dir_all(&top));
+        let inner = top.join("run");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&inner)
+            .unwrap();
+        // The temp dir is sticky, `/` is root's: fine.
+        check_ancestors(&inner).unwrap();
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            check_ancestors(&inner).is_err(),
+            "world-writable, not sticky"
+        );
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o1777)).unwrap();
+        check_ancestors(&inner).unwrap();
+        drop(fs::remove_dir_all(&top));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn sockets_are_bound_through_the_staging_descriptor() {
+        let top = std::env::temp_dir().join(format!("istmo-test-bindfd-{}", std::process::id()));
+        drop(fs::remove_dir_all(&top));
+        DirBuilder::new().mode(0o700).create(&top).unwrap();
+        let dir = EndpointDir::open_private(&top).unwrap();
+        let staging = Staging::create(&dir).unwrap();
+        let path = staging.bind_path();
+        assert!(path.starts_with("/proc/self/fd/"), "{}", path.display());
+        let listener = staging.bind(0o600, None).unwrap();
+        assert!(staging.path.join("s").exists());
+        drop(listener);
+        staging.remove(&dir);
+        drop(fs::remove_dir_all(&top));
     }
 }
