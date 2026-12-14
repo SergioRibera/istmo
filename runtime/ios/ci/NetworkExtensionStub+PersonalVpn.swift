@@ -70,6 +70,29 @@ open class NEVPNIKEv2SecurityAssociationParameters: NSObject {
     open var lifetimeMinutes: Int32 = 1440
 }
 
+public enum NEVPNIKEv2CertificateType: Int, Sendable {
+    case RSA = 1, ECDSA256, ECDSA384, ECDSA521
+    @available(iOS 13.0, macOS 10.15, *)
+    case ed25519
+    @available(iOS 17.0, macOS 14.0, *)
+    case RSAPSS
+}
+
+public enum NEVPNIKEv2TLSVersion: Int, Sendable {
+    case versionDefault = 0, version1_0, version1_1, version1_2
+}
+
+@available(iOS 18.0, macOS 15.0, *)
+open class NEVPNIKEv2PPKConfiguration: NSObject {
+    public init(identifier: String, keychainReference: Data) {
+        self.identifier = identifier
+        self.keychainReference = keychainReference
+    }
+    public let identifier: String
+    public let keychainReference: Data
+    open var isMandatory: Bool = true
+}
+
 open class NEVPNProtocolIKEv2: NEVPNProtocolIPSec {
     open var ikeSecurityAssociationParameters: NEVPNIKEv2SecurityAssociationParameters {
         NEVPNIKEv2SecurityAssociationParameters()
@@ -83,5 +106,17 @@ open class NEVPNProtocolIKEv2: NEVPNProtocolIPSec {
     open var disableMOBIKE: Bool = false
     open var enablePFS: Bool = false
     open var enableRevocationCheck: Bool = false
-    open var mtu: Int = 0
+    open var strictRevocationCheck: Bool = false
+    open var disableRedirect: Bool = false
+    open var useConfigurationAttributeInternalIPSubnet: Bool = false
+    open var certificateType: NEVPNIKEv2CertificateType = .RSA
+    open var minimumTLSVersion: NEVPNIKEv2TLSVersion = .versionDefault
+    open var maximumTLSVersion: NEVPNIKEv2TLSVersion = .versionDefault
+    @available(iOS 13.0, *)
+    @available(macOS, unavailable)
+    open var enableFallback: Bool { get { false } set {} }
+    @available(iOS 18.0, macOS 15.0, *)
+    open var ppkConfiguration: NEVPNIKEv2PPKConfiguration? { get { nil } set {} }
+    @available(iOS 14.0, macOS 11.0, *)
+    open var mtu: Int { get { 0 } set {} }
 }

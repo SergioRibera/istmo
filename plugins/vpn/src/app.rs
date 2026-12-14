@@ -5,12 +5,6 @@ use std::fmt;
 use istmo_core::IstmoError;
 use istmo_macros::message;
 
-mod on_demand;
-
-pub use on_demand::{
-    EvaluateAction, EvaluateConnectionRule, InterfaceMatch, OnDemand, OnDemandAction, OnDemandRule,
-};
-
 /// The system VPN profile the app installs (iOS `NETunnelProviderManager`
 /// with its `NETunnelProviderProtocol`).
 ///

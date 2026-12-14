@@ -68,6 +68,14 @@ extension Tunnel {
         }
     }
 
+    public enum StopReason: UInt32, Sendable {
+        case requested = 0
+        case revoked = 1
+        case superseded = 2
+        case failed = 3
+        case system = 4
+    }
+
     public struct VpnProfile: Sendable {
         public let name: String
         public let server: String
@@ -377,14 +385,6 @@ extension Tunnel {
         case app = 0
         case alwaysOn = 1
         case onDemand = 2
-    }
-
-    public enum StopReason: UInt32, Sendable {
-        case requested = 0
-        case revoked = 1
-        case superseded = 2
-        case failed = 3
-        case system = 4
     }
 
     public enum LifecycleEvent: UInt32, Sendable {

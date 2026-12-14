@@ -115,6 +115,17 @@ class TunnelCodecsImpl : TunnelCodecs {
         Bincode.writeVec(out, value.rules) { s1, v1 -> writeOnDemandRule(s1, v1) }
     }
 
+    override fun readStopReason(bytes: ByteArray, offset: Int): Bincode.Decoded<StopReason> {
+        val d = Bincode.readEnumDiscriminant(bytes, offset)
+        val variant = StopReason.entries.getOrNull(d.value)
+            ?: throw Bincode.DecodeException("StopReason: unknown discriminant ${d.value}")
+        return Bincode.Decoded(variant, d.consumed)
+    }
+
+    override fun writeStopReason(out: ByteArrayOutputStream, value: StopReason) {
+        Bincode.writeEnumDiscriminant(out, value.ordinal)
+    }
+
     override fun readVpnProfile(bytes: ByteArray, offset: Int): Bincode.Decoded<VpnProfile> {
         var cursor = offset
         val d_name = Bincode.readString(bytes, cursor); cursor = d_name.consumed
@@ -729,17 +740,6 @@ class TunnelCodecsImpl : TunnelCodecs {
     }
 
     override fun writeStartTrigger(out: ByteArrayOutputStream, value: StartTrigger) {
-        Bincode.writeEnumDiscriminant(out, value.ordinal)
-    }
-
-    override fun readStopReason(bytes: ByteArray, offset: Int): Bincode.Decoded<StopReason> {
-        val d = Bincode.readEnumDiscriminant(bytes, offset)
-        val variant = StopReason.entries.getOrNull(d.value)
-            ?: throw Bincode.DecodeException("StopReason: unknown discriminant ${d.value}")
-        return Bincode.Decoded(variant, d.consumed)
-    }
-
-    override fun writeStopReason(out: ByteArrayOutputStream, value: StopReason) {
         Bincode.writeEnumDiscriminant(out, value.ordinal)
     }
 

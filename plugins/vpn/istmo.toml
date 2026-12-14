@@ -1,7 +1,16 @@
+# One plugin crate, one cargo feature per OS capability. Every entry below
+# carries the features that hand it to the app (`features = [...]`, any of
+# them); each feature's native sources, AndroidManifest.xml and
+# entitlement fragments live in `native/features/<feature>/`. An app gets
+# only what it enables.
+
+# ---- tunnel: packet tunnel (VpnService / NEPacketTunnelProvider) ----------
+
 # App side: consent, the system VPN profile, start / stop, status.
 [[plugin]]
 id = "istmo.vpn"
 client_type = "::istmo_vpn::VpnClient"
+features = ["tunnel"]
 android_package = "dev.istmo.plugins.vpn"
 default_deployment = "local"
 targets = ["android", "ios"]
@@ -10,8 +19,9 @@ targets = ["android", "ios"]
 android_backend = "dev.istmo.plugins.vpn.VpnBackendImpl"
 android_backend_arg = "activity"
 # `IstmoVpnService` (`BIND_VPN_SERVICE`, `systemExempted` foreground
-# service type) is declared in `native/android/AndroidManifest.xml`.
-# The foreground permissions cover its optional ongoing notification;
+# service type) is declared in
+# `native/features/tunnel/android/AndroidManifest.xml`. The foreground
+# permissions cover its optional ongoing notification;
 # `ACCESS_NETWORK_STATE` the underlay watch.
 android_permissions = [
     "android.permission.ACCESS_NETWORK_STATE",
@@ -20,10 +30,11 @@ android_permissions = [
 ]
 
 # Tunnel side: hosted by `IstmoVpnService` on Android and by the packet
-# tunnel provider on iOS (`templates/ios-packet-tunnel`).
+# tunnel provider extension on iOS.
 [[plugin]]
 id = "istmo.vpn.tunnel"
 client_type = "::istmo_vpn::TunnelClient"
+features = ["tunnel"]
 # Its own package: the extractor puts every message type of the crate in
 # both contracts, so one package would declare each type twice.
 android_package = "dev.istmo.plugins.vpn.tunnel"
@@ -40,6 +51,7 @@ android_backend_arg = "context"
 # `istmo.vpn.tunnel` Swift.
 [[ios_extension]]
 point = "packet-tunnel"
+features = ["tunnel"]
 principal_class = "IstmoPacketTunnelProvider"
 sources = [
     "IstmoPacketTunnelProvider.swift",
@@ -50,18 +62,98 @@ sources = [
 ]
 contracts = ["istmo.vpn.tunnel"]
 
-# `ComponentActivity.activityResultRegistry` for the consent dialog.
+# ---- system-vpn: OS-run IKEv2 / IPsec (VpnManager / NEVPNManager) ---------
+
+[[plugin]]
+id = "istmo.vpn.system"
+client_type = "::istmo_vpn::system_vpn::SystemVpnClient"
+features = ["system-vpn"]
+android_package = "dev.istmo.plugins.vpn.system"
+default_deployment = "local"
+targets = ["android", "ios"]
+# The consent dialog of `provisionVpnProfile` goes through the host
+# activity's `ActivityResultRegistry`. `IstmoVpnManagerEventService`
+# (events, Android 13+) is declared in
+# `native/features/system-vpn/android/AndroidManifest.xml`.
+android_backend = "dev.istmo.plugins.vpn.system.SystemVpnBackendImpl"
+android_backend_arg = "activity"
+# `states()` re-reads the profile when a VPN network comes or goes.
+android_permissions = ["android.permission.ACCESS_NETWORK_STATE"]
+
+# ---- relay: NERelayManager (iOS 17+) --------------------------------------
+
+[[plugin]]
+id = "istmo.vpn.relay"
+client_type = "::istmo_vpn::relay::RelayClient"
+features = ["relay"]
+default_deployment = "local"
+# Android has no app API for system relays.
+targets = ["ios"]
+
+# ---- dns-settings: NEDNSSettingsManager; Android Private DNS state --------
+
+[[plugin]]
+id = "istmo.vpn.dns_settings"
+client_type = "::istmo_vpn::dns_settings::DnsSettingsClient"
+features = ["dns-settings"]
+android_package = "dev.istmo.plugins.vpn.dnssettings"
+default_deployment = "local"
+targets = ["android", "ios"]
+android_backend = "dev.istmo.plugins.vpn.dnssettings.DnsSettingsBackendImpl"
+android_backend_arg = "context"
+# `ConnectivityManager.getLinkProperties` for the Private DNS state.
+android_permissions = ["android.permission.ACCESS_NETWORK_STATE"]
+
+# ---- app-proxy / dns-proxy: NEAppProxyProvider / NEDNSProxyProvider --------
+
+# App side: the DNS proxy configuration and the MDM-installed app proxies.
+[[plugin]]
+id = "istmo.vpn.flow_proxy"
+client_type = "::istmo_vpn::flow_proxy::FlowProxyClient"
+features = ["flow-proxy"]
+default_deployment = "local"
+# Android has no app or DNS proxy provider API.
+targets = ["ios"]
+
+# Extension side: hosted by `IstmoAppProxyProvider` / `IstmoDNSProxyProvider`.
+[[plugin]]
+id = "istmo.vpn.flow_proxy.provider"
+client_type = "::istmo_vpn::flow_proxy::ProxyProviderClient"
+features = ["flow-proxy"]
+default_deployment = "local"
+targets = ["ios"]
+
+# Sources live in `native/features/flow-proxy/ios/`; the entitlement value
+# in `native/features/{app-proxy,dns-proxy}/ios/`.
+[[ios_extension]]
+point = "app-proxy"
+features = ["app-proxy"]
+principal_class = "IstmoAppProxyProvider"
+sources = ["IstmoProxyProviders.swift", "IstmoProxyHandler.swift", "IstmoFlowPump.swift"]
+contracts = ["istmo.vpn.flow_proxy.provider"]
+
+[[ios_extension]]
+point = "dns-proxy"
+features = ["dns-proxy"]
+principal_class = "IstmoDNSProxyProvider"
+sources = ["IstmoProxyProviders.swift", "IstmoProxyHandler.swift", "IstmoFlowPump.swift"]
+contracts = ["istmo.vpn.flow_proxy.provider"]
+
+# `ComponentActivity.activityResultRegistry` for the consent dialogs.
 [[gradle]]
 group = "androidx.activity"
 artifact = "activity"
 version = "1.8.1"
+features = ["tunnel", "system-vpn"]
 
 [min_versions]
 # VpnService.Builder.addAllowedApplication / allowBypass / allowFamily /
 # setBlocking (21); underlying networks (22), Network.bindSocket (23),
-# setMetered / setHttpProxy / isAlwaysOn (29) and excluded routes (33)
-# are gated at run time. NETunnelProviderManager async API, NWPathMonitor,
-# includeAllNetworks and DNS over HTTPS / TLS need iOS 14; later
-# NEVPNProtocol switches are gated at run time.
+# Private DNS state (28), setMetered / setHttpProxy / isAlwaysOn (29),
+# VpnManager / Ikev2VpnProfile (30) and excluded routes (33) are gated at
+# run time. NETunnelProviderManager / NEDNSSettingsManager async API,
+# NWPathMonitor, includeAllNetworks and DNS over HTTPS / TLS need iOS 14;
+# NERelayManager (17) and later NEVPNProtocol switches are gated at run
+# time.
 android = 21
 ios = "14.0"

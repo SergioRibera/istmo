@@ -1,8 +1,29 @@
-//! Mobile VPN entry points for [`istmo`](https://docs.rs/istmo): Android
-//! `VpnService` and iOS `NEPacketTunnelProvider`, with the tunnel's packet
-//! path handed to Rust.
+//! Mobile VPN and network extension points for
+//! [`istmo`](https://docs.rs/istmo), one cargo feature per OS capability.
+//! An app only gets the native pieces (entitlements, manifest entries,
+//! services, Swift / Kotlin sources, extension targets) of the features it
+//! enables:
 //!
-//! The plugin is three contracts, one per process role:
+//! | Feature | Rust | iOS | Android |
+//! | ------- | ---- | --- | ------- |
+//! | `tunnel` (default) | crate root | `NEPacketTunnelProvider` extension, `packet-tunnel-provider` | `VpnService` (`IstmoVpnService`) |
+//! | `system-vpn` | [`system_vpn`] | `NEVPNManager` IKEv2 / IPsec, Personal VPN `allow-vpn` | `VpnManager` + `Ikev2VpnProfile` |
+//! | `relay` | [`relay`] | `NERelayManager`, `relay` | — |
+//! | `dns-settings` | [`dns_settings`] | `NEDNSSettingsManager`, `dns-settings` | — (reads Private DNS state) |
+//! | `app-proxy` | [`flow_proxy`] | `NEAppProxyProvider` extension, `app-proxy-provider` | — |
+//! | `dns-proxy` | [`flow_proxy`] | `NEDNSProxyProvider` extension, `dns-proxy` | — |
+//!
+//! ```toml
+//! # Only system-wide encrypted DNS: no VpnService, no packet tunnel.
+//! istmo-vpn = { version = "…", default-features = false, features = ["dns-settings"] }
+//! ```
+//!
+//! [`OnDemand`] rules and [`StopReason`] are shared by the features that
+//! use them.
+//!
+//! # Packet tunnel (`tunnel`)
+//!
+//! Three contracts, one per process role:
 //!
 //! | Contract | Rust side | Lives in | Purpose |
 //! | -------- | --------- | -------- | ------- |
@@ -78,208 +99,48 @@
 
 #![doc(html_root_url = "https://docs.rs/istmo-vpn")]
 
-mod app;
-mod config;
-#[cfg(unix)]
-mod device;
-mod handler;
+mod on_demand;
+mod stop;
 
+#[cfg(feature = "tunnel")]
+mod app;
+#[cfg(feature = "tunnel")]
+mod config;
+#[cfg(all(feature = "tunnel", unix))]
+mod device;
+#[cfg(feature = "tunnel")]
+mod handler;
+#[cfg(feature = "tunnel")]
+mod tunnel;
+
+#[cfg(feature = "dns-settings")]
+pub mod dns_settings;
+#[cfg(feature = "flow-proxy")]
+pub mod flow_proxy;
+#[cfg(feature = "relay")]
+pub mod relay;
+#[cfg(feature = "system-vpn")]
+pub mod system_vpn;
+
+pub use on_demand::{
+    EvaluateAction, EvaluateConnectionRule, InterfaceMatch, OnDemand, OnDemandAction, OnDemandRule,
+};
+pub use stop::StopReason;
+
+#[cfg(feature = "tunnel")]
 pub use app::{
-    AlwaysOn, Consent, DisconnectCause, EvaluateAction, EvaluateConnectionRule, InterfaceMatch,
-    OnDemand, OnDemandAction, OnDemandRule, ProfileRouting, VpnCapabilities, VpnError, VpnProfile,
+    AlwaysOn, Consent, DisconnectCause, ProfileRouting, VpnCapabilities, VpnError, VpnProfile,
     VpnState, VpnStatus,
 };
+#[cfg(feature = "tunnel")]
 pub use config::{
     AppFilter, ConfigError, DnsConfig, DnsTransport, Established, IpAddress, IpFamily, IpNet,
     ProxyConfig, ProxyCredentials, ProxyMode, ProxyServer, ProxyServers, TunnelConfig,
     TunnelConfigBuilder, TunnelError, UnderlayKind, UnderlayPath,
 };
-#[cfg(unix)]
+#[cfg(all(feature = "tunnel", unix))]
 pub use device::{Framing, OpenError, PacketPath, TunDevice};
-pub use handler::{LifecycleEvent, StartTrigger, StopReason};
-
-use istmo_core::CancelToken;
-use istmo_macros::{plugin, stream};
-
-/// Wire identifier of the app-side [`Vpn`] contract.
-pub const VPN_PLUGIN_ID: &str = "istmo.vpn";
-
-/// Wire identifier of the tunnel-side [`Tunnel`] contract.
-pub const TUNNEL_PLUGIN_ID: &str = "istmo.vpn.tunnel";
-
-/// Wire identifier of the Rust-hosted [`TunnelHandler`].
-pub const TUNNEL_HANDLER_PLUGIN_ID: &str = "istmo.vpn.handler";
-
-/// The VPN as the app sees it: consent, the system VPN profile, start /
-/// stop and status. Hosted natively in the app process.
-#[plugin(name = "istmo.vpn", crate = "::istmo_core")]
-pub trait Vpn {
-    /// What this platform supports. Never shows UI.
-    async fn capabilities(&self) -> VpnCapabilities;
-
-    /// Whether the app may start the tunnel now, without asking. Never
-    /// shows UI.
-    async fn consent(&self) -> Result<Consent, VpnError>;
-
-    /// Ask for consent and install or update the system VPN profile.
-    ///
-    /// * Android → `VpnService.prepare`; the system dialog runs through
-    ///   the host activity. `profile` is unused.
-    /// * iOS → loads the app's `NETunnelProviderManager` for
-    ///   `profile.provider_bundle_id` (or creates it), applies `profile`
-    ///   and saves it, which shows the system prompt the first time.
-    async fn prepare(&self, profile: VpnProfile, cancel: CancelToken) -> Result<Consent, VpnError>;
-
-    /// Start the tunnel. `options` reach [`TunnelHandler::start`] in the
-    /// tunnel process unchanged. Returns once the OS accepted the
-    /// request; progress arrives on [`Vpn::states`].
-    async fn start(&self, options: Vec<u8>) -> Result<(), VpnError>;
-
-    /// Stop the tunnel. [`TunnelHandler::stop`] gets
-    /// [`StopReason::Requested`].
-    async fn stop(&self) -> Result<(), VpnError>;
-
-    /// The tunnel's current state.
-    async fn state(&self) -> Result<VpnState, VpnError>;
-
-    /// Every state change, starting with the current state.
-    #[stream]
-    fn states(&self) -> VpnState;
-
-    /// iOS on-demand rules (`NEOnDemandRule`). Android has no app-set
-    /// equivalent: always-on is a system setting ([`Vpn::open_settings`]),
-    /// so this answers [`VpnError::Unsupported`] there.
-    async fn set_on_demand(&self, on_demand: OnDemand) -> Result<(), VpnError>;
-
-    /// Remove the VPN profile (iOS `removeFromPreferences`). Android keeps
-    /// no profile; succeeds without doing anything.
-    async fn remove_profile(&self) -> Result<(), VpnError>;
-
-    /// Open the system VPN settings, where Android users turn on
-    /// always-on and lockdown. iOS cannot open them: answers
-    /// [`VpnError::Unsupported`].
-    async fn open_settings(&self) -> Result<(), VpnError>;
-
-    /// Android 10+ always-on and lockdown state, read from the running
-    /// tunnel ([`VpnError::NotRunning`] otherwise). iOS has no such state
-    /// ([`VpnError::Unsupported`]; on-demand rules play that role).
-    async fn always_on(&self) -> Result<AlwaysOn, VpnError>;
-
-    /// Send `message` to the running tunnel's
-    /// [`TunnelHandler::app_message`] and return its answer (iOS
-    /// `sendProviderMessage` → `handleAppMessage`; Android calls the
-    /// handler in-process). [`VpnError::NotRunning`] when no tunnel runs.
-    async fn send_message(&self, message: Vec<u8>) -> Result<Vec<u8>, VpnError>;
-
-    /// Messages the tunnel sends with [`Tunnel::send_to_app`], while it
-    /// runs. iOS has no push from a provider to its app: the backend keeps
-    /// one provider message pending that the tunnel answers when it has
-    /// something to say.
-    #[stream]
-    fn tunnel_messages(&self) -> Vec<u8>;
-}
-
-/// The running tunnel, hosted natively in the tunnel process: the
-/// Android `VpnService`, the iOS `NEPacketTunnelProvider`.
-#[plugin(name = "istmo.vpn.tunnel", crate = "::istmo_core")]
-pub trait Tunnel {
-    /// Apply `config` to the tunnel interface.
-    ///
-    /// * Android → `VpnService.Builder` … `establish()`. The descriptor is
-    ///   detached from its `ParcelFileDescriptor` and returned in
-    ///   [`Established::fd`]; the caller owns it. Calling again builds a
-    ///   new interface and a new descriptor; close the old one after
-    ///   switching.
-    /// * iOS → `setTunnelNetworkSettings`. [`Established::fd`] is `None`:
-    ///   the interface stays the provider's `utun`, which
-    ///   `TunnelClient::open` finds.
-    ///
-    /// Prefer `TunnelClient::open`, which validates `config` and wraps
-    /// the descriptor.
-    async fn establish(&self, config: TunnelConfig) -> Result<Established, TunnelError>;
-
-    /// Keep socket `fd` out of the tunnel (Android
-    /// `VpnService.protect`). Succeeds without doing anything on iOS,
-    /// where the provider's own sockets bypass the tunnel.
-    async fn protect(&self, fd: i32) -> Result<(), TunnelError>;
-
-    /// iOS `reasserting`: the system shows the VPN as reconnecting while
-    /// `true`. No-op on Android.
-    async fn set_reasserting(&self, reasserting: bool) -> Result<(), TunnelError>;
-
-    /// End the tunnel from inside: Android stops the service, iOS calls
-    /// `cancelTunnelWithError`. [`TunnelHandler::stop`] still runs, with
-    /// [`StopReason::Requested`] or [`StopReason::Failed`].
-    async fn stop(&self, error: Option<TunnelError>) -> Result<(), TunnelError>;
-
-    /// The physical network under the tunnel, starting with the current
-    /// one. Android watches non-VPN networks (the app's own default
-    /// network is the VPN once it runs); iOS watches the provider's path.
-    #[stream]
-    fn underlay(&self) -> UnderlayPath;
-
-    /// Bind socket `fd` to the current underlay network, so it keeps using
-    /// that interface (Android 6+ `Network.bindSocket`; iOS
-    /// `IP_BOUND_IF` / `IPV6_BOUND_IF` to the path's interface).
-    /// [`TunnelError::Failed`] while offline.
-    async fn bind_to_underlay(&self, fd: i32) -> Result<(), TunnelError>;
-
-    /// The [`VpnProfile::provider_configuration`] bytes the app saved with
-    /// [`Vpn::prepare`]; empty when it saved none.
-    async fn provider_configuration(&self) -> Result<Vec<u8>, TunnelError>;
-
-    /// Android 10+ always-on and lockdown state of this service
-    /// ([`TunnelError::Unsupported`] before Android 10 and on iOS).
-    async fn always_on(&self) -> Result<AlwaysOn, TunnelError>;
-
-    /// Hand the app a message; it arrives on [`Vpn::tunnel_messages`].
-    /// Undelivered messages beyond a small queue are dropped, oldest
-    /// first.
-    async fn send_to_app(&self, message: Vec<u8>) -> Result<(), TunnelError>;
-
-    /// iOS: pump the provider's `packetFlow` through socket `fd` (one end
-    /// of a datagram socket pair; the native side owns it from then on and
-    /// closes it when the pump stops). Every datagram is one bare IP
-    /// packet. Used by `TunnelClient::open` when the provider's `utun`
-    /// descriptor cannot be found. Android always has a descriptor:
-    /// [`TunnelError::Unsupported`].
-    async fn attach_packet_flow(&self, fd: i32) -> Result<(), TunnelError>;
-}
-
-/// The tunnel's owner, implemented by the app in Rust and called by the
-/// native side of the tunnel process.
-///
-/// Register it next to [`TunnelClient`]:
-///
-/// ```ignore
-/// istmo::runtime!(
-///     plugins: [istmo_vpn::TunnelClient],
-///     hosts: [istmo_vpn::TunnelHandler => MyTunnel::default()],
-/// );
-/// ```
-///
-/// The native side encodes these calls by hand (no generated client), so
-/// argument types and order are part of the wire contract pinned by
-/// `tests/tunnel_flow.rs`.
-#[plugin(name = "istmo.vpn.handler", crate = "::istmo_core")]
-pub trait TunnelHandler {
-    /// The OS starts the tunnel. Bring it up with `TunnelClient::open`
-    /// before returning: iOS reports the tunnel connected (or failed with
-    /// the returned error) when this returns; Android stops the service
-    /// on an error.
-    ///
-    /// `options` are the bytes given to [`Vpn::start`]; empty for
-    /// [`StartTrigger::AlwaysOn`] and [`StartTrigger::OnDemand`].
-    async fn start(&self, trigger: StartTrigger, options: Vec<u8>) -> Result<(), TunnelError>;
-
-    /// The tunnel is going down. Stop using the `TunDevice`; the OS tears
-    /// the interface down after this returns.
-    async fn stop(&self, reason: StopReason);
-
-    /// iOS sleep / wake. Sleep waits for this to return.
-    async fn lifecycle(&self, event: LifecycleEvent);
-
-    /// A message from the app ([`Vpn::send_message`]); the returned bytes
-    /// are its answer.
-    async fn app_message(&self, message: Vec<u8>) -> Result<Vec<u8>, TunnelError>;
-}
+#[cfg(feature = "tunnel")]
+pub use handler::{LifecycleEvent, StartTrigger};
+#[cfg(feature = "tunnel")]
+pub use tunnel::*;

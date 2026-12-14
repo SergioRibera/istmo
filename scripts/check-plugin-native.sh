@@ -5,7 +5,9 @@
 # warnings as errors, on a plain JVM / any Swift toolchain: the runtime
 # sources plus the stubs under `runtime/*/ci` stand in for the Android
 # and Apple SDKs. Catches a backend that drifted from its contract
-# without a device or an SDK. The Swift side also carries every other
+# without a device or an SDK. A plugin with feature directories
+# (`native/features/<f>/{android,ios}/`) is checked with every feature on.
+# The Swift side also carries every other
 # plugin's generated Swift, as one app enabling them all would.
 #
 # usage: scripts/check-plugin-native.sh <plugin dir name> <kotlin package> <golden prefix> [<kotlin package> <golden prefix>]...
@@ -53,12 +55,15 @@ if [ -z "${SKIP_KOTLIN:-}" ]; then
     if [ -d "$plugin/tests/kotlin-stubs" ]; then
         stubs=$(find "$plugin/tests/kotlin-stubs" -name '*.kt' | sort)
     fi
+    # `native/android/` and every feature's `native/features/<f>/android/`:
+    # the check compiles the plugin with all its features on.
+    kotlin_sources=$(find "$plugin/native" -path "*android/*.kt" | sort)
     echo "compiling $plugin_name native/android against its generated Kotlin"
     # shellcheck disable=SC2086 # KOTLINC may carry its own arguments.
     ${KOTLINC:-kotlinc} -Werror ${KOTLIN_CLASSPATH:+-classpath "$KOTLIN_CLASSPATH"} -d "$work/kt-out" \
         "$runtime/Bincode.kt" "$runtime/PluginHandler.kt" "$runtime/IstmoFrameSender.kt" \
         "$runtime/IstmoActivityBound.kt" "$ci"/*.kt $stubs \
-        "$work/kt"/*.kt "$plugin"/native/android/*.kt
+        "$work/kt"/*.kt $kotlin_sources
 fi
 
 if [ -z "${SKIP_SWIFT:-}" ]; then
@@ -98,6 +103,6 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
     cp "$shared/istmo_media_types.swift.expected" "$work/swift/istmo_media_types.swift"
     echo "type-checking $plugin_name native/ios against the generated Swift of every plugin"
     "$swiftc" -typecheck -warnings-as-errors -I "$work" -I "$ffi" -module-name App \
-        "$work/swift"/*.swift "$plugin"/native/ios/*.swift
+        "$work/swift"/*.swift $(find "$plugin/native" -path "*ios/*.swift" | sort)
 fi
 echo "$plugin_name native backends compile against the generated code"

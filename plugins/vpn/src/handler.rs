@@ -20,26 +20,6 @@ pub enum StartTrigger {
     OnDemand,
 }
 
-/// Why the tunnel is going down.
-#[message(crate = "::istmo_core")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StopReason {
-    /// [`Vpn::stop`](crate::Vpn::stop), [`Tunnel::stop`](crate::Tunnel::stop)
-    /// without an error, or the person turned the VPN off.
-    Requested,
-    /// The VPN was taken away: Android `onRevoke` (another VPN app,
-    /// consent withdrawn), iOS profile disabled or removed.
-    Revoked,
-    /// iOS: another VPN configuration became active.
-    Superseded,
-    /// [`Tunnel::stop`](crate::Tunnel::stop) with an error, or the
-    /// provider failed.
-    Failed,
-    /// The OS stopped it for its own reasons (process teardown, user
-    /// switch, sleep without on-demand, …).
-    System,
-}
-
 /// A provider lifecycle event (iOS `NEProvider.sleep` / `wake`). Android
 /// has no equivalent and never sends one.
 #[message(crate = "::istmo_core")]

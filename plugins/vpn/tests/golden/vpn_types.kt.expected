@@ -41,6 +41,14 @@ data class OnDemand(
     val rules: List<OnDemandRule>
 )
 
+enum class StopReason {
+    Requested,
+    Revoked,
+    Superseded,
+    Failed,
+    System
+}
+
 data class VpnProfile(
     val name: String,
     val server: String,
@@ -232,14 +240,6 @@ enum class StartTrigger {
     App,
     AlwaysOn,
     OnDemand
-}
-
-enum class StopReason {
-    Requested,
-    Revoked,
-    Superseded,
-    Failed,
-    System
 }
 
 enum class LifecycleEvent {

@@ -53,6 +53,8 @@ class ProxyInfo {
 
 class LinkProperties {
     val interfaceName: String? get() = null
+    val isPrivateDnsActive: Boolean get() = false
+    val privateDnsServerName: String? get() = null
 }
 
 class NetworkCapabilities {
@@ -67,23 +69,29 @@ class NetworkCapabilities {
         const val TRANSPORT_CELLULAR: Int = 0
         const val TRANSPORT_WIFI: Int = 1
         const val TRANSPORT_ETHERNET: Int = 3
+        const val TRANSPORT_VPN: Int = 4
     }
 }
 
 class NetworkRequest {
     class Builder {
         fun addCapability(capability: Int): Builder = this
+        fun addTransportType(transportType: Int): Builder = this
+        fun removeCapability(capability: Int): Builder = this
         fun build(): NetworkRequest = NetworkRequest()
     }
 }
 
 open class ConnectivityManager {
     open class NetworkCallback {
+        open fun onAvailable(network: Network) {}
         open fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {}
         open fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {}
         open fun onLost(network: Network) {}
     }
 
+    val activeNetwork: Network? get() = null
+    fun getLinkProperties(network: Network?): LinkProperties? = null
     fun registerNetworkCallback(request: NetworkRequest, networkCallback: NetworkCallback) {}
     fun unregisterNetworkCallback(networkCallback: NetworkCallback) {}
 }

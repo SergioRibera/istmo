@@ -101,6 +101,18 @@ public final class TunnelCodecsImpl: TunnelCodecs {
         Bincode.writeVec(&out, value.rules) { o1, v1 in self.writeOnDemandRule(&o1, v1) }
     }
 
+    public func readStopReason(_ c: inout Bincode.Cursor) throws -> Tunnel.StopReason {
+        let disc = try Bincode.readVarintU32(&c)
+        guard let value = Tunnel.StopReason(rawValue: disc) else {
+            throw Bincode.DecodeError.invalidTag(UInt8(clamping: disc))
+        }
+        return value
+    }
+
+    public func writeStopReason(_ out: inout Data, _ value: Tunnel.StopReason) {
+        Bincode.writeVarintU32(&out, value.rawValue)
+    }
+
     public func readVpnProfile(_ c: inout Bincode.Cursor) throws -> Tunnel.VpnProfile {
         let name = try Bincode.readString(&c)
         let server = try Bincode.readString(&c)
@@ -566,18 +578,6 @@ public final class TunnelCodecsImpl: TunnelCodecs {
     }
 
     public func writeStartTrigger(_ out: inout Data, _ value: Tunnel.StartTrigger) {
-        Bincode.writeVarintU32(&out, value.rawValue)
-    }
-
-    public func readStopReason(_ c: inout Bincode.Cursor) throws -> Tunnel.StopReason {
-        let disc = try Bincode.readVarintU32(&c)
-        guard let value = Tunnel.StopReason(rawValue: disc) else {
-            throw Bincode.DecodeError.invalidTag(UInt8(clamping: disc))
-        }
-        return value
-    }
-
-    public func writeStopReason(_ out: inout Data, _ value: Tunnel.StopReason) {
         Bincode.writeVarintU32(&out, value.rawValue)
     }
 

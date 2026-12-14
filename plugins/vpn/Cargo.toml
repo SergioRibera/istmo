@@ -1,7 +1,7 @@
 [package]
 name = "istmo-vpn"
 version = "0.1.1-alpha.10"
-description = "Mobile VPN entry points for the istmo framework: Android VpnService and iOS NEPacketTunnelProvider, with the tunnel file descriptor handed to Rust."
+description = "Mobile VPN and network extension points for the istmo framework: packet tunnel (VpnService / NEPacketTunnelProvider), OS-run IKEv2 VPNs, relays, system DNS settings and flow proxies, one cargo feature each."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,6 +11,26 @@ readme = "README.md"
 keywords = ["istmo", "vpn", "tun", "vpnservice", "networkextension"]
 categories = ["network-programming", "api-bindings"]
 links = "istmo_vpn"
+
+# Each feature brings its Rust module and, through `istmo-build`, only its
+# own native pieces (istmo.toml entries, `native/features/<feature>/`).
+[features]
+default = ["tunnel"]
+# Packet tunnel: Android `VpnService`, iOS `NEPacketTunnelProvider` extension.
+tunnel = []
+# OS-run IKEv2 / IPsec: Android `VpnManager`, iOS `NEVPNManager` (Personal VPN).
+system-vpn = []
+# iOS `NERelayManager`.
+relay = []
+# iOS `NEDNSSettingsManager`; Android Private DNS state.
+dns-settings = []
+# iOS `NEAppProxyProvider` extension.
+app-proxy = ["flow-proxy"]
+# iOS `NEDNSProxyProvider` extension.
+dns-proxy = ["flow-proxy"]
+# The flow proxy contracts and flow bridge both proxy kinds share; enabled
+# by `app-proxy` / `dns-proxy`, not meant to be enabled alone.
+flow-proxy = []
 
 [dependencies]
 istmo-core = { workspace = true }
@@ -30,6 +50,14 @@ flume = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+[[test]]
+name = "tunnel_flow"
+required-features = ["tunnel"]
+
+[[test]]
+name = "flow_proxy_wire"
+required-features = ["flow-proxy"]
 
 [lints.rust]
 # Toolchains older than clippy 1.100 do not know `unused_async_trait_impl`.
