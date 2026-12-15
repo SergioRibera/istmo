@@ -15,7 +15,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 
 use super::unix::{IfReq, QueueFd, set_mtu};
-use super::{Created, FrameFormat, Offloads, TunConfig, TunError};
+use super::{Created, FrameFormat, Offloads, QueueDiscipline, TunConfig, TunError};
+use crate::desktop::link::Rtnetlink;
 use crate::desktop::packet::VNET_HDR_LEN;
 
 pub(super) use super::unix::{interface_by_index, lookup_interface};
@@ -52,6 +53,18 @@ pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
     set_mtu(&name, config.mtu_value()).map_err(|source| TunError::os("SIOCSIFMTU", source))?;
     let interface =
         lookup_interface(&name).map_err(|source| TunError::os("if_nametoindex", source))?;
+    let qdisc_replaced = match config.qdisc() {
+        QueueDiscipline::NoQueue => match Rtnetlink::open()
+            .and_then(|mut netlink| netlink.set_root_noqueue(interface.index()))
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!(%interface, %error, "keeping the system qdisc: noqueue refused");
+                false
+            }
+        },
+        QueueDiscipline::System => false,
+    };
     let queues = files
         .into_iter()
         .map(|file| Queue {
@@ -66,6 +79,7 @@ pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
         } else {
             FrameFormat::Ip
         },
+        qdisc_replaced,
         queues,
     })
 }

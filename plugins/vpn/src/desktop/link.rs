@@ -30,6 +30,8 @@ use macos as imp;
 #[cfg(target_os = "windows")]
 use windows as imp;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::Backend as Rtnetlink;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::route_socket;
 

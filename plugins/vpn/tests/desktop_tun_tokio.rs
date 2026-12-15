@@ -135,6 +135,8 @@ struct Mirrored {
 impl Mirrored {
     fn start(waiter: Waiter) -> Self {
         let tun = Tun::create(&TunConfig::default().name("tokio%d")).unwrap();
+        // `noqueue`: super-packets reach the queue whole.
+        assert!(tun.qdisc_replaced());
         let (interface, mut queues) = tun.into_parts();
         let journal = Journal::at(
             std::env::temp_dir().join(format!("istmo-vpn-tokio-{}.journal", std::process::id())),
@@ -143,20 +145,6 @@ impl Mirrored {
             .address(IpPrefix::host(IpAddr::V4(LOCAL)))
             .route("10.78.0.0/24".parse().unwrap());
         let setup = async_io::block_on(LinkSetup::apply(&interface, &config, journal)).unwrap();
-        // A default qdisc that splits GSO packets (`cake`) would hand the
-        // TUN only MSS-sized packets.
-        let status = Command::new("tc")
-            .args([
-                "qdisc",
-                "replace",
-                "dev",
-                interface.name(),
-                "root",
-                "noqueue",
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success(), "tc qdisc replace … noqueue");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_io()
             .build()

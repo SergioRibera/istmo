@@ -135,6 +135,7 @@ pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
         interface,
         offloads: Offloads::default(),
         format: FrameFormat::Ip,
+        qdisc_replaced: false,
         queues: vec![Queue {
             fd: QueueFd::new(File::from(socket)),
         }],

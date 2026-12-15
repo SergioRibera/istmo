@@ -82,6 +82,7 @@ pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
         interface: Interface { name, index, luid },
         offloads: Offloads::default(),
         format: FrameFormat::Ip,
+        qdisc_replaced: false,
         queues: vec![Queue { session, waiter }],
     })
 }

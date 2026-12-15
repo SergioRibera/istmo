@@ -11,10 +11,10 @@
 //! path: kernel → TUN (offloads) → segmentation → coalescing → TUN →
 //! kernel.
 //!
-//! The offloading tunnel's qdisc is replaced with `noqueue`: a host whose
+//! The tunnels keep istmo's default root qdisc, `noqueue`: a host whose
 //! `net.core.default_qdisc` is `cake` (which splits GSO packets by default)
-//! or another qdisc that segments would otherwise hand the TUN only
-//! MSS-sized packets, and the GSO path would never be exercised.
+//! would otherwise hand the TUN only MSS-sized packets, and the GSO path
+//! would never be exercised.
 #![cfg(target_os = "linux")]
 #![expect(clippy::unwrap_used, reason = "setup failures should fail the test")]
 
@@ -31,7 +31,7 @@ use istmo_vpn::desktop::packet::gso::{MAX_FRAME, segment};
 use istmo_vpn::desktop::packet::{Coalescer, GsoKind, IpHeader, VNET_HDR_LEN, VirtioNetHdr};
 use istmo_vpn::desktop::{
     FrameFormat, Gateway, Interface, IpPrefix, Journal, LinkConfig, LinkSetup, NetworkMonitor,
-    Recovered, Tun, TunConfig, TunQueue,
+    QueueDiscipline, Recovered, Tun, TunConfig, TunQueue,
 };
 
 const ENV: &str = "ISTMO_VPN_IN_NETNS";
@@ -229,23 +229,16 @@ impl Mirrored {
             }
         );
         let uso = tun.offloads().uso;
+        assert!(tun.qdisc_replaced());
         let (interface, mut queues) = tun.into_parts();
         let setup =
             async_io::block_on(LinkSetup::apply(&interface, &config(), journal(tag))).unwrap();
-        if offload {
-            let status = Command::new("tc")
-                .args([
-                    "qdisc",
-                    "replace",
-                    "dev",
-                    interface.name(),
-                    "root",
-                    "noqueue",
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success(), "tc qdisc replace … noqueue");
-        }
+        // Set while the link was down, still in place once it is up.
+        assert!(
+            root_qdisc(interface.name()).starts_with("noqueue"),
+            "{}",
+            root_qdisc(interface.name())
+        );
         let mut queue = queues.pop().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let gso = Arc::new(GsoSeen::default());
@@ -415,6 +408,35 @@ fn offloads_and_queues() {
     assert_eq!(interface_mtu(found.name()), 1400);
     drop(tun);
     assert!(Interface::by_name(found.name()).is_err());
+
+    // Keeping the system qdisc: nothing replaced, the kernel's default
+    // attaches when the link comes up.
+    let tun = Tun::create(
+        &TunConfig::default()
+            .name("system%d")
+            .queue_discipline(QueueDiscipline::System),
+    )
+    .unwrap();
+    assert!(!tun.qdisc_replaced());
+    let name = tun.interface().name().to_owned();
+    ip(&format!("link set {name} up"));
+    let shown = root_qdisc(&name);
+    assert!(!shown.starts_with("noqueue"), "{shown}");
+}
+
+/// The root qdisc line of `tc qdisc show dev <name>`.
+fn root_qdisc(name: &str) -> String {
+    let out = Command::new("tc")
+        .args(["qdisc", "show", "dev", name, "root"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    shown
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("qdisc ")
+        .to_owned()
 }
 
 /// `SIOCGIFMTU` (`/sys` still shows the parent namespace).

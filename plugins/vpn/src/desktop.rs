@@ -94,7 +94,8 @@ pub use journal::Journal;
 pub use link::{BypassRoute, Gateway, LinkConfig, LinkError, LinkSetup, Recovered};
 pub use monitor::NetworkMonitor;
 pub use tun::{
-    DEFAULT_MTU, FrameFormat, Offloads, Tun, TunConfig, TunError, TunQueue, TunReader, TunWriter,
+    DEFAULT_MTU, FrameFormat, Offloads, QueueDiscipline, Tun, TunConfig, TunError, TunQueue,
+    TunReader, TunWriter,
 };
 #[cfg(feature = "tokio")]
 pub use tun::{TokioTunQueue, TokioTunReader, TokioTunWriter};

@@ -1,7 +1,8 @@
 //! Linux: link up through `SIOCSIFFLAGS`, addresses and routes over a
 //! blocking rtnetlink socket (the kernel acknowledges each request
 //! inline). IPv6 addresses carry `IFA_F_NODAD`; routes go to the main
-//! table with the interface as output.
+//! table with the interface as output. The same socket replaces the root
+//! qdisc of the TUN devices istmo creates.
 
 use std::io;
 use std::net::IpAddr;
@@ -14,6 +15,7 @@ use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessa
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
+use netlink_packet_route::tc::{TcAttribute, TcHandle, TcMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::NETLINK_ROUTE;
 use netlink_sys::{Socket, SocketAddr};
@@ -24,13 +26,13 @@ use crate::desktop::{Interface, IpPrefix};
 
 /// A connected rtnetlink socket.
 #[derive(Debug)]
-pub(super) struct Backend {
+pub(crate) struct Backend {
     socket: Socket,
     sequence: u32,
 }
 
 impl Backend {
-    pub(super) fn open() -> io::Result<Self> {
+    pub(crate) fn open() -> io::Result<Self> {
         let mut socket = Socket::new(NETLINK_ROUTE)?;
         socket.bind_auto()?;
         socket.connect(&SocketAddr::new(0, 0))?;
@@ -38,6 +40,18 @@ impl Backend {
             socket,
             sequence: 0,
         })
+    }
+
+    /// Makes `noqueue` the root qdisc of interface `index`
+    /// (`tc qdisc replace dev … root noqueue`): packets go straight to the
+    /// device, and GSO packets reach it whole whatever qdisc the system
+    /// would attach by default.
+    pub(crate) fn set_root_noqueue(&mut self, index: u32) -> io::Result<()> {
+        let message = noqueue_message(index)?;
+        self.request(
+            RouteNetlinkMessage::NewQueueDiscipline(message),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        )
     }
 
     pub(super) fn add_address(
@@ -306,9 +320,34 @@ fn route_message(index: u32, route: IpPrefix, gateway: Option<IpAddr>) -> RouteM
     message
 }
 
+/// `RTM_NEWQDISC` for a root `noqueue` on interface `index`.
+fn noqueue_message(index: u32) -> io::Result<TcMessage> {
+    let index = i32::try_from(index)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface index out of range"))?;
+    let mut message = TcMessage::with_index(index);
+    message.header.parent = TcHandle::ROOT;
+    message
+        .attributes
+        .push(TcAttribute::Kind("noqueue".to_owned()));
+    Ok(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_the_noqueue_request() {
+        let message = noqueue_message(7).unwrap();
+        assert_eq!(message.header.index, 7);
+        assert_eq!(message.header.parent, TcHandle::ROOT);
+        assert_eq!(message.header.handle, TcHandle::UNSPEC);
+        assert_eq!(
+            message.attributes,
+            vec![TcAttribute::Kind("noqueue".to_owned())]
+        );
+        assert!(noqueue_message(u32::MAX).is_err());
+    }
 
     #[test]
     fn builds_address_and_route_messages() {

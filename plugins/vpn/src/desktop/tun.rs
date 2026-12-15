@@ -64,8 +64,26 @@ pub struct TunConfig {
     mtu: u32,
     queues: NonZeroUsize,
     offload: bool,
+    qdisc: QueueDiscipline,
     #[cfg(target_os = "windows")]
     wintun: WintunOptions,
+}
+
+/// The queueing discipline of a Linux TUN istmo creates
+/// ([`TunConfig::queue_discipline`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QueueDiscipline {
+    /// `noqueue` as the root qdisc (the default), as kernel `WireGuard`
+    /// interfaces have: packets go straight to the queue's ring, and GSO
+    /// super-packets reach it whole. Qdiscs that split GSO packets (`cake`
+    /// by default, the system default on some hosts) would otherwise hand
+    /// the queue only MSS-sized packets whatever offloads were accepted.
+    #[default]
+    NoQueue,
+    /// Keep whatever qdisc the system attaches (`net.core.default_qdisc`),
+    /// for callers that shape or prioritise the tunnel's traffic
+    /// themselves.
+    System,
 }
 
 /// Wintun-specific settings (Windows).
@@ -85,6 +103,7 @@ impl Default for TunConfig {
             mtu: DEFAULT_MTU,
             queues: NonZeroUsize::MIN,
             offload: true,
+            qdisc: QueueDiscipline::NoQueue,
             #[cfg(target_os = "windows")]
             wintun: WintunOptions {
                 dll: None,
@@ -134,6 +153,16 @@ impl TunConfig {
     #[must_use]
     pub const fn offload(mut self, offload: bool) -> Self {
         self.offload = offload;
+        self
+    }
+
+    /// The root qdisc of the interface (default
+    /// [`QueueDiscipline::NoQueue`]). Linux only: macOS and Windows have no
+    /// configurable qdisc layer in front of `utun` / Wintun, which take no
+    /// segmentation offloads either. Ignored elsewhere.
+    #[must_use]
+    pub const fn queue_discipline(mut self, qdisc: QueueDiscipline) -> Self {
+        self.qdisc = qdisc;
         self
     }
 
@@ -190,6 +219,11 @@ impl TunConfig {
         self.offload
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn qdisc(&self) -> QueueDiscipline {
+        self.qdisc
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) const fn wintun_options(&self) -> &WintunOptions {
         &self.wintun
@@ -242,6 +276,7 @@ pub struct Tun {
     mtu: u32,
     offloads: Offloads,
     format: FrameFormat,
+    qdisc_replaced: bool,
     queues: Vec<TunQueue>,
 }
 
@@ -273,6 +308,7 @@ impl Tun {
             mtu: config.mtu_value(),
             offloads,
             format,
+            qdisc_replaced: created.qdisc_replaced,
             queues: created
                 .queues
                 .into_iter()
@@ -305,6 +341,17 @@ impl Tun {
         self.format
     }
 
+    /// Whether istmo made `noqueue` the interface's root qdisc
+    /// ([`QueueDiscipline::NoQueue`]). `false` when the configuration asked
+    /// for [`QueueDiscipline::System`], on macOS and Windows (no qdisc),
+    /// and when Linux refused the change: creation does not fail for it,
+    /// the reason is logged at debug level, and the system's qdisc stays
+    /// (which may split GSO packets).
+    #[must_use]
+    pub const fn qdisc_replaced(&self) -> bool {
+        self.qdisc_replaced
+    }
+
     /// Number of queues.
     #[must_use]
     pub const fn queue_count(&self) -> usize {
@@ -323,6 +370,8 @@ pub(crate) struct Created {
     pub(crate) interface: Interface,
     pub(crate) offloads: Offloads,
     pub(crate) format: FrameFormat,
+    /// `noqueue` was installed as the root qdisc (Linux).
+    pub(crate) qdisc_replaced: bool,
     pub(crate) queues: Vec<imp::Queue>,
 }
 
