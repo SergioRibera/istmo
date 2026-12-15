@@ -4,24 +4,30 @@
 
 ### Added
 
-- `istmo-vpn` `desktop` feature: the network primitives of a VPN client
-  service on Linux, macOS and Windows. `desktop::Tun` creates the tunnel
-  device (Linux `/dev/net/tun` with `IFF_VNET_HDR` checksum, TSO and USO
-  offloads negotiated down as the kernel allows, multi-queue; macOS
-  `utun`; Windows Wintun loaded from `wintun.dll` beside the executable)
-  with async, executor-agnostic queues. `desktop::LinkSetup` brings the
-  link up and applies addresses (IPv6 without DAD) and routes through
-  rtnetlink, `ioctl` and the routing socket, or IP Helper, updates them
-  by difference and removes exactly what it added; a `Journal` in the
+- `istmo-vpn` `desktop` module, built on Linux, macOS and Windows without a
+  feature (never on Android or iOS): the network primitives of a VPN
+  client service. `desktop::Tun` creates the tunnel device (Linux
+  `/dev/net/tun` with `IFF_VNET_HDR` checksum, TSO and USO offloads
+  negotiated down as the kernel allows, multi-queue; macOS `utun`; Windows
+  Wintun loaded from `wintun.dll` beside the executable); each queue
+  splits into one `TunReader` and `Clone`able `TunWriter` on async-io,
+  usable from any executor. `desktop::LinkSetup` brings the link up and
+  applies addresses (IPv6 without DAD) and routes (`/0` as two `/1`
+  halves) through rtnetlink, `ioctl` and the routing socket, or IP Helper,
+  updates them by difference, routes exit-node underlay endpoints through
+  the physical default gateway (`Gateway::find`, `set_bypass`,
+  `refresh_bypass`) and removes exactly what it added; a `Journal` in the
   app's state directory lets the next start undo what a crashed run left.
   `desktop::SystemDns` routes domains (split DNS) or every name to a
   resolver through systemd-resolved, NetworkManager, openresolv, Debian
   resolvconf or a backed-up `/etc/resolv.conf` on Linux (detected at run
   time), `/etc/resolver` files and the dynamic store on macOS, and NRPT
-  rules on Windows, reports the upstream servers and reverts.
-  `desktop::packet` splits GSO super-packets and coalesces segments into
-  them.
-
+  rules on Windows, reports the upstream servers, re-applies what the
+  system reverted (`enforce`) and reverts. `desktop::NetworkMonitor` and
+  `desktop::DnsWatcher` report link, address, route and resolver
+  configuration changes. `desktop::packet` splits GSO super-packets and
+  coalesces segments into them. `just clippy-cross` runs clippy for macOS
+  and Windows targets from Linux.
 - `istmo-build`: `DesktopServiceContract` describes a hardened system
   service. `systemd` (`SystemdOptions`): `Type=notify` / `exec`,
   `DynamicUser=`, typed `AmbientCapabilities=` and

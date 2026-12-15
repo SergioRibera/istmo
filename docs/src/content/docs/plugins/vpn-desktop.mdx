@@ -1,31 +1,36 @@
 ---
 title: VPN on desktop
-description: The tunnel device, interface addresses and routes, and system DNS routing a mesh or exit-node VPN client service needs on Linux, macOS and Windows, with backends picked by target and detected at run time.
+description: The tunnel device, interface addresses and routes (with exit-node bypass routes), system DNS routing and network change notifications a mesh or exit-node VPN client service needs on Linux, macOS and Windows, with backends picked by target and detected at run time.
 sidebar:
   order: 16
 ---
 
-The `desktop` feature of `istmo-vpn` gives a privileged VPN client service
-(a daemon, see [Desktop deployment](/istmo/advanced/desktop-deployment/))
-the three network primitives every mesh or exit-node VPN needs, in Rust,
-on Linux, macOS and Windows:
+The `istmo_vpn::desktop` module gives a privileged VPN client service (a
+daemon, see [Desktop deployment](/istmo/advanced/desktop-deployment/))
+the network primitives every mesh or exit-node VPN needs, in Rust, on
+Linux, macOS and Windows:
 
 | Primitive | Linux | macOS | Windows |
 | --------- | ----- | ----- | ------- |
 | `Tun` (tunnel device) | `/dev/net/tun`, `IFF_VNET_HDR` offloads (TSO4/6, USO4/6, checksum), multi-queue | `utun` kernel control | Wintun ring buffers |
 | `LinkSetup` (addresses, routes) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, routing socket | IP Helper |
 | `SystemDns` (split DNS, default resolver) | systemd-resolved, NetworkManager, openresolv, Debian resolvconf, `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT rules, adapter name servers |
+| `Gateway`, `LinkSetup::set_bypass` (exit nodes) | rtnetlink route dump | `RTM_GET` | `GetIpForwardTable2` |
+| `NetworkMonitor` (links, addresses, routes changed) | rtnetlink multicast | `PF_ROUTE` socket | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
+| `DnsWatcher` (resolver configuration changed) | inotify on `/etc/resolv.conf` | `SystemConfiguration` notifications | registry notifications |
 
-There is nothing to choose with cargo features beyond `desktop`: the
+There is no cargo feature to enable: the module is built on Linux, macOS
+and Windows whatever the features (and never on Android or iOS). The
 backend comes from the target, and where a host can be set up in several
 ways (who manages DNS on Linux) it is detected at run time, with
 fallbacks and a log line saying why. Mobile apps keep the packet tunnel
-of the [`tunnel` feature](/istmo/plugins/vpn/); `desktop` adds no native
-pieces.
+of the [`tunnel` feature](/istmo/plugins/vpn/); the desktop module adds
+no native pieces.
 
 ```toml
 [dependencies]
-istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["desktop"] }
+# Only the desktop primitives: no mobile feature.
+istmo-vpn = { version = "0.1.1-alpha.11", default-features = false }
 ```
 
 The I/O is executor-agnostic, like the rest of istmo: tunnel queues run on
@@ -41,7 +46,7 @@ use istmo_vpn::desktop::{
 
 let tun = Tun::create(&TunConfig::default().name("acme%d").mtu(1280))?;
 
-let link = LinkSetup::apply(
+let mut link = LinkSetup::apply(
     tun.interface(),
     &LinkConfig::default()
         .address("100.64.0.7/32".parse()?)
@@ -52,7 +57,7 @@ let link = LinkSetup::apply(
 )
 .await?;
 
-let dns = SystemDns::apply(
+let mut dns = SystemDns::apply(
     tun.interface(),
     &DnsRouting::new("100.100.100.100:53".parse()?)
         .domain("acme.internal")
@@ -66,7 +71,13 @@ let dns = SystemDns::apply(
 let upstreams = dns.upstreams().await?;
 
 let (_interface, queues) = tun.into_parts();
-// One task per queue: `recv` / `recv_batch`, `send` / `send_vectored`.
+for queue in queues {
+    // One reader per queue; the writer is `Clone` for every task that
+    // writes into the tunnel.
+    let (mut reader, writer) = queue.split();
+    // reader.recv(&mut buf).await? / reader.recv_batch(..)
+    // writer.send(&frame).await? / writer.send_vectored(..)
+}
 
 // Shutdown.
 dns.revert().await?;
@@ -98,7 +109,9 @@ super-packet written with a single vectored write, so the kernel walks its
 stack once per frame. Offloads are negotiated down when the kernel refuses
 some (USO needs Linux 6.2; `Tun::offloads` says what was accepted).
 
-Read a queue from one task at a time; writing from another task is fine.
+Reading takes `&mut self`: a queue has exactly one reader, which the type
+system enforces (`TunQueue::split` gives the one `TunReader` and a
+`Clone`able `TunWriter`).
 
 ### Wintun on Windows
 
@@ -141,8 +154,46 @@ exactly what was added; entries already gone are fine.
 | addresses | `RTM_NEWADDR` (`IFA_F_NODAD`) | `SIOCAIFADDR` (point-to-point), `SIOCAIFADDR_IN6` (`IN6_IFF_NODAD`, infinite lifetimes) | `CreateUnicastIpAddressEntry` (DAD state preferred) |
 | routes | `RTM_NEWROUTE`, main table, output interface | `RTM_ADD` with the interface's link address as gateway; `/0` installed as two `/1` halves | `CreateIpForwardEntry2`, on-link |
 
-A default route sends the underlay too: add a host route for the
-underlay endpoint outside the tunnel before routing `0.0.0.0/0` into it.
+A route to `0.0.0.0/0` or `::/0` is installed as its two `/1` halves on
+every OS: more specific than the system's default route, which stays in
+place underneath (and is never replaced or deleted by `cleanup`).
+
+### Exit nodes: bypass routes
+
+When the tunnel takes the default route, the underlay traffic (to the
+coordinator, relays, peers' public addresses) must keep leaving through
+the physical network. `LinkSetup::set_bypass` routes each endpoint as a
+host route through the host's current default gateway of its family:
+
+```rust
+use istmo_vpn::desktop::{Gateway, LinkConfig, NetworkMonitor};
+
+let full = LinkConfig::default()
+    .address("100.64.0.7/32".parse()?)
+    .route("0.0.0.0/0".parse()?)
+    .route("::/0".parse()?);
+link.update(&full).await?;
+link.set_bypass(&[coordinator_ip, relay_ip]).await?;
+
+// Follow the default gateway when the host changes networks.
+let mut monitor = NetworkMonitor::new()?;
+loop {
+    monitor.changed().await?;
+    if link.refresh_bypass().await? {
+        // The gateway moved: re-probe the underlay paths.
+    }
+}
+```
+
+`Gateway::find(ipv6, Some(tunnel_interface))` reports the physical default
+gateway (interface and next hop) itself: the default route with the
+lowest metric that is not the tunnel's (Linux: the main table's routes by
+priority; macOS: `RTM_GET` of the exact default route; Windows: the
+`GetIpForwardTable2` default routes by route plus interface metric).
+Bypass routes are journaled like the others; because they go through
+physical interfaces, which outlive the tunnel, recovery removes them
+whenever their interface still exists. An endpoint whose family has no
+default gateway gets no route until `refresh_bypass` finds one.
 
 ### The journal
 
@@ -157,6 +208,35 @@ do it on their own. Closing a TUN device removes its addresses and routes
 on every OS, so the link journal matters most for interfaces that outlive
 the process; the DNS journal matters always: a rewritten
 `/etc/resolv.conf`, resolver files and NRPT rules persist.
+
+## Following network changes
+
+`NetworkMonitor::changed` resolves when links, addresses or routes change
+(bursts are reported once; this process's own changes too).
+`SystemDns::watch` gives a `DnsWatcher` whose `changed` resolves when the
+resolver configuration the backend writes may have been changed by
+someone else. In both cases call the idempotent re-apply:
+
+| | Re-apply | Returns |
+| - | -------- | ------- |
+| routes | `LinkSetup::refresh_bypass` | whether a bypass route moved |
+| DNS | `SystemDns::enforce` | `Enforcement::Intact`, `Restored` (something else had changed it) or `Reasserted` (resolved cannot be queried, the routing was sent again) |
+
+```rust
+let mut watcher = dns.watch()?;
+loop {
+    watcher.changed().await?;
+    dns.enforce().await?;
+}
+```
+
+What `enforce` checks: resolv.conf still carries the resolver (and, for a
+rewritten file, istmo's marker); NetworkManager's applied connection still
+has the routing domains; the macOS resolver files and the primary
+service's DNS key still carry istmo's marker (the DHCP client rewrites
+that key on lease renewal, which the watcher reports); the NRPT rules
+exist and the adapter's `NameServer` is the resolver. A change it finds is
+re-applied with a fresh backup of what the system wrote meanwhile.
 
 ## System DNS
 
@@ -194,7 +274,8 @@ Notes per backend:
 - **macOS**: resolver files carrying istmo's marker are the only ones
   written or removed; an administrator's own files make `apply` fail.
   The DHCP client rewrites the primary service's DNS key when its lease
-  renews, so re-apply the default route after network changes.
+  renews; the `DnsWatcher` reports it and `enforce` puts the override
+  back.
 - **Windows** only queries NRPT servers on port 53.
 
 ## Privileges
@@ -207,16 +288,22 @@ Notes per backend:
 ## What is tested
 
 - Linux: unit tests for every message and file the backends write
-  (netlink messages, resolved calls, NetworkManager settings, resolvconf
-  commands, resolv.conf rewriting and restore against a temporary root,
-  detection), end-to-end tests in unprivileged user and network
-  namespaces (`unshare -rn`, run by `cargo test -p istmo-vpn --features
-  desktop`): TCP over IPv4 and IPv6 and UDP through an offloading and a
-  plain TUN, multi-queue, MTU, address and route updates, cleanup and
-  journal recovery; resolved and NetworkManager are probed live,
-  read-only (`cargo test … -- --ignored`).
-- macOS and Windows: the pure parts (ioctl and routing messages, resolver
-  files, NRPT values) are unit-tested on every host; the backends are
-  checked with clippy for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`. Their run-time
-  behaviour is not exercised by the test suite yet.
+  (netlink messages and default-route parsing, resolved calls,
+  NetworkManager settings and their check, resolvconf commands,
+  resolv.conf rewriting and restore against a temporary root, detection,
+  inotify event parsing), and end-to-end tests in unprivileged user and
+  network namespaces (`unshare -rn`, run by `cargo test -p istmo-vpn`):
+  TCP over IPv4 and IPv6 and UDP through an offloading and a plain TUN,
+  multi-queue, MTU, address and route updates, cleanup and journal
+  recovery; a full tunnel (`/0` as `/1` halves) over a veth underlay with
+  bypass routes following the default gateway to another link, their
+  cleanup and crash recovery; the network monitor reporting a route
+  change; the resolv.conf watcher reporting a rewrite of a symlink's
+  target and ignoring unrelated files. resolved and NetworkManager are
+  probed live, read-only (`cargo test … -- --ignored`).
+- macOS and Windows: the pure parts (ioctl and routing messages, the
+  `RTM_GET` reply parser, resolver files, NRPT values) are unit-tested on
+  every host; the backends pass clippy for `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` and
+  `x86_64-pc-windows-gnu` (`just clippy-cross`). Their run-time behaviour
+  is not exercised by the test suite yet.

@@ -1,14 +1,14 @@
 ---
 title: VPN en escritorio
-description: El dispositivo de túnel, las direcciones y rutas de la interfaz y el enrutamiento del DNS del sistema que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
+description: El dispositivo de túnel, las direcciones y rutas de la interfaz (con rutas de bypass para nodos de salida), el enrutamiento del DNS del sistema y los avisos de cambios de red que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
 sidebar:
   order: 16
 ---
 
-La feature `desktop` de `istmo-vpn` le da a un servicio cliente de VPN
-con privilegios (un daemon, ver
+El módulo `istmo_vpn::desktop` le da a un servicio cliente de VPN con
+privilegios (un daemon, ver
 [Despliegue en escritorio](/istmo/es/advanced/desktop-deployment/)) las
-tres primitivas de red que toda VPN mesh o de nodo de salida necesita, en
+primitivas de red que toda VPN mesh o de nodo de salida necesita, en
 Rust, en Linux, macOS y Windows:
 
 | Primitiva | Linux | macOS | Windows |
@@ -16,17 +16,23 @@ Rust, en Linux, macOS y Windows:
 | `Tun` (dispositivo de túnel) | `/dev/net/tun`, offloads `IFF_VNET_HDR` (TSO4/6, USO4/6, checksum), varias colas | control de kernel `utun` | anillos de Wintun |
 | `LinkSetup` (direcciones, rutas) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, socket de rutas | IP Helper |
 | `SystemDns` (DNS dividido, resolver por defecto) | systemd-resolved, NetworkManager, openresolv, resolvconf de Debian, `/etc/resolv.conf` | `/etc/resolver/<dominio>`, dynamic store de `SystemConfiguration` | reglas NRPT, servidores de nombres del adaptador |
+| `Gateway`, `LinkSetup::set_bypass` (nodos de salida) | dump de rutas por rtnetlink | `RTM_GET` | `GetIpForwardTable2` |
+| `NetworkMonitor` (cambios de enlaces, direcciones, rutas) | multicast de rtnetlink | socket `PF_ROUTE` | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
+| `DnsWatcher` (cambios de la configuración del resolver) | inotify sobre `/etc/resolv.conf` | avisos de `SystemConfiguration` | avisos del registro |
 
-No hay nada que elegir con features de Cargo además de `desktop`: el
-backend sale del target y, donde un host puede estar configurado de varias
-formas (quién maneja el DNS en Linux), se detecta en tiempo de ejecución,
-con alternativas y una línea de log que dice por qué. Las apps móviles
-siguen con el túnel de paquetes de la [feature `tunnel`](/istmo/es/plugins/vpn/);
-`desktop` no agrega piezas nativas.
+No hay feature de Cargo que activar: el módulo se compila en Linux, macOS
+y Windows con cualquier conjunto de features (y nunca en Android ni iOS).
+El backend sale del target y, donde un host puede estar configurado de
+varias formas (quién maneja el DNS en Linux), se detecta en tiempo de
+ejecución, con alternativas y una línea de log que dice por qué. Las apps
+móviles siguen con el túnel de paquetes de la
+[feature `tunnel`](/istmo/es/plugins/vpn/); el módulo de escritorio no
+agrega piezas nativas.
 
 ```toml
 [dependencies]
-istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["desktop"] }
+# Solo las primitivas de escritorio: ninguna feature móvil.
+istmo-vpn = { version = "0.1.1-alpha.11", default-features = false }
 ```
 
 La E/S no depende de un executor, como el resto de istmo: las colas del
@@ -43,7 +49,7 @@ use istmo_vpn::desktop::{
 
 let tun = Tun::create(&TunConfig::default().name("acme%d").mtu(1280))?;
 
-let link = LinkSetup::apply(
+let mut link = LinkSetup::apply(
     tun.interface(),
     &LinkConfig::default()
         .address("100.64.0.7/32".parse()?)
@@ -54,7 +60,7 @@ let link = LinkSetup::apply(
 )
 .await?;
 
-let dns = SystemDns::apply(
+let mut dns = SystemDns::apply(
     tun.interface(),
     &DnsRouting::new("100.100.100.100:53".parse()?)
         .domain("acme.internal")
@@ -68,7 +74,13 @@ let dns = SystemDns::apply(
 let upstreams = dns.upstreams().await?;
 
 let (_interface, queues) = tun.into_parts();
-// Una tarea por cola: `recv` / `recv_batch`, `send` / `send_vectored`.
+for queue in queues {
+    // Un lector por cola; el escritor es `Clone` para cada tarea que
+    // escriba en el túnel.
+    let (mut reader, writer) = queue.split();
+    // reader.recv(&mut buf).await? / reader.recv_batch(..)
+    // writer.send(&frame).await? / writer.send_vectored(..)
+}
 
 // Al terminar.
 dns.revert().await?;
@@ -100,7 +112,9 @@ recorre su pila una vez por trama. Los offloads se negocian a menos si el
 kernel rechaza alguno (USO necesita Linux 6.2; `Tun::offloads` dice qué
 se aceptó).
 
-Leé cada cola desde una sola tarea a la vez; escribir desde otra está bien.
+Leer toma `&mut self`: una cola tiene exactamente un lector, y el sistema
+de tipos lo garantiza (`TunQueue::split` entrega el único `TunReader` y un
+`TunWriter` clonable).
 
 ### Wintun en Windows
 
@@ -144,8 +158,48 @@ exactamente lo agregado; lo que ya no existe no es error.
 | direcciones | `RTM_NEWADDR` (`IFA_F_NODAD`) | `SIOCAIFADDR` (punto a punto), `SIOCAIFADDR_IN6` (`IN6_IFF_NODAD`, vida infinita) | `CreateUnicastIpAddressEntry` (estado DAD preferido) |
 | rutas | `RTM_NEWROUTE`, tabla main, interfaz de salida | `RTM_ADD` con la dirección de enlace de la interfaz como gateway; `/0` se instala como dos mitades `/1` | `CreateIpForwardEntry2`, on-link |
 
-Una ruta por defecto también se lleva el underlay: agregá antes una ruta
-de host al endpoint del underlay por fuera del túnel.
+Una ruta a `0.0.0.0/0` o `::/0` se instala como sus dos mitades `/1` en
+todos los sistemas: más específicas que la ruta por defecto del sistema,
+que queda debajo (y `cleanup` nunca la reemplaza ni la borra).
+
+### Nodos de salida: rutas de bypass
+
+Cuando el túnel toma la ruta por defecto, el tráfico del underlay (al
+coordinador, a los relays, a las direcciones públicas de los peers) tiene
+que seguir saliendo por la red física. `LinkSetup::set_bypass` le da a
+cada endpoint una ruta de host por el gateway por defecto actual de su
+familia:
+
+```rust
+use istmo_vpn::desktop::{Gateway, LinkConfig, NetworkMonitor};
+
+let full = LinkConfig::default()
+    .address("100.64.0.7/32".parse()?)
+    .route("0.0.0.0/0".parse()?)
+    .route("::/0".parse()?);
+link.update(&full).await?;
+link.set_bypass(&[coordinator_ip, relay_ip]).await?;
+
+// Seguir al gateway por defecto cuando el host cambia de red.
+let mut monitor = NetworkMonitor::new()?;
+loop {
+    monitor.changed().await?;
+    if link.refresh_bypass().await? {
+        // El gateway cambió: volvé a sondear los caminos del underlay.
+    }
+}
+```
+
+`Gateway::find(ipv6, Some(interfaz_del_túnel))` informa el gateway físico
+(interfaz y siguiente salto): la ruta por defecto de menor métrica que no
+sea la del túnel (Linux: rutas de la tabla main por prioridad; macOS:
+`RTM_GET` de la ruta por defecto exacta; Windows: rutas por defecto de
+`GetIpForwardTable2` por métrica de ruta más métrica de interfaz). Las
+rutas de bypass quedan en el journal como las demás; como pasan por
+interfaces físicas, que sobreviven al túnel, la recuperación las quita
+siempre que su interfaz siga existiendo. Un endpoint cuya familia no
+tenga gateway por defecto no recibe ruta hasta que `refresh_bypass`
+encuentre uno.
 
 ### El journal
 
@@ -161,6 +215,36 @@ direcciones y rutas en todos los sistemas, así que el journal del enlace
 importa sobre todo para interfaces que sobreviven al proceso; el de DNS
 importa siempre: un `/etc/resolv.conf` reescrito, los archivos de
 resolver y las reglas NRPT persisten.
+
+## Seguir los cambios de red
+
+`NetworkMonitor::changed` se resuelve cuando cambian enlaces, direcciones o
+rutas (una ráfaga se informa una vez; también los cambios de este
+proceso). `SystemDns::watch` da un `DnsWatcher` cuyo `changed` se resuelve
+cuando otro pudo haber cambiado la configuración del resolver que escribe
+el backend. En ambos casos se llama a la reaplicación idempotente:
+
+| | Reaplicar | Devuelve |
+| - | --------- | -------- |
+| rutas | `LinkSetup::refresh_bypass` | si se movió una ruta de bypass |
+| DNS | `SystemDns::enforce` | `Enforcement::Intact`, `Restored` (otro lo había cambiado) o `Reasserted` (resolved no se puede consultar y se reenvió) |
+
+```rust
+let mut watcher = dns.watch()?;
+loop {
+    watcher.changed().await?;
+    dns.enforce().await?;
+}
+```
+
+Qué revisa `enforce`: que resolv.conf siga teniendo el resolver (y, si es
+un archivo reescrito, la marca de istmo); que la conexión aplicada de
+NetworkManager siga teniendo los dominios de ruteo; que los archivos de
+resolver de macOS y la clave DNS del servicio primario sigan con la marca
+de istmo (el cliente DHCP reescribe esa clave al renovar, y el watcher lo
+informa); que existan las reglas NRPT y que el `NameServer` del adaptador
+sea el resolver. Un cambio que encuentre se vuelve a aplicar respaldando
+lo que el sistema escribió mientras tanto.
 
 ## DNS del sistema
 
@@ -197,8 +281,8 @@ Notas por backend:
   se respeta. glibc no tiene servidores por dominio, por eso no divide.
 - **macOS**: solo se escriben o borran archivos de resolver con la marca
   de istmo; los propios de un administrador hacen fallar `apply`. El
-  cliente DHCP reescribe la clave DNS del servicio primario al renovar,
-  así que volvé a aplicar la ruta por defecto tras cambios de red.
+  cliente DHCP reescribe la clave DNS del servicio primario al renovar;
+  el `DnsWatcher` lo informa y `enforce` vuelve a poner el reemplazo.
 - **Windows** solo consulta servidores NRPT en el puerto 53.
 
 ## Privilegios
@@ -211,18 +295,23 @@ Notas por backend:
 ## Qué está probado
 
 - Linux: tests unitarios de cada mensaje y archivo que escriben los
-  backends (mensajes netlink, llamadas a resolved, ajustes de
-  NetworkManager, comandos de resolvconf, reescritura y restauración de
-  resolv.conf sobre una raíz temporal, detección), tests de punta a punta
-  en namespaces de usuario y red sin privilegios (`unshare -rn`, que corre
-  `cargo test -p istmo-vpn --features desktop`): TCP sobre IPv4 e IPv6 y
-  UDP a través de un TUN con y sin offloads, varias colas, MTU,
-  actualización de direcciones y rutas, limpieza y recuperación desde el
-  journal; resolved y NetworkManager se consultan en vivo, solo lectura
-  (`cargo test … -- --ignored`).
-- macOS y Windows: las partes puras (mensajes de ioctl y de rutas,
-  archivos de resolver, valores NRPT) tienen tests unitarios en cualquier
-  host; los backends pasan clippy para `aarch64-apple-darwin`,
-  `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` y
-  `x86_64-pc-windows-gnu`. Su comportamiento en tiempo de ejecución aún no
-  lo ejercita la suite de tests.
+  backends (mensajes netlink y lectura de rutas por defecto, llamadas a
+  resolved, ajustes de NetworkManager y su verificación, comandos de
+  resolvconf, reescritura y restauración de resolv.conf sobre una raíz
+  temporal, detección, parseo de eventos de inotify), y tests de punta a
+  punta en namespaces de usuario y red sin privilegios (`unshare -rn`, que
+  corre `cargo test -p istmo-vpn`): TCP sobre IPv4 e IPv6 y UDP a través
+  de un TUN con y sin offloads, varias colas, MTU, actualización de
+  direcciones y rutas, limpieza y recuperación desde el journal; un túnel
+  completo (`/0` como mitades `/1`) sobre un underlay de veth con rutas de
+  bypass que siguen al gateway por defecto a otro enlace, su limpieza y su
+  recuperación tras una caída; el monitor de red informando un cambio de
+  ruta; el watcher de resolv.conf informando la reescritura del destino de
+  un symlink e ignorando archivos ajenos. resolved y NetworkManager se
+  consultan en vivo, solo lectura (`cargo test … -- --ignored`).
+- macOS y Windows: las partes puras (mensajes de ioctl y de rutas, el
+  parser de respuestas `RTM_GET`, archivos de resolver, valores NRPT)
+  tienen tests unitarios en cualquier host; los backends pasan clippy para
+  `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`
+  y `x86_64-pc-windows-gnu` (`just clippy-cross`). Su comportamiento en
+  tiempo de ejecución aún no lo ejercita la suite de tests.
