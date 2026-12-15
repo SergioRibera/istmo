@@ -14,13 +14,13 @@ targets:
       - package: "GoogleSignIn-iOS"
         product: "GoogleSignIn"
     sources:
-      - path: "../../../../plugins/google-sign-in/native/ios"
+      - path: "../.istmo/plugins/ISTMO_GOOGLE_SIGN_IN"
         name: ISTMO_GOOGLE_SIGN_IN
         type: group
         createIntermediateGroups: true
         excludes:
           - "*.fragment"
-      - path: "../../../../plugins/notifications/native/ios"
+      - path: "../.istmo/plugins/ISTMO_NOTIFICATIONS"
         name: ISTMO_NOTIFICATIONS
         type: group
         createIntermediateGroups: true

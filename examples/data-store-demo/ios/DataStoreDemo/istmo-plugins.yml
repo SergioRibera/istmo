@@ -7,7 +7,7 @@
 targets:
   DataStoreDemo:
     sources:
-      - path: "../../../../plugins/data-store/native/ios"
+      - path: "../.istmo/plugins/ISTMO_DATA_STORE"
         name: ISTMO_DATA_STORE
         type: group
         createIntermediateGroups: true

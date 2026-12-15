@@ -7,7 +7,7 @@
 targets:
   LiveActivityDemo:
     sources:
-      - path: "../../../../plugins/live-activity/native/ios"
+      - path: "../.istmo/plugins/ISTMO_LIVE_ACTIVITY"
         name: ISTMO_LIVE_ACTIVITY
         type: group
         createIntermediateGroups: true

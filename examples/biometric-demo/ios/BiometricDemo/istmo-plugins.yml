@@ -7,7 +7,7 @@
 targets:
   BiometricDemo:
     sources:
-      - path: "../../../../plugins/biometric/native/ios"
+      - path: "../.istmo/plugins/ISTMO_BIOMETRIC"
         name: ISTMO_BIOMETRIC
         type: group
         createIntermediateGroups: true
