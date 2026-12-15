@@ -241,6 +241,35 @@ check-generated-native:
     scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
     plugins/notifications/tests/native/android/check.sh
 
+# ---- Cross clippy (desktop targets from Linux) ---------------------
+#
+# Clippy for macOS and Windows without their SDKs: checking does not link,
+# so those targets' standard libraries are enough. The toolchain is the
+# stable one of the fenix revision `flake.lock` pins, combined with the
+# targets' rust-std. `just clippy-cross` checks istmo-vpn on every target;
+# `just clippy-cross "istmo-tray istmo-vpn" x86_64-pc-windows-msvc` picks.
+
+cross_targets := "x86_64-pc-windows-msvc x86_64-pc-windows-gnu aarch64-apple-darwin x86_64-apple-darwin"
+
+clippy-cross crates="istmo-vpn" targets=cross_targets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    std=""
+    for target in {{targets}}; do std="$std f.targets.$target.stable.rust-std"; done
+    toolchain=$(nix build --no-link --print-out-paths --impure --expr "
+      let
+        lock = (builtins.fromJSON (builtins.readFile $PWD/flake.lock)).nodes.fenix.locked;
+        fenix = builtins.getFlake \"github:\${lock.owner}/\${lock.repo}/\${lock.rev}\";
+        f = fenix.packages.\${builtins.currentSystem};
+      in f.combine [ f.stable.toolchain $std ]")
+    for target in {{targets}}; do
+        for crate in {{crates}}; do
+            echo "== clippy $crate --target $target"
+            PATH="$toolchain/bin:$PATH" CARGO_TARGET_DIR=target/cross \
+                cargo clippy -p "$crate" --target "$target" --all-features --all-targets -- -D warnings
+        done
+    done
+
 # ---- Docs -----------------------------------------------------------
 #
 # Regenerate MDX partials for every shipped plugin's `#[istmo::message]`
