@@ -248,6 +248,12 @@
               # cc-rs (mozjpeg-sys, …) uses the gcc above.
               llvmPackages_latest.libclang.lib
               nasm
+              # istmo-vpn's namespace tests: links, namespaces and the
+              # forwarding backends.
+              iproute2
+              util-linux
+              nftables
+              iptables
             ];
 
             # rustup-managed toolchain in ~/.cargo/bin is used as-is; we only

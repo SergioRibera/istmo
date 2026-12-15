@@ -14,6 +14,7 @@
 //! | --------- | ----- | ----- | ------- |
 //! | [`Tun`] | `/dev/net/tun`, `IFF_VNET_HDR` offloads (TSO4/6, USO4/6, checksum), multi-queue | `utun` kernel control | Wintun (`wintun.dll`) ring buffers |
 //! | [`LinkSetup`] | rtnetlink | `ioctl` (`SIOCAIFADDR`, `SIOCAIFADDR_IN6`), routing socket | IP Helper |
+//! | [`Forwarding`] | sysctls, nftables or iptables (NAT and guards) | sysctls, `pf` anchor | interface forwarding, Windows NAT |
 //! | [`SystemDns`] | systemd-resolved, `NetworkManager`, resolvconf (openresolv / Debian), static `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT, interface name servers |
 //!
 //! The I/O is executor-agnostic: tunnel queues wait on `async-io`'s
@@ -77,6 +78,7 @@
 //! ```
 
 mod dns;
+mod forward;
 mod journal;
 mod link;
 mod monitor;
@@ -90,6 +92,7 @@ use std::str::FromStr;
 pub use dns::{
     DnsBackend, DnsError, DnsRouting, DnsWatcher, Enforcement, SplitFallback, SystemDns,
 };
+pub use forward::{Forwarding, ForwardingBackend, ForwardingConfig, ForwardingError};
 pub use journal::Journal;
 pub use link::{BypassRoute, Gateway, LinkConfig, LinkError, LinkSetup, Recovered};
 pub use monitor::NetworkMonitor;

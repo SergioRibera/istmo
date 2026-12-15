@@ -4,6 +4,24 @@
 
 ### Added
 
+- `istmo-vpn` `desktop::Forwarding`: a VPN gateway (exit node) forwards
+  its tunnel's traffic to the host's other networks with source NAT.
+  `ForwardingConfig` names the clients' source prefixes, an optional cap
+  of tracked connections per client address and whether clients may reach
+  the host's own non-tunnel addresses (default no). Linux turns on
+  `ip_forward` / IPv6 forwarding (raising `accept_ra` 1 → 2 so the host
+  keeps its router advertisements) and installs one nftables `inet` table
+  per tunnel (masquerade, `ct count` cap, no new connections into the
+  tunnel, no routing between the host's other interfaces when this call
+  turned forwarding on, `fib daddr . iif` host guard), falling back to
+  iptables / ip6tables rules; macOS uses the forwarding sysctls and a `pf`
+  anchor under `com.apple/` (enabled with a `pfctl -E` reference); Windows
+  enables interface forwarding and a `WinNAT` (IPv4). Every change is
+  journaled and `Forwarding::recover` undoes a crashed run's.
+  `tests/desktop_forward_netns.rs` checks both Linux backends in user
+  namespaces (`connlimit` through iptables-nft did not enforce the cap
+  there; nftables did). The dev shell gains `nftables`, `iptables`,
+  `iproute2` and `util-linux`.
 - `istmo-vpn` desktop tunnel queues can wait on the application's own
   runtime instead of `async-io`'s reactor thread. The `tokio` feature (an
   executor integration; every platform works without it) adds
