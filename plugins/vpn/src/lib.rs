@@ -152,6 +152,8 @@ pub use config::{
     ProxyConfig, ProxyCredentials, ProxyMode, ProxyServer, ProxyServers, TunnelConfig,
     TunnelConfigBuilder, TunnelError, UnderlayKind, UnderlayPath,
 };
+#[cfg(all(feature = "tunnel", feature = "tokio", unix))]
+pub use device::TokioTunDevice;
 #[cfg(all(feature = "tunnel", unix))]
 pub use device::{Framing, OpenError, PacketPath, TunDevice};
 #[cfg(feature = "tunnel")]

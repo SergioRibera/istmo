@@ -110,6 +110,32 @@ istmo::runtime!(
 (Error conversions are abbreviated; `?` on parse / IO errors needs a
 `From` into your error type.)
 
+### Moving packets
+
+`TunDevice` reads and writes bare IP packets whatever its `Framing`: the
+4-byte family prefix of an iOS `utun` (`Framing::AfPrefixed`) is stripped
+on reads and derived from the version nibble on writes, in the same
+`readv` / `writev`.
+
+| Method | Does |
+|---|---|
+| `set_nonblocking(bool)` | switches the descriptor's `O_NONBLOCK` |
+| `try_recv(&mut buf)` | one packet; `Ok(None)` when none is queued |
+| `try_send(&packet)` | one packet; `Ok(false)` when the descriptor would block; neither IPv4 nor IPv6 → `InvalidInput` |
+
+With the `tokio` feature, `TokioTunDevice::new(device)` makes it
+non-blocking and registers it with the current runtime; `recv` and `send`
+wait and take `&self`, so one `Arc<TokioTunDevice>` serves a reader task
+and a writer task. Any other reactor polls the descriptor (`AsFd`) and
+calls `try_recv` / `try_send`.
+
+```rust
+let device = std::sync::Arc::new(istmo_vpn::TokioTunDevice::new(device)?);
+let mut packet = vec![0u8; 1500];
+let len = device.recv(&mut packet).await?;
+device.send(&packet[..len]).await?;
+```
+
 ### What each platform does
 
 `Unsupported` means the call fails with `VpnError::Unsupported` /

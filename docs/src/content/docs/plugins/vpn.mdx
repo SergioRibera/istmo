@@ -84,6 +84,20 @@ point = "packet-tunnel"
 crate = "../tunnel"          # the extension's staticlib crate
 ```
 
+`TunDevice::try_recv` / `try_send` move bare IP packets whatever the
+`Framing` (the iOS `utun` family prefix is stripped and added for you);
+`set_nonblocking` switches the descriptor's mode. With the `tokio`
+feature, `TokioTunDevice` waits on the application's runtime: `recv` and
+`send` take `&self`, so one `Arc<TokioTunDevice>` serves a reader task and
+a writer task.
+
+```rust
+let device = std::sync::Arc::new(istmo_vpn::TokioTunDevice::new(device)?);
+let mut packet = vec![0u8; 1500];
+let len = device.recv(&mut packet).await?;
+device.send(&packet[..len]).await?;
+```
+
 Every `VpnService.Builder` and `NEPacketTunnelNetworkSettings` setting
 has a typed home in `TunnelConfig` and `ProfileRouting`; what a platform
 cannot apply answers `Unsupported`. The plugin README has the full

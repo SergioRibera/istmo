@@ -36,7 +36,8 @@ dns-proxy = ["flow-proxy"]
 flow-proxy = []
 # An executor integration, not a platform backend: `desktop::TokioTunQueue`
 # waits for tunnel queues on the application's tokio runtime instead of
-# async-io's reactor thread. Every platform works without it.
+# async-io's reactor thread, and with `tunnel` `TokioTunDevice` waits for
+# the mobile tunnel's packets on it. Every platform works without it.
 tokio = ["dep:tokio"]
 
 [dependencies]
@@ -45,7 +46,7 @@ istmo-macros = { workspace = true }
 
 # Finding the provider's utun socket (`getpeername`, `CTLIOCGINFO`); on
 # desktop the TUN / utun ioctls.
-[target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
 # Desktop (Linux, macOS, Windows) tunnel device, link configuration and
@@ -56,8 +57,12 @@ libc = "0.2"
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 async-io = "2.6"
 tracing = { workspace = true }
-# `AsyncFd::register` (the I/O-safe registration) needs 1.54; `rt` for the
-# runtime handle the registration goes to.
+
+# The `tokio` feature: desktop `TokioTunQueue` on Linux and macOS, the
+# packet tunnel's `TokioTunDevice` on every unix target (Android and iOS
+# included). `AsyncFd::register` (the I/O-safe registration) needs 1.54;
+# `rt` for the runtime handle the registration goes to.
+[target.'cfg(unix)'.dependencies]
 tokio = { version = "1.54", default-features = false, features = ["net", "rt"], optional = true }
 
 # Desktop on Linux: blocking rtnetlink requests (the kernel answers
@@ -107,10 +112,10 @@ flume = { workspace = true }
 libc = "0.2"
 
 # The namespace tests bind before connecting (TCP simultaneous open);
-# the tokio integration's tests run a multi-thread runtime.
+# the tokio integrations' tests run a multi-thread runtime and sleep on it.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 socket2 = "0.6"
-tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time"] }
 
 [[test]]
 name = "tunnel_flow"

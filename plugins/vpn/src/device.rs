@@ -1,7 +1,10 @@
 //! The tunnel interface as Rust holds it, and the [`TunnelClient`]
 //! helpers that produce it.
 
+#[cfg(feature = "tokio")]
+mod on_tokio;
 mod packet_flow;
+mod packet_io;
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos"))]
 mod utun;
 
@@ -11,6 +14,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawF
 use istmo_core::IstmoError;
 
 use crate::{TunnelClient, TunnelConfig, TunnelError};
+
+#[cfg(feature = "tokio")]
+pub use on_tokio::TokioTunDevice;
 
 /// How packets are framed on a [`TunDevice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +73,11 @@ enum Fd {
 /// back to `packetFlow` ([`PacketPath::Auto`]): the device is one end of a
 /// datagram socket pair the provider pumps, owned, one bare IP packet per
 /// datagram ([`Framing::RawIp`]).
+///
+/// [`TunDevice::try_recv`] and [`TunDevice::try_send`] move bare IP
+/// packets whatever the [`Framing`]; with the `tokio` feature,
+/// [`TokioTunDevice`] waits for them on the application's runtime. Any
+/// other reactor can poll the descriptor (`AsFd`) and call them.
 #[derive(Debug)]
 pub struct TunDevice {
     fd: Fd,
@@ -138,6 +149,16 @@ impl TunDevice {
     #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "tvos")))]
     const fn provider_utun() -> Option<Self> {
         None
+    }
+
+    /// A device over any owned descriptor, for tests over socket pairs.
+    #[cfg(test)]
+    pub(crate) const fn from_owned(fd: OwnedFd, framing: Framing) -> Self {
+        Self {
+            fd: Fd::Owned(fd),
+            framing,
+            packet_flow: false,
+        }
     }
 }
 

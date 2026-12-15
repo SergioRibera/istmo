@@ -4,6 +4,18 @@
 
 ### Added
 
+- `istmo-vpn` `TunDevice` moves packets itself: `try_recv` / `try_send`
+  read and write bare IP packets whatever the `Framing` (the 4-byte family
+  prefix of an iOS `utun` is stripped on reads and derived from the
+  version nibble on writes, in one `readv` / `writev`), answer
+  `Ok(None)` / `Ok(false)` when the descriptor would block and refuse a
+  packet that is neither IPv4 nor IPv6 with `InvalidInput`;
+  `set_nonblocking` switches the descriptor's mode. With `tunnel` and
+  `tokio`, `TokioTunDevice` registers the device with the current tokio
+  runtime: `recv` / `send` wait on it and take `&self`, so one
+  `Arc<TokioTunDevice>` serves a reader and a writer task. The `tokio`
+  dependency is now available on every unix target, Android and iOS
+  included.
 - `istmo-vpn` `packet` (IP header views, internet checksums, the
   virtio-net header, GSO splitting and GRO coalescing) and `IpPrefix` /
   `PrefixError` moved to the crate root and are built on every target
