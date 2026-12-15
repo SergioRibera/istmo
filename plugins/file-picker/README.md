@@ -20,7 +20,7 @@ The plugin declares no `[min_versions]`.
 
 ```toml
 [dependencies]
-istmo-file-picker = "0.1.1-alpha.10"
+istmo-file-picker = "0.1.1-alpha.11"
 ```
 
 ## Usage

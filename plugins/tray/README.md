@@ -64,7 +64,7 @@ says which is which.
 
 ```toml
 [dependencies]
-istmo-tray = "0.1.1-alpha.10"
+istmo-tray = "0.1.1-alpha.11"
 ```
 
 | Feature | Default | |
