@@ -300,7 +300,19 @@ priority come from `SocketBypassConfig` (defaults `0x69737670`, table
 `CAP_NET_ADMIN`. Replies arrive on the physical interface from addresses
 the main table routes into the tunnel, so strict reverse path filtering
 (`rp_filter = 1`) drops them; loose mode (`2`, the default of
-systemd-based distributions) accepts them.
+systemd-based distributions) accepts them. On hosts that keep it strict,
+`SocketBypassConfig::default().loosen_rp_filter(true)` lets the bypass
+switch it: when `net.ipv4.conf.all.rp_filter` or the physical
+interface's own switch makes the filter strict, the switches that are `1`
+become `2`, each recorded in the journal before it is written. `cleanup`
+and `recover` put the recorded values back (a switch someone else changed
+meanwhile is left as they set it); a disabled or already loose filter is
+never touched, and nothing is touched unless asked.
+
+```rust
+let config = SocketBypassConfig::default().loosen_rp_filter(true);
+let bypass = SocketBypass::new(&tunnel, &config, Journal::in_state_dir("socket-bypass")).await?;
+```
 
 On macOS and Windows sockets are bound to the physical interface of the
 default gateway: when it moves to another interface, `refresh` returns

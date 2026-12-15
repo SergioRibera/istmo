@@ -4,6 +4,25 @@
 
 ### Added
 
+- `istmo-vpn` `TunnelClient::protect_handle` returns a `ProtectHandle`
+  (`Copy`, `Send`, `Sync`) whose `protect(&socket)` keeps a socket out of
+  the tunnel synchronously, for transport socket hooks that cannot await
+  (`Fn(&Socket) -> io::Result<()>`). On Android it calls
+  `VpnService.protect` through JNI on the calling thread (attached to the
+  JVM on its first call, detached when it exits), bypassing the istmo
+  runtime: `IstmoVpnService` binds the new `IstmoVpnProtector` entry point
+  once the native library is loaded, before `TunnelHandler::start`. iOS,
+  macOS and tvOS providers succeed without doing anything; other targets
+  answer `ProtectError::Unsupported`. `ProtectError` converts into
+  `io::Error`. Native code and Rust must come from the same istmo version.
+- `istmo-vpn` `SocketBypassConfig::loosen_rp_filter` (opt-in, off by
+  default): on Linux, when strict IPv4 reverse path filtering
+  (`net.ipv4.conf.{all,<physical interface>}.rp_filter = 1`) would drop
+  the replies to bypassing sockets, the switches that are `1` go to loose
+  (`2`), each recorded in the bypass journal before it is written;
+  `cleanup` and `recover` restore them, leaving alone a switch someone
+  else changed meanwhile.
+
 - `istmo-vpn` `desktop::SocketBypass` keeps chosen sockets out of a tunnel
   that holds the default route, whatever their destination, so an exit
   node's own encrypted traffic reaches peers without per-peer host
@@ -546,6 +565,9 @@
   `FilePicker` impls must implement the new methods.
 
 ### Fixed
+
+- `istmo-vpn` rustdoc without the `tokio` feature: the `TunDevice` docs
+  linked `TokioTunDevice`, which only exists with it.
 
 - `istmo-build`: `istmo-plugins.yml` no longer depends on the machine.
   Plugin `native/ios/` directories (and extension sources from them)

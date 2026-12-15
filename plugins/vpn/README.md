@@ -110,6 +110,34 @@ istmo::runtime!(
 (Error conversions are abbreviated; `?` on parse / IO errors needs a
 `From` into your error type.)
 
+### Protecting sockets from a socket hook
+
+`protect_socket` is async; a transport's socket hook
+(`Fn(&Socket) -> io::Result<()>`, run whenever it creates or rebinds a
+socket) cannot await. `TunnelClient::protect_handle()` returns a
+`ProtectHandle` (`Copy`, `Send`, `Sync`) whose `protect(&socket)` is
+synchronous:
+
+- Android: `IstmoVpnProtector.protect(fd)` → `VpnService.protect(fd)`
+  through JNI on the calling thread, never through the istmo runtime (no
+  pump hop, no executor, no deadlock against a call in flight). A thread
+  the JVM does not know is attached on its first call and detached when
+  it exits. The service binds the JNI entry point before it calls
+  `TunnelHandler::start`; before that `protect_handle` answers
+  `ProtectError::NotBound`. A handle kept across a service restart
+  protects through the new service (`NotRunning` while none runs).
+- iOS (and macOS / tvOS providers): succeeds without doing anything; the
+  provider's own sockets never enter its tunnel.
+- Elsewhere: `ProtectError::Unsupported` (desktop services use
+  `desktop::SocketBypass`).
+
+`ProtectError` converts into `io::Error`, so the hook is one line:
+
+```rust
+let protect = tunnel.protect_handle()?;
+let hook = move |socket: &socket2::Socket| -> std::io::Result<()> { Ok(protect.protect(socket)?) };
+```
+
 ### Moving packets
 
 `TunDevice` reads and writes bare IP packets whatever its `Framing`: the
@@ -171,6 +199,7 @@ same at run time, for the OS version the app runs on.
 |---|---|---|
 | packet path | detached `establish()` descriptor | provider `utun` descriptor, else `packetFlow` through a socket pair (`PacketPath`) |
 | `protect_socket` | `VpnService.protect` | no-op (provider sockets bypass the tunnel) |
+| `protect_handle` → `ProtectHandle::protect` (synchronous, for socket hooks) | `VpnService.protect` through JNI on the calling thread | no-op |
 | `bind_socket_to_underlay` | 6+ `Network.bindSocket` | `IP_BOUND_IF` / `IPV6_BOUND_IF` |
 | `underlay` stream (with interface name) | non-VPN networks | `NWPathMonitor` without `.other` |
 | `UnderlayPath::dns_servers` (the underlay's resolvers, for a stub inside the tunnel) | `LinkProperties.dnsServers` of the reported network | always empty (`NWPath` exposes no resolvers): use split DNS `match_domains` |
@@ -387,7 +416,10 @@ Android or iOS):
   the default route: `SO_MARK` plus policy routing rules and a table of
   its own on Linux (journaled), `IP_BOUND_IF` / `IPV6_BOUND_IF` on macOS,
   `IP_UNICAST_IF` / `IPV6_UNICAST_IF` on Windows; `refresh` follows the
-  default gateway.
+  default gateway. Opt-in on Linux
+  (`SocketBypassConfig::loosen_rp_filter`): a strict IPv4 reverse path
+  filter, which drops the replies, goes loose for the bypass's lifetime,
+  journaled and restored.
 - `desktop::SystemDns`: split DNS and the default resolver through
   systemd-resolved, NetworkManager, openresolv, Debian resolvconf or
   `/etc/resolv.conf` on Linux, `/etc/resolver` and the dynamic store on

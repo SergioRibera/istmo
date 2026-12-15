@@ -76,6 +76,23 @@ impl TunnelHandler for MyTunnel {
 }
 ```
 
+`TunnelClient::protect_socket` is async. A transport's socket hook
+(`Fn(&Socket) -> io::Result<()>`) cannot await, so it takes a
+`ProtectHandle` instead: obtained once with `tunnel.protect_handle()?`,
+`Copy`, `Send` and `Sync`, and its `protect(&socket)` calls
+`VpnService.protect` through JNI on the calling thread (attached to the
+JVM on its first call, detached when it exits), without the istmo runtime
+in between. On iOS it succeeds without doing anything: the provider's own
+sockets never enter its tunnel. `ProtectError` converts into
+`io::Error`.
+
+```rust
+let protect = tunnel.protect_handle()?;
+let hook = move |socket: &socket2::Socket| -> std::io::Result<()> {
+    Ok(protect.protect(socket)?)
+};
+```
+
 The iOS extension target is generated from the app's `istmo.toml`:
 
 ```toml

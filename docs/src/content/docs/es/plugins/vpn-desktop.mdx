@@ -308,6 +308,19 @@ reglas necesita `CAP_NET_ADMIN`. Las respuestas llegan por la interfaz
 física desde direcciones que la tabla main manda al túnel, así que el
 filtrado estricto de camino inverso (`rp_filter = 1`) las descarta; el
 modo laxo (`2`, el que traen las distribuciones con systemd) las acepta.
+En hosts que lo dejan estricto,
+`SocketBypassConfig::default().loosen_rp_filter(true)` deja que el bypass
+lo cambie: cuando `net.ipv4.conf.all.rp_filter` o el de la interfaz física
+hacen estricto el filtro, los que valen `1` pasan a `2`, y cada valor
+anterior queda en el journal antes de escribirlo. `cleanup` y `recover`
+devuelven los valores guardados (si alguien más cambió uno mientras
+tanto, queda como lo dejó); un filtro desactivado o ya laxo no se toca, y
+nada se toca si no se pide.
+
+```rust
+let config = SocketBypassConfig::default().loosen_rp_filter(true);
+let bypass = SocketBypass::new(&tunnel, &config, Journal::in_state_dir("socket-bypass")).await?;
+```
 
 En macOS y Windows los sockets se atan a la interfaz física del gateway
 por defecto: cuando pasa a otra interfaz, `refresh` devuelve
