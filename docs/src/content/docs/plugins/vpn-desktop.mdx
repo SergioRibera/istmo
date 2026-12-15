@@ -101,6 +101,7 @@ removes it with every address and route on it.
 | queues | one descriptor per queue (`IFF_MULTI_QUEUE`) | one | one |
 | frames | `FrameFormat::VirtioNet` with offloads, `FrameFormat::Ip` without | `FrameFormat::Ip` (the 4-byte family header is added and stripped for you) | `FrameFormat::Ip` |
 | MTU | `SIOCSIFMTU` | `SIOCSIFMTU` | `SetIpInterfaceEntry`, both families |
+| qdisc | `noqueue` (`QueueDiscipline::System` keeps the system's) | none | none |
 | full ring | — | — | the packet is dropped, as a congested link would |
 
 With offloads (Linux, the default) the kernel hands out TCP and UDP
@@ -116,9 +117,17 @@ all: a qdisc that splits GSO packets segments them before the TUN sees
 them, and the queue then only reads MSS-sized packets (with their partial
 checksums) whatever offloads were accepted. `cake` does so by default
 (`split-gso`), and it is the default qdisc on hosts with
-`net.core.default_qdisc = cake`. `noqueue` (`tc qdisc replace dev <tun>
-root noqueue`) or `cake no-split-gso` keep them whole; istmo does not
-change the qdisc of the interfaces it creates.
+`net.core.default_qdisc = cake`. So on Linux `Tun::create` makes `noqueue`
+the root qdisc of the interface it creates (rtnetlink `RTM_NEWQDISC`,
+like kernel WireGuard interfaces): packets go straight to the queue's
+ring, whose length (`txqueuelen`) still bounds what waits for the reader.
+`TunConfig::queue_discipline(QueueDiscipline::System)` keeps the system's
+qdisc for callers that shape the tunnel's traffic. A refusal does not fail
+creation: it is logged at debug level, the system's qdisc stays, and
+`Tun::qdisc_replaced()` returns `false`. macOS and Windows have no
+equivalent to change: neither has Linux's configurable qdisc layer in
+front of the device, and neither `utun` nor Wintun takes segmentation
+offloads, so the stack hands them MTU-sized packets in any case.
 
 Reading takes `&mut self`: a queue has exactly one reader, which the type
 system enforces (`TunQueue::split` gives the one `TunReader` and a
@@ -178,7 +187,7 @@ reads from a dedicated thread waiting on `read_event`.
 
 Measured with `cargo test --release -p istmo-vpn --features tokio --test
 desktop_tun_tokio -- --ignored --nocapture` (Linux 6.18, Ryzen 9 9950X3D,
-user namespace, `noqueue`): a task on a multi-thread tokio runtime
+user namespace): a task on a multi-thread tokio runtime
 mirrors every frame, TCP super-packets whole, back into the tunnel. A UDP
 round trip through it, where every packet finds the queue empty, takes a
 median 20.3–20.7 µs with `async-io` and 10.7–11.0 µs with

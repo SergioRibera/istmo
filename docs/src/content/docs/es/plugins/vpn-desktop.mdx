@@ -103,6 +103,7 @@ elimina con todas sus direcciones y rutas.
 | colas | un descriptor por cola (`IFF_MULTI_QUEUE`) | una | una |
 | tramas | `FrameFormat::VirtioNet` con offloads, `FrameFormat::Ip` sin ellos | `FrameFormat::Ip` (la cabecera de familia de 4 bytes se agrega y quita por vos) | `FrameFormat::Ip` |
 | MTU | `SIOCSIFMTU` | `SIOCSIFMTU` | `SetIpInterfaceEntry`, ambas familias |
+| qdisc | `noqueue` (`QueueDiscipline::System` mantiene la del sistema) | ninguna | ninguna |
 | anillo lleno | — | — | el paquete se descarta, como en un enlace congestionado |
 
 Con offloads (Linux, por defecto) el kernel entrega superpaquetes TCP y
@@ -119,9 +120,19 @@ qdisc que divide los paquetes GSO los segmenta antes de que el TUN los
 vea, y la cola solo lee paquetes del tamaño del MSS (con sus checksums
 parciales) sean cuales sean los offloads aceptados. `cake` lo hace por
 defecto (`split-gso`), y es la qdisc por defecto en hosts con
-`net.core.default_qdisc = cake`. `noqueue` (`tc qdisc replace dev <tun>
-root noqueue`) o `cake no-split-gso` los mantienen enteros; istmo no
-cambia la qdisc de las interfaces que crea.
+`net.core.default_qdisc = cake`. Por eso en Linux `Tun::create` pone
+`noqueue` como qdisc raíz de la interfaz que crea (rtnetlink
+`RTM_NEWQDISC`, como las interfaces de WireGuard del kernel): los paquetes
+van directo al anillo de la cola, cuyo largo (`txqueuelen`) sigue
+limitando lo que espera al lector.
+`TunConfig::queue_discipline(QueueDiscipline::System)` mantiene la qdisc
+del sistema para quien da forma al tráfico del túnel. Un rechazo no hace
+fallar la creación: se registra a nivel debug, queda la qdisc del sistema
+y `Tun::qdisc_replaced()` devuelve `false`. macOS y Windows no tienen nada
+equivalente que cambiar: ninguno tiene la capa de qdisc configurable de
+Linux delante del dispositivo, y ni `utun` ni Wintun aceptan offloads de
+segmentación, así que la pila les entrega paquetes del tamaño del MTU de
+todos modos.
 
 Leer toma `&mut self`: una cola tiene exactamente un lector, y el sistema
 de tipos lo garantiza (`TunQueue::split` entrega el único `TunReader` y un
@@ -182,7 +193,7 @@ quien no quiera el salto lee desde un hilo dedicado que espera en
 
 Medido con `cargo test --release -p istmo-vpn --features tokio --test
 desktop_tun_tokio -- --ignored --nocapture` (Linux 6.18, Ryzen 9 9950X3D,
-namespace de usuario, `noqueue`): una tarea en un runtime multi-hilo de
+namespace de usuario): una tarea en un runtime multi-hilo de
 tokio devuelve cada trama al túnel, los superpaquetes TCP enteros. Un
 viaje de ida y vuelta UDP a través de ella, donde cada paquete encuentra
 la cola vacía, tarda una mediana de 20,3–20,7 µs con `async-io` y

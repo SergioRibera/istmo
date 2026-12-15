@@ -19,11 +19,17 @@
   on their own reactor never start its thread. Measured through a mirrored
   tunnel on tokio: a UDP round trip about 20 µs → 11 µs, one bulk TCP flow
   with super-packets about 35–38 → 45–54 Gb/s (medians;
-  `tests/desktop_tun_tokio.rs`, `--ignored`). The docs explain that a
-  qdisc splitting GSO packets (`cake`'s default `split-gso`) keeps
-  super-packets from ever reaching the TUN; the namespace tests now run
-  the offloading tunnel on `noqueue` and require TCP and UDP
-  super-packets to arrive and be split.
+  `tests/desktop_tun_tokio.rs`, `--ignored`).
+- `istmo-vpn` `desktop::Tun::create` makes `noqueue` the root qdisc of the
+  Linux TUN it creates (rtnetlink, as kernel WireGuard interfaces have):
+  a qdisc that splits GSO packets, such as `cake` by default (the system
+  default on some hosts), kept TSO / USO super-packets from ever reaching
+  the queue. `TunConfig::queue_discipline(QueueDiscipline::System)` keeps
+  the system's qdisc; a refusal does not fail creation and shows in
+  `Tun::qdisc_replaced()`. macOS and Windows have no configurable qdisc
+  layer in front of `utun` / Wintun, which take no segmentation offloads.
+  The namespace tests require TCP (IPv4, IPv6) and UDP super-packets to
+  arrive and be split.
 - `istmo-vpn` `desktop` module, built on Linux, macOS and Windows without a
   feature (never on Android or iOS): the network primitives of a VPN
   client service. `desktop::Tun` creates the tunnel device (Linux
