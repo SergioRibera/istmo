@@ -2,8 +2,9 @@
 //! blocking rtnetlink socket (the kernel acknowledges each request
 //! inline). IPv6 addresses carry `IFA_F_NODAD`; routes go to the main
 //! table with the interface as output. The same socket replaces the root
-//! qdisc of the TUN devices istmo creates and dumps the host's links and
-//! addresses.
+//! qdisc of the TUN devices istmo creates, dumps the host's links and
+//! addresses, and installs the policy routing rules and dedicated table
+//! of a socket bypass.
 
 use std::io;
 use std::net::IpAddr;
@@ -17,6 +18,7 @@ use netlink_packet_route::link::LinkMessage;
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::tc::{TcAttribute, TcHandle, TcMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::NETLINK_ROUTE;
@@ -25,6 +27,29 @@ use netlink_sys::{Socket, SocketAddr};
 use super::DefaultRoute;
 pub(super) use crate::desktop::tun::unix::set_up as link_up;
 use crate::desktop::{Interface, IpPrefix};
+
+/// A policy routing rule for packets carrying a firewall mark
+/// (`ip rule add fwmark <mark> …`), matched on the whole mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkRule {
+    pub(crate) ipv6: bool,
+    pub(crate) priority: u32,
+    pub(crate) mark: u32,
+    pub(crate) action: MarkAction,
+}
+
+/// What a [`MarkRule`] does with the packets it matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkAction {
+    /// Looks `table` up, ignoring the routes whose prefix is
+    /// `suppress_prefix_len` bits long or shorter.
+    Lookup {
+        table: u32,
+        suppress_prefix_len: Option<u32>,
+    },
+    /// Fails the lookup with `ENETUNREACH`.
+    Unreachable,
+}
 
 /// A connected rtnetlink socket.
 #[derive(Debug)]
@@ -84,10 +109,7 @@ impl Backend {
         route: IpPrefix,
         gateway: Option<IpAddr>,
     ) -> io::Result<()> {
-        self.request(
-            RouteNetlinkMessage::NewRoute(route_message(interface.index(), route, gateway)),
-            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-        )
+        self.add_table_route(MAIN_TABLE, interface, route, gateway)
     }
 
     pub(super) fn remove_route(
@@ -96,8 +118,85 @@ impl Backend {
         route: IpPrefix,
         gateway: Option<IpAddr>,
     ) -> io::Result<()> {
+        self.remove_table_route(MAIN_TABLE, interface, route, gateway)
+    }
+
+    /// Adds (or replaces) `route` through `interface` in routing table
+    /// `table`.
+    pub(crate) fn add_table_route(
+        &mut self,
+        table: u32,
+        interface: &Interface,
+        route: IpPrefix,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
         self.request(
-            RouteNetlinkMessage::DelRoute(route_message(interface.index(), route, gateway)),
+            RouteNetlinkMessage::NewRoute(route_message_in(
+                table,
+                interface.index(),
+                route,
+                gateway,
+            )),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        )
+    }
+
+    /// Removes `route` through `interface` from routing table `table`.
+    pub(crate) fn remove_table_route(
+        &mut self,
+        table: u32,
+        interface: &Interface,
+        route: IpPrefix,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::DelRoute(route_message_in(
+                table,
+                interface.index(),
+                route,
+                gateway,
+            )),
+            NLM_F_REQUEST | NLM_F_ACK,
+        )
+    }
+
+    /// Removes every route of both families from routing table `table`;
+    /// returns how many were removed.
+    pub(crate) fn flush_table(&mut self, table: u32) -> io::Result<usize> {
+        let replies = self.dump(RouteNetlinkMessage::GetRoute(RouteMessage::default()))?;
+        let mut removed = 0;
+        for reply in replies {
+            let RouteNetlinkMessage::NewRoute(route) = reply else {
+                continue;
+            };
+            if route_table(&route) != table {
+                continue;
+            }
+            match self.request(
+                RouteNetlinkMessage::DelRoute(route),
+                NLM_F_REQUEST | NLM_F_ACK,
+            ) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Adds `rule`. The kernel keeps duplicates, so callers remove an
+    /// identical rule first.
+    pub(crate) fn add_rule(&mut self, rule: &MarkRule) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::NewRule(rule_message(rule)),
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+        )
+    }
+
+    /// Removes one rule identical to `rule`; `NotFound` when there is none.
+    pub(crate) fn remove_rule(&mut self, rule: &MarkRule) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::DelRule(rule_message(rule)),
             NLM_F_REQUEST | NLM_F_ACK,
         )
     }
@@ -274,18 +373,26 @@ fn address_message(index: u32, address: IpPrefix) -> AddressMessage {
     message
 }
 
-/// A main-table unicast default route as [`DefaultRoute`].
-fn default_route(route: &RouteMessage) -> Option<DefaultRoute> {
-    let table = route
+/// The main routing table's id.
+const MAIN_TABLE: u32 = RouteHeader::RT_TABLE_MAIN as u32;
+
+/// The table a route belongs to: the `RTA_TABLE` attribute, which holds
+/// ids above 255, or else the header's byte.
+fn route_table(route: &RouteMessage) -> u32 {
+    route
         .attributes
         .iter()
         .find_map(|a| match a {
             RouteAttribute::Table(table) => Some(*table),
             _ => None,
         })
-        .unwrap_or_else(|| u32::from(route.header.table));
+        .unwrap_or_else(|| u32::from(route.header.table))
+}
+
+/// A main-table unicast default route as [`DefaultRoute`].
+fn default_route(route: &RouteMessage) -> Option<DefaultRoute> {
     if route.header.destination_prefix_length != 0
-        || table != u32::from(RouteHeader::RT_TABLE_MAIN)
+        || route_table(route) != MAIN_TABLE
         || route.header.kind != RouteType::Unicast
     {
         return None;
@@ -311,9 +418,30 @@ fn default_route(route: &RouteMessage) -> Option<DefaultRoute> {
 
 /// `RTM_NEWROUTE` / `RTM_DELROUTE` body: `route` through interface
 /// `index` in the main table, through `gateway` when given.
+#[cfg(test)]
 fn route_message(index: u32, route: IpPrefix, gateway: Option<IpAddr>) -> RouteMessage {
+    route_message_in(MAIN_TABLE, index, route, gateway)
+}
+
+/// The header's table byte for `table`: ids above 255 travel only in the
+/// `RTA_TABLE` attribute, with `RT_TABLE_UNSPEC` in the header.
+fn table_byte(table: u32) -> u8 {
+    u8::try_from(table).unwrap_or(RouteHeader::RT_TABLE_UNSPEC)
+}
+
+/// `RTM_NEWROUTE` / `RTM_DELROUTE` body: `route` through interface
+/// `index` in routing table `table`, through `gateway` when given.
+fn route_message_in(
+    table: u32,
+    index: u32,
+    route: IpPrefix,
+    gateway: Option<IpAddr>,
+) -> RouteMessage {
     let mut message = RouteMessage::default();
-    message.header.table = RouteHeader::RT_TABLE_MAIN;
+    message.header.table = table_byte(table);
+    if table != MAIN_TABLE {
+        message.attributes.push(RouteAttribute::Table(table));
+    }
     message.header.protocol = RouteProtocol::Static;
     message.header.scope = RouteScope::Universe;
     message.header.kind = RouteType::Unicast;
@@ -342,6 +470,38 @@ fn route_message(index: u32, route: IpPrefix, gateway: Option<IpAddr>) -> RouteM
             .attributes
             .push(RouteAttribute::Gateway(RouteAddress::Inet6(v6))),
         None => {}
+    }
+    message
+}
+
+/// `RTM_NEWRULE` / `RTM_DELRULE` body for `rule`.
+fn rule_message(rule: &MarkRule) -> RuleMessage {
+    let mut message = RuleMessage::default();
+    message.header.family = if rule.ipv6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    };
+    message
+        .attributes
+        .push(RuleAttribute::Priority(rule.priority));
+    message.attributes.push(RuleAttribute::FwMark(rule.mark));
+    message.attributes.push(RuleAttribute::FwMask(u32::MAX));
+    match rule.action {
+        MarkAction::Lookup {
+            table,
+            suppress_prefix_len,
+        } => {
+            message.header.action = RuleAction::ToTable;
+            message.header.table = table_byte(table);
+            message.attributes.push(RuleAttribute::Table(table));
+            if let Some(len) = suppress_prefix_len {
+                message
+                    .attributes
+                    .push(RuleAttribute::SuppressPrefixLen(len));
+            }
+        }
+        MarkAction::Unreachable => message.header.action = RuleAction::Unreachable,
     }
     message
 }
@@ -421,5 +581,52 @@ mod tests {
         );
         assert_eq!(default_route(&via), None);
         assert_ne!(errno_error(libc::EPERM).kind(), io::ErrorKind::NotFound);
+
+        let side = route_message_in(0x6973, 2, "0.0.0.0/0".parse().unwrap(), Some(gateway));
+        assert_eq!(side.header.table, RouteHeader::RT_TABLE_UNSPEC);
+        assert_eq!(route_table(&side), 0x6973);
+        assert_eq!(default_route(&side), None);
+        let small = route_message_in(100, 2, "::/0".parse().unwrap(), None);
+        assert_eq!(small.header.table, 100);
+        assert_eq!(route_table(&small), 100);
+    }
+
+    #[test]
+    fn builds_mark_rules() {
+        let lookup = rule_message(&MarkRule {
+            ipv6: true,
+            priority: 5100,
+            mark: 0x6973_7670,
+            action: MarkAction::Lookup {
+                table: MAIN_TABLE,
+                suppress_prefix_len: Some(1),
+            },
+        });
+        assert_eq!(lookup.header.family, AddressFamily::Inet6);
+        assert_eq!(lookup.header.action, RuleAction::ToTable);
+        assert_eq!(lookup.header.table, RouteHeader::RT_TABLE_MAIN);
+        for attribute in [
+            RuleAttribute::Priority(5100),
+            RuleAttribute::FwMark(0x6973_7670),
+            RuleAttribute::FwMask(u32::MAX),
+            RuleAttribute::Table(MAIN_TABLE),
+            RuleAttribute::SuppressPrefixLen(1),
+        ] {
+            assert!(lookup.attributes.contains(&attribute), "{attribute:?}");
+        }
+        let unreachable = rule_message(&MarkRule {
+            ipv6: false,
+            priority: 5102,
+            mark: 7,
+            action: MarkAction::Unreachable,
+        });
+        assert_eq!(unreachable.header.family, AddressFamily::Inet);
+        assert_eq!(unreachable.header.action, RuleAction::Unreachable);
+        assert!(
+            !unreachable
+                .attributes
+                .iter()
+                .any(|a| matches!(a, RuleAttribute::Table(_)))
+        );
     }
 }

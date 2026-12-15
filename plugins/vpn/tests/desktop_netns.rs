@@ -30,9 +30,9 @@ use istmo_vpn::desktop::packet::gro::MAX_IOV;
 use istmo_vpn::desktop::packet::gso::{MAX_FRAME, segment};
 use istmo_vpn::desktop::packet::{Coalescer, GsoKind, IpHeader, VNET_HDR_LEN, VirtioNetHdr};
 use istmo_vpn::desktop::{
-    AddressScope, CandidateFilter, FrameFormat, Gateway, Interface, InterfaceAddress, IpPrefix,
-    Journal, LinkConfig, LinkSetup, NetworkInterfaces, NetworkMonitor, QueueDiscipline, Recovered,
-    Tun, TunConfig, TunQueue,
+    AddressScope, BypassChange, CandidateFilter, FrameFormat, Gateway, Interface, InterfaceAddress,
+    IpPrefix, Journal, LinkConfig, LinkSetup, NetworkInterfaces, NetworkMonitor, QueueDiscipline,
+    Recovered, SocketBypass, SocketBypassConfig, Tun, TunConfig, TunQueue,
 };
 
 const ENV: &str = "ISTMO_VPN_IN_NETNS";
@@ -561,10 +561,11 @@ fn ip(args: &str) {
     assert!(status.success(), "ip {args}");
 }
 
-/// `ip route get <dst>` output.
+/// `ip route get <dst> [selectors]` output.
 fn route_get(destination: &str) -> String {
     let out = Command::new("ip")
-        .args(["route", "get", destination])
+        .args(["route", "get"])
+        .args(destination.split_whitespace())
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -665,6 +666,317 @@ fn bypass_routes_follow_the_physical_gateway() {
         .unwrap();
     assert_eq!(left.interface().name(), "phys1");
     drop(tun);
+}
+
+/// A raw `AF_PACKET` socket seeing the IP packets that arrive on `name`
+/// (the far end of an underlay veth), with a short receive timeout.
+fn capture(name: &str) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    let index = Interface::by_name(name).unwrap().index();
+    let protocol = u16::try_from(libc::ETH_P_ALL).unwrap().to_be();
+    // SAFETY: plain socket creation; the descriptor is owned below.
+    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, i32::from(protocol)) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `fd` is a fresh descriptor nothing else owns.
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // SAFETY: an all-zero `sockaddr_ll` is valid; the fields set below
+    // bind it to the interface.
+    let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    address.sll_family = u16::try_from(libc::AF_PACKET).unwrap();
+    address.sll_protocol = protocol;
+    address.sll_ifindex = i32::try_from(index).unwrap();
+    // SAFETY: `address` is a valid `sockaddr_ll` of the given length.
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            (&raw const address).cast(),
+            u32::try_from(size_of::<libc::sockaddr_ll>()).unwrap(),
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    let timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    // SAFETY: `timeout` outlives the call and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            u32::try_from(size_of::<libc::timeval>()).unwrap(),
+        )
+    };
+    assert_eq!(rc, 0);
+    socket
+}
+
+/// The source of the first packet to `destination` carrying `marker` that
+/// `capture` sees within a second.
+fn captured(capture: &std::os::fd::OwnedFd, destination: IpAddr, marker: &[u8]) -> Option<IpAddr> {
+    use std::os::fd::AsRawFd;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let mut packet = [0u8; 2048];
+    while std::time::Instant::now() < deadline {
+        // SAFETY: `packet` is a live buffer of the given length.
+        let len = unsafe {
+            libc::recv(
+                capture.as_raw_fd(),
+                packet.as_mut_ptr().cast(),
+                packet.len(),
+                0,
+            )
+        };
+        let Ok(len) = usize::try_from(len) else {
+            continue;
+        };
+        if let Some(source) = carries(&packet[..len], destination, marker) {
+            return Some(source);
+        }
+    }
+    None
+}
+
+/// The source of `packet` when it goes to `destination` and carries
+/// `marker`.
+fn carries(packet: &[u8], destination: IpAddr, marker: &[u8]) -> Option<IpAddr> {
+    let header = IpHeader::parse(packet).ok()?;
+    let (source, dest) = if header.is_v6() {
+        let src: [u8; 16] = packet.get(8..24)?.try_into().ok()?;
+        let dst: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
+        (IpAddr::from(src), IpAddr::from(dst))
+    } else {
+        let src: [u8; 4] = packet.get(12..16)?.try_into().ok()?;
+        let dst: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
+        (IpAddr::from(src), IpAddr::from(dst))
+    };
+    let found = dest == destination && packet.windows(marker.len()).any(|w| w == marker);
+    found.then_some(source)
+}
+
+/// Whether the tunnel queue gets a packet to `destination` carrying
+/// `marker` within half a second.
+fn tunneled(queue: &mut TunQueue, destination: IpAddr, marker: &[u8]) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut frame = vec![0u8; 65_535];
+    while std::time::Instant::now() < deadline {
+        let read = async_io::block_on(futures_lite_timeout(
+            queue.recv(&mut frame),
+            Duration::from_millis(100),
+        ));
+        if let Some(Ok(len)) = read
+            && carries(&frame[..len], destination, marker).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A veth underlay whose far end has a fixed MAC, and the gateway's
+/// neighbour entries pointing at it, so packets routed via the gateway
+/// leave at once (nobody answers ARP / neighbour discovery here).
+fn underlay_with_gateway(name: &str, peer: &str, index: u8, gateway4: &str, gateway6: &str) {
+    let v4 = gateway4.rsplit_once('.').unwrap().0;
+    let v6 = gateway6.trim_end_matches('1');
+    underlay(name, peer, &format!("{v4}.2/24"), &format!("{v6}2/64"));
+    let mac = format!("02:00:00:00:00:{index:02x}");
+    ip(&format!("link set {peer} address {mac}"));
+    ip(&format!("neigh replace {gateway4} lladdr {mac} dev {name}"));
+    ip(&format!(
+        "-6 neigh replace {gateway6} lladdr {mac} dev {name}"
+    ));
+}
+
+/// Each socket's datagram to its destination is seen on `capture`, from
+/// the given source address.
+fn leave_through(
+    capture: &std::os::fd::OwnedFd,
+    sends: [(&UdpSocket, IpAddr, &str); 2],
+    marker: &[u8],
+) {
+    for (socket, destination, source) in sends {
+        socket
+            .send_to(marker, SocketAddr::new(destination, 9))
+            .unwrap();
+        assert_eq!(
+            captured(capture, destination, marker),
+            Some(source.parse().unwrap()),
+            "{destination}"
+        );
+    }
+}
+
+/// `ip [-6] rule show` lines naming `mark`.
+fn mark_rules(ipv6: bool, mark: u32) -> usize {
+    let family = if ipv6 { "-6" } else { "-4" };
+    let out = Command::new("ip")
+        .args([family, "rule", "show"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(&format!("{mark:#x}")))
+        .count()
+}
+
+/// `ip [-6] route show table <table>`.
+fn table_routes(ipv6: bool, table: u32) -> String {
+    let family = if ipv6 { "-6" } else { "-4" };
+    let out = Command::new("ip")
+        .args([family, "route", "show", "table", &table.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A clean shutdown removes the rules, the table and the journal; after a
+/// crash the next start removes what was left, without duplicates, and
+/// `recover` alone removes it too.
+fn socket_bypass_cleanup_and_recovery(
+    bypass: SocketBypass,
+    interface: &Interface,
+    config: &SocketBypassConfig,
+    journal: &Journal,
+) {
+    let mark = config.firewall_mark().get();
+    let table = config.routing_table();
+    // Clean shutdown removes the rules, the table and the journal.
+    async_io::block_on(bypass.cleanup()).unwrap();
+    assert_eq!(mark_rules(false, mark) + mark_rules(true, mark), 0);
+    assert!(!journal.path().exists());
+
+    // Crash: the next start removes what was left, without duplicates;
+    // `recover` alone removes it too.
+    ip("route add default via 192.0.2.1 dev phys0");
+    let crashed =
+        async_io::block_on(SocketBypass::new(interface, config, journal.clone())).unwrap();
+    std::mem::forget(crashed);
+    assert!(table_routes(false, table).contains("phys0"));
+    let again = async_io::block_on(SocketBypass::new(interface, config, journal.clone())).unwrap();
+    assert_eq!(mark_rules(false, mark), 3);
+    assert_eq!(mark_rules(true, mark), 3);
+    std::mem::forget(again);
+    async_io::block_on(SocketBypass::recover(journal)).unwrap();
+    assert_eq!(mark_rules(false, mark) + mark_rules(true, mark), 0);
+    assert_eq!(table_routes(false, table), "");
+    assert!(!journal.path().exists());
+}
+
+#[test]
+fn marked_sockets_bypass_a_full_tunnel() {
+    if !in_netns("marked_sockets_bypass_a_full_tunnel") {
+        return;
+    }
+    ip("link set lo up");
+    underlay_with_gateway("phys0", "phys0p", 1, "192.0.2.1", "2001:db8:1::1");
+    ip("route add default via 192.0.2.1 dev phys0");
+    ip("-6 route add default via 2001:db8:1::1 dev phys0");
+
+    let tun = Tun::create(&TunConfig::default().name("exit%d").offload(false)).unwrap();
+    let (interface, mut queues) = tun.into_parts();
+    let mut queue = queues.pop().unwrap();
+    let full = config()
+        .route("0.0.0.0/0".parse().unwrap())
+        .route("::/0".parse().unwrap());
+    let link = async_io::block_on(LinkSetup::apply(&interface, &full, journal("full"))).unwrap();
+
+    let config = SocketBypassConfig::default();
+    let mark = config.firewall_mark().get();
+    let table = config.routing_table();
+    let journal = journal("socket-bypass");
+    let mut bypass =
+        async_io::block_on(SocketBypass::new(&interface, &config, journal.clone())).unwrap();
+    assert!(journal.path().exists());
+    assert_eq!(mark_rules(false, mark), 3);
+    assert_eq!(mark_rules(true, mark), 3);
+    assert_eq!(
+        bypass.gateway(false).unwrap().address(),
+        Some("192.0.2.1".parse().unwrap())
+    );
+
+    let outside4: IpAddr = "198.51.100.7".parse().unwrap();
+    let outside6: IpAddr = "2001:db8:ff::7".parse().unwrap();
+    let marked4 = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let marked6 = UdpSocket::bind("[::]:0").unwrap();
+    bypass.apply(&marked4).unwrap();
+    bypass.apply(&marked6).unwrap();
+    let plain4 = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let plain6 = UdpSocket::bind("[::]:0").unwrap();
+
+    // The routing decision for the mark, then real datagrams: marked ones
+    // leave through the physical link with its address, the same
+    // destination from an unmarked socket goes into the tunnel.
+    let via = route_get(&format!("{outside4} mark {mark:#x}"));
+    assert!(via.contains("via 192.0.2.1 dev phys0"), "{via}");
+    assert!(route_get(&outside4.to_string()).contains(interface.name()));
+    let phys0 = capture("phys0p");
+    leave_through(
+        &phys0,
+        [
+            (&marked4, outside4, "192.0.2.2"),
+            (&marked6, outside6, "2001:db8:1::2"),
+        ],
+        b"marked-0",
+    );
+    assert!(!tunneled(&mut queue, outside4, b"marked-0"));
+    assert!(!tunneled(&mut queue, outside6, b"marked-0"));
+    for (socket, destination) in [(&plain4, outside4), (&plain6, outside6)] {
+        socket
+            .send_to(b"plain-0", SocketAddr::new(destination, 9))
+            .unwrap();
+        assert!(
+            tunneled(&mut queue, destination, b"plain-0"),
+            "{destination}"
+        );
+        assert_eq!(captured(&phys0, destination, b"plain-0"), None);
+    }
+    assert_eq!(
+        async_io::block_on(bypass.refresh()).unwrap(),
+        BypassChange::Unchanged
+    );
+
+    // The default gateway moves to another link: the table follows it and
+    // the same sockets keep bypassing without being touched.
+    underlay_with_gateway("phys1", "phys1p", 2, "203.0.113.1", "2001:db8:2::1");
+    ip("route replace default via 203.0.113.1 dev phys1");
+    ip("-6 route replace default via 2001:db8:2::1 dev phys1");
+    assert_eq!(
+        async_io::block_on(bypass.refresh()).unwrap(),
+        BypassChange::Rerouted
+    );
+    assert!(table_routes(false, table).contains("via 203.0.113.1 dev phys1"));
+    assert!(table_routes(true, table).contains("via 2001:db8:2::1 dev phys1"));
+    let phys1 = capture("phys1p");
+    leave_through(
+        &phys1,
+        [
+            (&marked4, outside4, "203.0.113.2"),
+            (&marked6, outside6, "2001:db8:2::2"),
+        ],
+        b"marked-1",
+    );
+    assert_eq!(
+        async_io::block_on(bypass.refresh()).unwrap(),
+        BypassChange::Unchanged
+    );
+
+    // Offline: marked sockets fail rather than fall into the tunnel.
+    ip("route del default via 203.0.113.1 dev phys1");
+    ip("-6 route del default via 2001:db8:2::1 dev phys1");
+    assert_eq!(
+        async_io::block_on(bypass.refresh()).unwrap(),
+        BypassChange::Rerouted
+    );
+    assert!(bypass.gateway(false).is_none());
+    assert_eq!(table_routes(false, table), "");
+    let refused = marked4.send_to(b"marked-2", SocketAddr::new(outside4, 9));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!tunneled(&mut queue, outside4, b"marked-2"));
+
+    socket_bypass_cleanup_and_recovery(bypass, &interface, &config, &journal);
+    async_io::block_on(link.cleanup()).unwrap();
 }
 
 #[test]

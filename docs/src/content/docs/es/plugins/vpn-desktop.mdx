@@ -1,6 +1,6 @@
 ---
 title: VPN en escritorio
-description: El dispositivo de túnel, las direcciones y rutas de la interfaz (con rutas de bypass para nodos de salida), el enrutamiento del DNS del sistema, las interfaces del host y sus candidatos a endpoint, y los avisos de cambios de red que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
+description: El dispositivo de túnel, las direcciones y rutas de la interfaz (con sockets y direcciones fijas que esquivan el túnel de un nodo de salida), el enrutamiento del DNS del sistema, las interfaces del host y sus candidatos a endpoint, y los avisos de cambios de red que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
 sidebar:
   order: 16
 ---
@@ -16,7 +16,8 @@ Rust, en Linux, macOS y Windows:
 | `Tun` (dispositivo de túnel) | `/dev/net/tun`, offloads `IFF_VNET_HDR` (TSO4/6, USO4/6, checksum), varias colas | control de kernel `utun` | anillos de Wintun |
 | `LinkSetup` (direcciones, rutas) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, socket de rutas | IP Helper |
 | `SystemDns` (DNS dividido, resolver por defecto) | systemd-resolved, NetworkManager, openresolv, resolvconf de Debian, `/etc/resolv.conf` | `/etc/resolver/<dominio>`, dynamic store de `SystemConfiguration` | reglas NRPT, servidores de nombres del adaptador |
-| `Gateway`, `LinkSetup::set_bypass` (nodos de salida) | dump de rutas por rtnetlink | `RTM_GET` | `GetIpForwardTable2` |
+| `SocketBypass` (nodos de salida: los sockets propios del túnel quedan afuera) | `SO_MARK`, reglas de policy routing, una tabla propia | `IP_BOUND_IF` / `IPV6_BOUND_IF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` |
+| `Gateway`, `LinkSetup::set_bypass` (nodos de salida: direcciones fijas) | dump de rutas por rtnetlink | `RTM_GET` | `GetIpForwardTable2` |
 | `NetworkInterfaces` (interfaces, direcciones, candidatos a endpoint) | dumps de enlaces y direcciones por rtnetlink | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
 | `NetworkMonitor` (cambios de enlaces, direcciones, rutas) | multicast de rtnetlink | socket `PF_ROUTE` | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
 | `DnsWatcher` (cambios de la configuración del resolver) | inotify sobre `/etc/resolv.conf` | avisos de `SystemConfiguration` | avisos del registro |
@@ -253,31 +254,85 @@ Una ruta a `0.0.0.0/0` o `::/0` se instala como sus dos mitades `/1` en
 todos los sistemas: más específicas que la ruta por defecto del sistema,
 que queda debajo (y `cleanup` nunca la reemplaza ni la borra).
 
-### Nodos de salida: rutas de bypass
+### Nodos de salida: sockets que esquivan el túnel
 
-Cuando el túnel toma la ruta por defecto, el tráfico del underlay (al
-coordinador, a los relays, a las direcciones públicas de los peers) tiene
-que seguir saliendo por la red física. `LinkSetup::set_bypass` le da a
-cada endpoint una ruta de host por el gateway por defecto actual de su
-familia:
+Cuando el túnel toma la ruta por defecto, sus propios datagramas cifrados
+(a los peers, a los relays, al coordinador) tienen que seguir saliendo
+por la red física. `SocketBypass` exime **sockets**, sea cual sea su
+destino: solo los sockets a los que se aplica salen fuera del túnel, y el
+tráfico de todos los demás, a cualquier dirección, sigue al túnel.
 
 ```rust
-use istmo_vpn::desktop::{Gateway, LinkConfig, NetworkMonitor};
+use istmo_vpn::desktop::{
+    BypassChange, Journal, LinkConfig, NetworkMonitor, SocketBypass, SocketBypassConfig,
+};
 
 let full = LinkConfig::default()
     .address("100.64.0.7/32".parse()?)
     .route("0.0.0.0/0".parse()?)
     .route("::/0".parse()?);
 link.update(&full).await?;
-link.set_bypass(&[coordinator_ip, relay_ip]).await?;
+let mut bypass = SocketBypass::new(
+    link.interface(),
+    &SocketBypassConfig::default(),
+    Journal::in_state_dir("socket-bypass"),
+)
+.await?;
+bypass.apply(&underlay_socket)?;
 
 // Seguir al gateway por defecto cuando el host cambia de red.
 let mut monitor = NetworkMonitor::new()?;
 loop {
     monitor.changed().await?;
-    if link.refresh_bypass().await? {
-        // El gateway cambió: volvé a sondear los caminos del underlay.
+    if bypass.refresh().await? == BypassChange::ReapplySockets {
+        bypass.apply(&underlay_socket)?;
     }
+}
+```
+
+| SO | Socket | Host |
+| -- | ------ | ---- |
+| Linux | `SO_MARK` | por familia, antes de la tabla main: `fwmark M lookup main suppress_prefixlength 1` (siguen valiendo las rutas on-link y fijas, no las rutas por defecto ni las mitades `/1` del túnel), `fwmark M lookup T` (una tabla con las rutas por defecto físicas), `fwmark M unreachable` |
+| macOS | `IP_BOUND_IF` / `IPV6_BOUND_IF` a la interfaz física | nada |
+| Windows | `IP_UNICAST_IF` (orden de red) / `IPV6_UNICAST_IF`; ambos en un socket dual-stack | nada |
+
+En Linux `refresh` mueve las rutas de la tabla a los gateways nuevos y los
+sockets marcados no necesitan nada (`BypassChange::Rerouted`); sin gateway
+físico los sockets marcados fallan con "network unreachable" en vez de
+caer en el túnel. Las reglas y la tabla quedan en el journal, y
+`SocketBypass::recover` (que también corre `new`) quita las reglas y
+vacía la tabla que dejó una ejecución caída. La marca, la tabla y la
+prioridad de las reglas vienen de `SocketBypassConfig` (por defecto
+`0x69737670`, tabla `26995`, prioridades 5100–5102). Poner la marca y las
+reglas necesita `CAP_NET_ADMIN`. Las respuestas llegan por la interfaz
+física desde direcciones que la tabla main manda al túnel, así que el
+filtrado estricto de camino inverso (`rp_filter = 1`) las descarta; el
+modo laxo (`2`, el que traen las distribuciones con systemd) las acepta.
+
+En macOS y Windows los sockets se atan a la interfaz física del gateway
+por defecto: cuando pasa a otra interfaz, `refresh` devuelve
+`BypassChange::ReapplySockets` y cada socket hay que volver a pasarlo por
+`apply`. No cambia nada del host, así que no hay journal.
+
+Con zudp, `Zudp::configure_socket` lo aplica a cada socket de datos que
+crea el transporte, y `ZudpSocket::configure_socket` al que está vivo.
+
+### Direcciones fijas: rutas de bypass
+
+`LinkSetup::set_bypass` le da a cada dirección una ruta de host por el
+gateway por defecto actual de su familia. Una ruta de host saca del túnel
+el tráfico de **todos** los sockets hacia esa dirección, así que es solo
+para direcciones que fija y en las que confía la configuración del host
+(un coordinador, un relay del operador). Nunca le pases direcciones que
+informan los peers: un peer que informe la dirección de un sitio web como
+su endpoint sacaría del túnel el tráfico del usuario hacia ese sitio,
+saltándose cualquier kill switch.
+
+```rust
+link.set_bypass(&[coordinator_ip]).await?;
+// Después de un cambio de red:
+if link.refresh_bypass().await? {
+    // El gateway cambió.
 }
 ```
 
@@ -288,7 +343,7 @@ sea la del túnel (Linux: rutas de la tabla main por prioridad; macOS:
 `GetIpForwardTable2` por métrica de ruta más métrica de interfaz). Las
 rutas de bypass quedan en el journal como las demás; como pasan por
 interfaces físicas, que sobreviven al túnel, la recuperación las quita
-siempre que su interfaz siga existiendo. Un endpoint cuya familia no
+siempre que su interfaz siga existiendo. Una dirección cuya familia no
 tenga gateway por defecto no recibe ruta hasta que `refresh_bypass`
 encuentre uno.
 
@@ -368,6 +423,7 @@ el backend. En ambos casos se llama a la reaplicación idempotente:
 
 | | Reaplicar | Devuelve |
 | - | --------- | -------- |
+| sockets | `SocketBypass::refresh` | `Rerouted` (Linux), `ReapplySockets` (macOS, Windows) |
 | rutas | `LinkSetup::refresh_bypass` | si se movió una ruta de bypass |
 | DNS | `SystemDns::enforce` | `Enforcement::Intact`, `Restored` (otro lo había cambiado) o `Reasserted` (resolved no se puede consultar y se reenvió) |
 | endpoints | `NetworkInterfaces::snapshot` | las interfaces y direcciones actuales |
@@ -451,7 +507,11 @@ Notas por backend:
   y las llamadas no bloqueantes sobre una cola vacía; un túnel
   completo (`/0` como mitades `/1`) sobre un underlay de veth con rutas de
   bypass que siguen al gateway por defecto a otro enlace, su limpieza y su
-  recuperación tras una caída; el monitor de red informando un cambio de
+  recuperación tras una caída; sockets marcados que salen por el veth con
+  su dirección mientras los no marcados hacia el mismo destino entran al
+  TUN (IPv4 e IPv6, capturados en ambos extremos), que siguen un cambio
+  de gateway sin tocarlos, que fallan sin conexión, y las reglas y la
+  tabla eliminadas al limpiar y tras una caída; el monitor de red informando un cambio de
   ruta; el snapshot de interfaces (loopback, un veth con direcciones IPv4
   e IPv6, una dirección IPv6 temporal creada por el kernel, una obsoleta
   y una tentativa, MTU, una interfaz caída, el TUN propio de istmo) y los

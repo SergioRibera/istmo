@@ -31,7 +31,7 @@ use macos as imp;
 use windows as imp;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::Backend as Rtnetlink;
+pub(crate) use linux::{Backend as Rtnetlink, MarkAction, MarkRule};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::route_socket;
 
@@ -121,6 +121,11 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    #[cfg(test)]
+    pub(crate) const fn new(interface: Interface, address: Option<IpAddr>) -> Self {
+        Self { interface, address }
+    }
+
     /// The interface the default route leaves through.
     #[must_use]
     pub const fn interface(&self) -> &Interface {
@@ -195,6 +200,9 @@ fn best_default(routes: &[DefaultRoute], excluding: Option<u32>) -> Option<Defau
 /// A host route to an underlay endpoint through the physical gateway, so
 /// traffic to it stays outside the tunnel when the tunnel is the default
 /// route.
+///
+/// It takes every socket's traffic to that address, so it is only for
+/// fixed, trusted addresses (see [`LinkSetup::set_bypass`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BypassRoute {
     destination: IpPrefix,
@@ -428,13 +436,21 @@ impl LinkSetup {
         &self.bypass
     }
 
-    /// Keeps traffic to `endpoints` (the coordinator, relays, peers'
-    /// public addresses) out of the tunnel: each gets a host route through
-    /// the host's current default gateway of its family, found with
-    /// [`Gateway::find`] excluding the tunnel. Needed when the tunnel takes
-    /// the default route; replaces the previous set. An endpoint whose
-    /// family has no default gateway gets no route until
-    /// [`LinkSetup::refresh_bypass`] finds one.
+    /// Keeps traffic to `endpoints` out of the tunnel: each gets a host
+    /// route through the host's current default gateway of its family,
+    /// found with [`Gateway::find`] excluding the tunnel. Replaces the
+    /// previous set. An endpoint whose family has no default gateway gets
+    /// no route until [`LinkSetup::refresh_bypass`] finds one.
+    ///
+    /// A host route takes **every** socket's traffic to that address out
+    /// of the tunnel, not only the VPN's own. Feed it only addresses this
+    /// host's configuration fixes and trusts (a coordinator, a relay the
+    /// operator runs), never addresses peers report: a peer that reports a
+    /// website's address as its endpoint would pull the user's traffic to
+    /// that website out of the tunnel, past any kill switch. Keep the
+    /// tunnel's own sockets out of it with
+    /// [`SocketBypass`](super::SocketBypass), which exempts sockets rather
+    /// than destinations.
     ///
     /// # Errors
     ///
@@ -798,10 +814,15 @@ pub enum LinkError {
         /// Cause.
         source: io::Error,
     },
+    /// The configuration asked for something that cannot be set up.
+    Config {
+        /// What is wrong with it.
+        reason: &'static str,
+    },
 }
 
 impl LinkError {
-    fn os(op: &'static str, target: impl fmt::Display, source: io::Error) -> Self {
+    pub(crate) fn os(op: &'static str, target: impl fmt::Display, source: io::Error) -> Self {
         Self::Os {
             op,
             target: target.to_string(),
@@ -809,7 +830,7 @@ impl LinkError {
         }
     }
 
-    fn journal(journal: &Journal, source: io::Error) -> Self {
+    pub(crate) fn journal(journal: &Journal, source: io::Error) -> Self {
         Self::Journal {
             path: journal.path().to_owned(),
             source,
@@ -823,6 +844,7 @@ impl fmt::Display for LinkError {
             Self::Os { op, target, .. } if target.is_empty() => write!(f, "{op} failed"),
             Self::Os { op, target, .. } => write!(f, "{op} {target} failed"),
             Self::Journal { path, .. } => write!(f, "link journal {} failed", path.display()),
+            Self::Config { reason } => write!(f, "invalid configuration: {reason}"),
         }
     }
 }
@@ -831,6 +853,7 @@ impl std::error::Error for LinkError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Os { source, .. } | Self::Journal { source, .. } => Some(source),
+            Self::Config { .. } => None,
         }
     }
 }

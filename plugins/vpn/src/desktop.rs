@@ -1,9 +1,9 @@
 //! Desktop network primitives for a VPN client service on Linux, macOS
 //! and Windows.
 //!
-//! The tunnel device, the interface's addresses and routes (with bypass
-//! routes for exit nodes), routing DNS names to a resolver, the host's
-//! interfaces and addresses (the endpoints to offer peers), and watching
+//! The tunnel device, the interface's addresses and routes, sockets that
+//! bypass a tunnel holding the default route (exit nodes), routing DNS
+//! names to a resolver, the host's interfaces and addresses (the endpoints to offer peers), and watching
 //! the network for changes that call for re-applying them.
 //!
 //! Built on those three targets whatever the cargo features (never on
@@ -15,6 +15,7 @@
 //! | --------- | ----- | ----- | ------- |
 //! | [`Tun`] | `/dev/net/tun`, `IFF_VNET_HDR` offloads (TSO4/6, USO4/6, checksum), multi-queue | `utun` kernel control | Wintun (`wintun.dll`) ring buffers |
 //! | [`LinkSetup`] | rtnetlink | `ioctl` (`SIOCAIFADDR`, `SIOCAIFADDR_IN6`), routing socket | IP Helper |
+//! | [`SocketBypass`] | `SO_MARK`, policy routing rules and a table of its own | `IP_BOUND_IF` / `IPV6_BOUND_IF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` |
 //! | [`Forwarding`] | sysctls, nftables or iptables (NAT and guards) | sysctls, `pf` anchor | interface forwarding, Windows NAT |
 //! | [`SystemDns`] | systemd-resolved, `NetworkManager`, resolvconf (openresolv / Debian), static `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT, interface name servers |
 //! | [`NetworkInterfaces`] | rtnetlink `RTM_GETLINK` / `RTM_GETADDR` dumps | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
@@ -35,7 +36,8 @@
 //!
 //! # Privileges
 //!
-//! * Linux: `CAP_NET_ADMIN` (TUN, addresses, routes); DNS needs the rights
+//! * Linux: `CAP_NET_ADMIN` (TUN, addresses, routes, socket bypass rules
+//!   and marks); DNS needs the rights
 //!   polkit grants the service's user for resolved / `NetworkManager`
 //!   (root has them) or write access to `/etc/resolv.conf`.
 //! * macOS: root (`utun`, routing socket, `/etc/resolver`, the dynamic
@@ -80,6 +82,7 @@
 //! # }
 //! ```
 
+mod bypass;
 mod dns;
 mod forward;
 mod interfaces;
@@ -94,6 +97,7 @@ use std::fmt;
 pub use crate::packet;
 pub use crate::{IpPrefix, PrefixError};
 
+pub use bypass::{BypassChange, SocketBypass, SocketBypassConfig};
 pub use dns::{
     DnsBackend, DnsError, DnsRouting, DnsWatcher, Enforcement, SplitFallback, SystemDns,
 };
@@ -138,6 +142,16 @@ impl Interface {
     /// [`std::io::ErrorKind::NotFound`] when no interface has that index.
     pub fn by_index(index: u32) -> std::io::Result<Self> {
         tun::interface_by_index(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str, index: u32) -> Self {
+        Self {
+            name: name.to_owned(),
+            index,
+            #[cfg(target_os = "windows")]
+            luid: 0,
+        }
     }
 
     /// Interface name (`tun0`, `utun4`, the Wintun adapter's alias).

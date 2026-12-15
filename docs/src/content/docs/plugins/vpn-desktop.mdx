@@ -1,6 +1,6 @@
 ---
 title: VPN on desktop
-description: The tunnel device, interface addresses and routes (with exit-node bypass routes), system DNS routing, the host's interfaces and endpoint candidates, and network change notifications a mesh or exit-node VPN client service needs on Linux, macOS and Windows, with backends picked by target and detected at run time.
+description: The tunnel device, interface addresses and routes (with sockets and fixed addresses that bypass an exit node's tunnel), system DNS routing, the host's interfaces and endpoint candidates, and network change notifications a mesh or exit-node VPN client service needs on Linux, macOS and Windows, with backends picked by target and detected at run time.
 sidebar:
   order: 16
 ---
@@ -15,7 +15,8 @@ Linux, macOS and Windows:
 | `Tun` (tunnel device) | `/dev/net/tun`, `IFF_VNET_HDR` offloads (TSO4/6, USO4/6, checksum), multi-queue | `utun` kernel control | Wintun ring buffers |
 | `LinkSetup` (addresses, routes) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, routing socket | IP Helper |
 | `SystemDns` (split DNS, default resolver) | systemd-resolved, NetworkManager, openresolv, Debian resolvconf, `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT rules, adapter name servers |
-| `Gateway`, `LinkSetup::set_bypass` (exit nodes) | rtnetlink route dump | `RTM_GET` | `GetIpForwardTable2` |
+| `SocketBypass` (exit nodes: the tunnel's own sockets stay outside) | `SO_MARK`, policy routing rules, a table of its own | `IP_BOUND_IF` / `IPV6_BOUND_IF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` |
+| `Gateway`, `LinkSetup::set_bypass` (exit nodes: fixed addresses) | rtnetlink route dump | `RTM_GET` | `GetIpForwardTable2` |
 | `NetworkInterfaces` (interfaces, addresses, endpoint candidates) | rtnetlink link and address dumps | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
 | `NetworkMonitor` (links, addresses, routes changed) | rtnetlink multicast | `PF_ROUTE` socket | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
 | `DnsWatcher` (resolver configuration changed) | inotify on `/etc/resolv.conf` | `SystemConfiguration` notifications | registry notifications |
@@ -246,30 +247,84 @@ A route to `0.0.0.0/0` or `::/0` is installed as its two `/1` halves on
 every OS: more specific than the system's default route, which stays in
 place underneath (and is never replaced or deleted by `cleanup`).
 
-### Exit nodes: bypass routes
+### Exit nodes: sockets that bypass the tunnel
 
-When the tunnel takes the default route, the underlay traffic (to the
-coordinator, relays, peers' public addresses) must keep leaving through
-the physical network. `LinkSetup::set_bypass` routes each endpoint as a
-host route through the host's current default gateway of its family:
+When the tunnel takes the default route, its own encrypted datagrams (to
+peers, relays, the coordinator) must keep leaving through the physical
+network. `SocketBypass` exempts **sockets**, whatever their destination:
+only the sockets it is applied to leave outside the tunnel, and every
+other socket's traffic, to any address, keeps following the tunnel.
 
 ```rust
-use istmo_vpn::desktop::{Gateway, LinkConfig, NetworkMonitor};
+use istmo_vpn::desktop::{
+    BypassChange, Journal, LinkConfig, NetworkMonitor, SocketBypass, SocketBypassConfig,
+};
 
 let full = LinkConfig::default()
     .address("100.64.0.7/32".parse()?)
     .route("0.0.0.0/0".parse()?)
     .route("::/0".parse()?);
 link.update(&full).await?;
-link.set_bypass(&[coordinator_ip, relay_ip]).await?;
+let mut bypass = SocketBypass::new(
+    link.interface(),
+    &SocketBypassConfig::default(),
+    Journal::in_state_dir("socket-bypass"),
+)
+.await?;
+bypass.apply(&underlay_socket)?;
 
 // Follow the default gateway when the host changes networks.
 let mut monitor = NetworkMonitor::new()?;
 loop {
     monitor.changed().await?;
-    if link.refresh_bypass().await? {
-        // The gateway moved: re-probe the underlay paths.
+    if bypass.refresh().await? == BypassChange::ReapplySockets {
+        bypass.apply(&underlay_socket)?;
     }
+}
+```
+
+| OS | Socket | Host |
+| -- | ------ | ---- |
+| Linux | `SO_MARK` | per family, ahead of the main table: `fwmark M lookup main suppress_prefixlength 1` (on-link and fixed routes still apply, the default routes and the tunnel's `/1` halves do not), `fwmark M lookup T` (a table holding the physical default routes), `fwmark M unreachable` |
+| macOS | `IP_BOUND_IF` / `IPV6_BOUND_IF` to the physical interface | nothing |
+| Windows | `IP_UNICAST_IF` (network byte order) / `IPV6_UNICAST_IF`; both on a dual-stack socket | nothing |
+
+On Linux `refresh` moves the table's routes to the new gateways and the
+marked sockets need nothing (`BypassChange::Rerouted`); without a
+physical gateway marked sockets fail with "network unreachable" instead of
+falling into the tunnel. The rules and the table are journaled, and
+`SocketBypass::recover` (also run by `new`) removes the rules and empties
+the table a crashed run left. The mark, the table and the rules'
+priority come from `SocketBypassConfig` (defaults `0x69737670`, table
+`26995`, priorities 5100–5102). Setting the mark and the rules needs
+`CAP_NET_ADMIN`. Replies arrive on the physical interface from addresses
+the main table routes into the tunnel, so strict reverse path filtering
+(`rp_filter = 1`) drops them; loose mode (`2`, the default of
+systemd-based distributions) accepts them.
+
+On macOS and Windows sockets are bound to the physical interface of the
+default gateway: when it moves to another interface, `refresh` returns
+`BypassChange::ReapplySockets` and every bypassing socket needs `apply`
+again. Nothing on the host changes, so nothing is journaled.
+
+With zudp, `Zudp::configure_socket` applies it to every data socket the
+transport creates, and `ZudpSocket::configure_socket` to the live one.
+
+### Fixed addresses: bypass routes
+
+`LinkSetup::set_bypass` gives each address a host route through the
+host's current default gateway of its family. A host route takes **every**
+socket's traffic to that address out of the tunnel, so it is only for
+addresses this host's configuration fixes and trusts (a coordinator, a
+relay the operator runs). Never feed it addresses peers report: a peer
+that reports a website's address as its endpoint would pull the user's
+traffic to that website out of the tunnel, past any kill switch.
+
+```rust
+link.set_bypass(&[coordinator_ip]).await?;
+// After a network change:
+if link.refresh_bypass().await? {
+    // The gateway moved.
 }
 ```
 
@@ -280,7 +335,7 @@ priority; macOS: `RTM_GET` of the exact default route; Windows: the
 `GetIpForwardTable2` default routes by route plus interface metric).
 Bypass routes are journaled like the others; because they go through
 physical interfaces, which outlive the tunnel, recovery removes them
-whenever their interface still exists. An endpoint whose family has no
+whenever their interface still exists. An address whose family has no
 default gateway gets no route until `refresh_bypass` finds one.
 
 ### The journal
@@ -355,6 +410,7 @@ someone else. In both cases call the idempotent re-apply:
 
 | | Re-apply | Returns |
 | - | -------- | ------- |
+| sockets | `SocketBypass::refresh` | `Rerouted` (Linux), `ReapplySockets` (macOS, Windows) |
 | routes | `LinkSetup::refresh_bypass` | whether a bypass route moved |
 | DNS | `SystemDns::enforce` | `Enforcement::Intact`, `Restored` (something else had changed it) or `Reasserted` (resolved cannot be queried, the routing was sent again) |
 | endpoints | `NetworkInterfaces::snapshot` | the interfaces and addresses now |
@@ -436,7 +492,11 @@ Notes per backend:
   super-packets counted as they are split; TCP and UDP through a queue waited on with `TokioTunQueue`
   (`--features tokio`) and the non-blocking calls on an empty queue; a full tunnel (`/0` as `/1` halves) over a veth underlay with
   bypass routes following the default gateway to another link, their
-  cleanup and crash recovery; the network monitor reporting a route
+  cleanup and crash recovery; marked sockets leaving through the veth
+  with its address while unmarked ones to the same destination go into
+  the TUN (IPv4 and IPv6, captured on both ends), following a gateway
+  move without being touched, failing when offline, and the rules and
+  table removed on cleanup and after a crash; the network monitor reporting a route
   change; the interface snapshot (loopback, a veth with IPv4 and IPv6
   addresses, a kernel-made temporary, a deprecated and a tentative IPv6
   address, MTU, a down interface, istmo's own TUN) and the endpoint

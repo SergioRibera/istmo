@@ -4,6 +4,22 @@
 
 ### Added
 
+- `istmo-vpn` `desktop::SocketBypass` keeps chosen sockets out of a tunnel
+  that holds the default route, whatever their destination, so an exit
+  node's own encrypted traffic reaches peers without per-peer host
+  routes: on Linux the socket gets a firewall mark (`SO_MARK`) and three
+  rules per family ahead of the main table send marked packets through
+  the main table without its default and `/1` routes, then a table of
+  the bypass's own holding the physical default routes, then
+  unreachable (`SocketBypassConfig` sets the mark, table and priority;
+  rules and table are journaled and recovered); on macOS `IP_BOUND_IF` /
+  `IPV6_BOUND_IF` and on Windows `IP_UNICAST_IF` / `IPV6_UNICAST_IF` bind
+  it to the physical interface. `refresh` follows the default gateway and
+  says whether sockets need `apply` again (`BypassChange`).
+  `LinkSetup::set_bypass` is now documented as for fixed, trusted
+  addresses only: a host route takes every socket's traffic to that
+  address out of the tunnel. `LinkError` gains `Config`.
+
 - `istmo-vpn` `UnderlayPath::dns_servers`: the underlying (non-VPN)
   network's resolvers, which a stub resolver inside the tunnel forwards
   names to. Android fills it from `LinkProperties.dnsServers` of the

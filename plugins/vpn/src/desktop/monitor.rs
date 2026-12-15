@@ -9,13 +9,15 @@
 //! | Windows | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
 //!
 //! Changes this process makes are reported too: callers re-check and
-//! re-apply idempotently ([`LinkSetup::refresh_bypass`] returns whether a
-//! route moved), so a change they cause ends after one quiet round.
+//! re-apply idempotently ([`SocketBypass::refresh`] and
+//! [`LinkSetup::refresh_bypass`] report whether something moved), so a
+//! change they cause ends after one quiet round.
 //!
 //! The notification carries no detail: re-read what matters, such as a
 //! new [`NetworkInterfaces`] snapshot for the addresses to offer peers.
 //!
 //! [`LinkSetup::refresh_bypass`]: super::LinkSetup::refresh_bypass
+//! [`SocketBypass::refresh`]: super::SocketBypass::refresh
 //! [`NetworkInterfaces`]: super::NetworkInterfaces
 
 #[cfg(target_os = "linux")]
@@ -38,15 +40,16 @@ use windows as imp;
 /// A stream of "the network changed" notifications.
 ///
 /// ```no_run
-/// # async fn run(mut link: istmo_vpn::desktop::LinkSetup) -> Result<(), Box<dyn std::error::Error>> {
-/// use istmo_vpn::desktop::NetworkMonitor;
+/// # async fn run(mut bypass: istmo_vpn::desktop::SocketBypass, socket: std::net::UdpSocket) -> Result<(), Box<dyn std::error::Error>> {
+/// use istmo_vpn::desktop::{BypassChange, NetworkMonitor};
 ///
 /// let mut monitor = NetworkMonitor::new()?;
 /// loop {
 ///     monitor.changed().await?;
-///     if link.refresh_bypass().await? {
-///         // The default gateway moved: the underlay sockets may want to
-///         // rebind or re-probe.
+///     if bypass.refresh().await? == BypassChange::ReapplySockets {
+///         // The default route left through another interface (macOS,
+///         // Windows): bind the underlay sockets to it.
+///         bypass.apply(&socket)?;
 ///     }
 ///     // Addresses may have come or gone: list them again.
 ///     let interfaces = istmo_vpn::desktop::NetworkInterfaces::snapshot()?;

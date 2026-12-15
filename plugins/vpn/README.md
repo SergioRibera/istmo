@@ -378,9 +378,16 @@ Android or iOS):
   next to the executable). Each queue splits into its one `TunReader` and
   `Clone`able `TunWriter`.
 - `desktop::LinkSetup`: link up, addresses without DAD, routes (`/0` as two
-  `/1` halves), exit-node bypass routes through the physical default
-  gateway (`Gateway::find`, `set_bypass`, `refresh_bypass`); exact cleanup
-  and crash recovery through a journal in the app's state directory.
+  `/1` halves), host routes for fixed, trusted addresses through the
+  physical default gateway (`Gateway::find`, `set_bypass`,
+  `refresh_bypass`; never for addresses peers report); exact cleanup and
+  crash recovery through a journal in the app's state directory.
+- `desktop::SocketBypass`: the tunnel's own sockets leave through the
+  physical network whatever their destination while an exit node holds
+  the default route: `SO_MARK` plus policy routing rules and a table of
+  its own on Linux (journaled), `IP_BOUND_IF` / `IPV6_BOUND_IF` on macOS,
+  `IP_UNICAST_IF` / `IPV6_UNICAST_IF` on Windows; `refresh` follows the
+  default gateway.
 - `desktop::SystemDns`: split DNS and the default resolver through
   systemd-resolved, NetworkManager, openresolv, Debian resolvconf or
   `/etc/resolv.conf` on Linux, `/etc/resolver` and the dynamic store on
@@ -391,7 +398,8 @@ Android or iOS):
   tentative), and the endpoint candidates to offer peers on a
   multi-homed host.
 - `desktop::NetworkMonitor` and `desktop::DnsWatcher`: when to call
-  `refresh_bypass` and `enforce`, and to take a new interface snapshot.
+  `SocketBypass::refresh`, `refresh_bypass` and `enforce`, and to take a
+  new interface snapshot.
 - `desktop::packet` and `desktop::IpPrefix`: re-exports of the crate's
   [`packet`](#packets-and-prefixes-every-target) module and `IpPrefix`,
   which are built on every target.

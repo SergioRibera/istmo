@@ -29,6 +29,17 @@ impl IpPrefix {
         Ok(Self { addr, len })
     }
 
+    /// `0.0.0.0/0` or `::/0`.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn default_route(ipv6: bool) -> Self {
+        let addr = if ipv6 {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        Self { addr, len: 0 }
+    }
+
     /// `addr/32` or `addr/128`.
     #[must_use]
     pub const fn host(addr: IpAddr) -> Self {
