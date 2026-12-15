@@ -2,7 +2,8 @@
 //!
 //! Each queue is a non-blocking `/dev/net/tun` descriptor attached with
 //! `IFF_TUN | IFF_NO_PI` (plus `IFF_VNET_HDR` with offloads and
-//! `IFF_MULTI_QUEUE` for more than one queue), driven by `async-io`.
+//! `IFF_MULTI_QUEUE` for more than one queue), driven by `async-io` or by
+//! the caller's reactor.
 //! Offloads (`TUNSETOFFLOAD`): checksum, TSO4/TSO6 and, from Linux 6.2,
 //! USO4/USO6, falling back to fewer when the kernel refuses. The interface
 //! lives as long as a queue is open; closing the last one removes it with
@@ -13,9 +14,7 @@ use std::io::{self, IoSlice, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 
-use async_io::Async;
-
-use super::unix::{IfReq, set_mtu};
+use super::unix::{IfReq, QueueFd, set_mtu};
 use super::{Created, FrameFormat, Offloads, TunConfig, TunError};
 use crate::desktop::packet::VNET_HDR_LEN;
 
@@ -26,7 +25,7 @@ const DEFAULT_NAME: &str = "istmo%d";
 
 /// One queue's descriptor.
 pub(crate) struct Queue {
-    fd: Async<File>,
+    fd: QueueFd,
 }
 
 pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
@@ -55,12 +54,10 @@ pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
         lookup_interface(&name).map_err(|source| TunError::os("if_nametoindex", source))?;
     let queues = files
         .into_iter()
-        .map(|file| {
-            Async::new(file)
-                .map(|fd| Queue { fd })
-                .map_err(|source| TunError::os("register the TUN descriptor", source))
+        .map(|file| Queue {
+            fd: QueueFd::new(file),
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
     Ok(Created {
         interface,
         offloads,
@@ -174,26 +171,29 @@ fn negotiate_offloads(file: &File) -> Result<Offloads, TunError> {
 
 impl Queue {
     pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.fd.read_with(|mut file| file.read(buf)).await
+        self.fd.reactor()?.read_with(|_| self.read_now(buf)).await
     }
 
-    pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        match self.fd.get_ref().read(buf) {
-            Ok(len) => Ok(Some(len)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error),
-        }
+    /// One frame, or [`io::ErrorKind::WouldBlock`] when none is queued.
+    pub(super) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.fd.file().read(buf)
     }
 
     pub(super) async fn send_vectored(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
-        // TUN writes are atomic: one frame per call, all or nothing.
         self.fd
-            .write_with(|mut file| file.write_vectored(frame))
+            .reactor()?
+            .write_with(|_| self.write_now(frame))
             .await
-            .map(drop)
+    }
+
+    /// Writes one frame, or fails with [`io::ErrorKind::WouldBlock`] when
+    /// the queue cannot take it now. TUN writes are atomic: one frame per
+    /// call, all or nothing.
+    pub(super) fn write_now(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
+        self.fd.file().write_vectored(frame).map(drop)
     }
 
     pub(super) fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.get_ref().as_fd()
+        self.fd.as_fd()
     }
 }

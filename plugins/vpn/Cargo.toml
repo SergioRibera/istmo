@@ -34,6 +34,10 @@ dns-proxy = ["flow-proxy"]
 # The flow proxy contracts and flow bridge both proxy kinds share; enabled
 # by `app-proxy` / `dns-proxy`, not meant to be enabled alone.
 flow-proxy = []
+# An executor integration, not a platform backend: `desktop::TokioTunQueue`
+# waits for tunnel queues on the application's tokio runtime instead of
+# async-io's reactor thread. Every platform works without it.
+tokio = ["dep:tokio"]
 
 [dependencies]
 istmo-core = { workspace = true }
@@ -46,11 +50,15 @@ libc = "0.2"
 
 # Desktop (Linux, macOS, Windows) tunnel device, link configuration and
 # system DNS, always built on those targets and never on Android / iOS.
-# Tunnel queues run on async-io's reactor, so any executor (tokio
-# included) can await them; istmo never needs a tokio runtime.
+# Tunnel queues wait on async-io's reactor by default, so any executor
+# (tokio included) can await them and istmo never needs a tokio runtime;
+# the `tokio` feature waits on the caller's tokio runtime instead.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 async-io = "2.6"
 tracing = { workspace = true }
+# `AsyncFd::register` (the I/O-safe registration) needs 1.54; `rt` for the
+# runtime handle the registration goes to.
+tokio = { version = "1.54", default-features = false, features = ["net", "rt"], optional = true }
 
 # Desktop on Linux: blocking rtnetlink requests (the kernel answers
 # inline), and D-Bus for systemd-resolved / NetworkManager on async-io
@@ -98,9 +106,11 @@ flume = { workspace = true }
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 
-# The namespace tests bind before connecting (TCP simultaneous open).
+# The namespace tests bind before connecting (TCP simultaneous open);
+# the tokio integration's tests run a multi-thread runtime.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 socket2 = "0.6"
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread"] }
 
 [[test]]
 name = "tunnel_flow"
@@ -109,6 +119,10 @@ required-features = ["tunnel"]
 [[test]]
 name = "flow_proxy_wire"
 required-features = ["flow-proxy"]
+
+[[test]]
+name = "desktop_tun_tokio"
+required-features = ["tokio"]
 
 
 [lints.rust]

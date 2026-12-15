@@ -1,10 +1,21 @@
 //! The tunnel device: a TUN interface the OS routes packets into, read and
 //! written as frames by one task per queue.
+//!
+//! Waiting for a queue happens on `async-io`'s reactor by default, which
+//! runs on its own thread: every wakeup crosses threads. Callers on another
+//! runtime wait on theirs instead, through the descriptor ([`AsFd`] on
+//! Linux and macOS, the read event on Windows) and the non-blocking
+//! [`TunReader::try_recv`] / [`TunWriter::try_send`], or with the `tokio`
+//! feature's `TokioTunQueue`.
+//!
+//! [`AsFd`]: std::os::fd::AsFd
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(feature = "tokio")]
+mod on_tokio;
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(target_os = "windows")]
@@ -28,6 +39,9 @@ use windows as imp;
 
 use super::Interface;
 use super::packet::CoalesceConfig;
+
+#[cfg(feature = "tokio")]
+pub use on_tokio::{TokioTunQueue, TokioTunReader, TokioTunWriter};
 
 /// Default MTU: a 1500-byte underlay minus outer IPv6, UDP and encryption
 /// overhead, and the IPv6 minimum.
@@ -319,6 +333,26 @@ pub(crate) struct Created {
 /// any number of writing tasks ([`TunWriter`] is `Clone`, [`TunReader`]
 /// is not). Reads return whole frames; writes are one frame each and never
 /// partial.
+///
+/// # Waiting on another reactor
+///
+/// The async methods wait on `async-io`'s reactor, registering the queue
+/// with it the first time they have to wait. To wait on the runtime the
+/// application already runs instead (one fewer thread hop per wakeup):
+///
+/// * tokio: the `tokio` feature's `TokioTunQueue`.
+/// * Any other reactor on Linux and macOS: register the descriptor
+///   ([`AsFd`](std::os::fd::AsFd), the same for the queue, its reader and
+///   its writer) for readability and writability, then loop on
+///   [`TunReader::try_recv`] / [`TunWriter::try_send`] until they report
+///   that the queue would block before waiting again. The descriptor is
+///   non-blocking, stays open and refers to the same file description for
+///   as long as any half of the queue lives, which is what reactors that
+///   take a raw descriptor ask their caller to guarantee. Register it once
+///   per reactor (the reader and the writer share it).
+/// * Windows: wait on `TunReader::read_event` (Wintun sets it when the
+///   receive ring has packets), then read with [`TunReader::try_recv`]
+///   until it returns `None`. Writes never wait.
 #[derive(Debug)]
 pub struct TunQueue {
     reader: TunReader,
@@ -411,6 +445,13 @@ impl TunQueue {
         self.reader.try_recv(buf)
     }
 
+    /// See [`TunReader::read_event`].
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub fn read_event(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.reader.read_event()
+    }
+
     /// See [`TunReader::recv_batch`].
     ///
     /// # Errors
@@ -450,6 +491,30 @@ impl TunQueue {
     pub async fn send_batch<F: AsRef<[u8]> + Sync>(&self, frames: &[F]) -> io::Result<()> {
         self.writer.send_batch(frames).await
     }
+
+    /// See [`TunWriter::try_send`].
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the frame or the device failed.
+    pub fn try_send(&self, frame: &[u8]) -> io::Result<bool> {
+        self.writer.try_send(frame)
+    }
+
+    /// See [`TunWriter::try_send_vectored`].
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the frame or the device failed.
+    pub fn try_send_vectored(&self, frame: &[IoSlice<'_>]) -> io::Result<bool> {
+        self.writer.try_send_vectored(frame)
+    }
+
+    /// The platform queue both halves share.
+    #[cfg(feature = "tokio")]
+    fn into_inner(self) -> Arc<imp::Queue> {
+        self.reader.inner
+    }
 }
 
 impl TunReader {
@@ -476,13 +541,26 @@ impl TunReader {
         self.inner.recv(buf).await
     }
 
-    /// Reads one frame if one is queued, without waiting.
+    /// Reads one frame if one is queued, without waiting: `None` when the
+    /// queue is empty. After `None`, wait for readiness (see [`TunQueue`])
+    /// before trying again.
     ///
     /// # Errors
     ///
     /// The device failed or was removed.
     pub fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        self.inner.try_recv(buf)
+        would_block_to_none(self.inner.read_now(buf))
+    }
+
+    /// The event Wintun sets when the receive ring has packets (owned by
+    /// the session: wait on it, never close, set or reset it). Wait on it with `WaitForSingleObject`, `RegisterWaitForSingleObject`
+    /// or a runtime's handle waiter whenever [`TunReader::try_recv`]
+    /// returned `None`, then read again; it stays valid while `self` is
+    /// borrowed.
+    #[cfg(target_os = "windows")]
+    #[must_use]
+    pub fn read_event(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.inner.read_event()
     }
 
     /// Waits for at least one frame, then reads as many as are queued into
@@ -497,22 +575,11 @@ impl TunReader {
         bufs: &mut [B],
         lens: &mut [usize],
     ) -> io::Result<usize> {
-        let mut slots = bufs.iter_mut().zip(lens.iter_mut());
-        let Some((first, first_len)) = slots.next() else {
+        let (Some(first), Some(first_len)) = (bufs.first_mut(), lens.first_mut()) else {
             return Ok(0);
         };
         *first_len = self.recv(first.as_mut()).await?;
-        let mut count = 1;
-        for (buf, len) in slots {
-            match self.try_recv(buf.as_mut())? {
-                Some(read) => {
-                    *len = read;
-                    count += 1;
-                }
-                None => break,
-            }
-        }
-        Ok(count)
+        fill_batch(bufs, lens, |buf| self.try_recv(buf))
     }
 }
 
@@ -560,6 +627,58 @@ impl TunWriter {
             self.send(frame.as_ref()).await?;
         }
         Ok(())
+    }
+
+    /// Writes one frame if the queue takes it now, without waiting:
+    /// `false` when it would block (wait for writability, see
+    /// [`TunQueue`], and try again). Linux and macOS TUN queues almost
+    /// never refuse; Wintun never waits and drops the frame when its ring
+    /// is full, as a congested link would.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the frame or the device failed.
+    pub fn try_send(&self, frame: &[u8]) -> io::Result<bool> {
+        self.try_send_vectored(&[IoSlice::new(frame)])
+    }
+
+    /// [`TunWriter::try_send`] with the frame given as slices, as
+    /// [`TunWriter::send_vectored`] takes it.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the frame or the device failed.
+    pub fn try_send_vectored(&self, frame: &[IoSlice<'_>]) -> io::Result<bool> {
+        would_block_to_none(self.inner.write_now(frame)).map(|sent| sent.is_some())
+    }
+}
+
+/// After the first frame was read into `bufs[0]`, reads the queued ones
+/// into the following buffers; returns how many buffers hold a frame.
+fn fill_batch<B: AsMut<[u8]>>(
+    bufs: &mut [B],
+    lens: &mut [usize],
+    mut try_recv: impl FnMut(&mut [u8]) -> io::Result<Option<usize>>,
+) -> io::Result<usize> {
+    let mut count = 1;
+    for (buf, len) in bufs.iter_mut().zip(lens.iter_mut()).skip(1) {
+        match try_recv(buf.as_mut())? {
+            Some(read) => {
+                *len = read;
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    Ok(count)
+}
+
+/// `Ok(None)` for [`io::ErrorKind::WouldBlock`].
+fn would_block_to_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

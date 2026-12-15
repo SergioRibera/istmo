@@ -5,6 +5,7 @@
 use std::ffi::OsStr;
 use std::io::{self, IoSlice};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::BorrowedHandle;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -179,14 +180,24 @@ pub(super) fn interface_by_index(index: u32) -> io::Result<Interface> {
 impl Queue {
     pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            if let Some(len) = self.try_recv(buf)? {
-                return Ok(len);
+            match self.read_now(buf) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                done => return done,
             }
             self.waiter.wait().await?;
         }
     }
 
-    pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    /// The session's read event: Wintun sets it when the receive ring
+    /// has packets.
+    pub(super) fn read_event(&self) -> BorrowedHandle<'_> {
+        // SAFETY: the event belongs to the session, which `self` keeps
+        // open for the lifetime of the borrow.
+        unsafe { BorrowedHandle::borrow_raw(self.session.read_event) }
+    }
+
+    /// One packet, or [`io::ErrorKind::WouldBlock`] when the ring is empty.
+    pub(super) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
         let api = self.session.api;
         let mut size = 0u32;
         // SAFETY: the session is open; `size` is writable.
@@ -194,7 +205,7 @@ impl Queue {
         if packet.is_null() {
             // SAFETY: reads the calling thread's last error.
             return match unsafe { GetLastError() } {
-                ERROR_NO_MORE_ITEMS => Ok(None),
+                ERROR_NO_MORE_ITEMS => Err(io::ErrorKind::WouldBlock.into()),
                 ERROR_HANDLE_EOF => Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "the Wintun adapter is gone",
@@ -210,7 +221,7 @@ impl Queue {
         // SAFETY: `packet` came from this session's ReceivePacket and is
         // released exactly once.
         unsafe { (api.release_receive_packet)(self.session.handle(), packet) };
-        Ok(Some(len))
+        Ok(len)
     }
 
     #[expect(
@@ -218,6 +229,11 @@ impl Queue {
         reason = "same signature as the reactor-driven backends"
     )]
     pub(super) async fn send_vectored(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
+        self.write_now(frame)
+    }
+
+    /// Writes one packet; never waits (a full ring drops it).
+    pub(super) fn write_now(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
         let total: usize = frame.iter().map(|s| s.len()).sum();
         let size = u32::try_from(total)
             .ok()

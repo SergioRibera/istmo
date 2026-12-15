@@ -16,9 +16,13 @@
 //! | [`LinkSetup`] | rtnetlink | `ioctl` (`SIOCAIFADDR`, `SIOCAIFADDR_IN6`), routing socket | IP Helper |
 //! | [`SystemDns`] | systemd-resolved, `NetworkManager`, resolvconf (openresolv / Debian), static `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT, interface name servers |
 //!
-//! The I/O is executor-agnostic: tunnel queues are driven by `async-io`'s
-//! reactor (any executor, tokio included, can poll them), and D-Bus calls
-//! by `zbus` on `async-io`.
+//! The I/O is executor-agnostic: tunnel queues wait on `async-io`'s
+//! reactor by default (any executor, tokio included, can poll them), and
+//! D-Bus calls run on `zbus` with `async-io`. `async-io`'s reactor runs on
+//! its own thread, so each wakeup crosses threads; for the data plane,
+//! wait on the application's own reactor instead: the `tokio` feature's
+//! `TokioTunQueue`, or any reactor through the descriptor and the
+//! non-blocking `try_recv` / `try_send` (see [`TunQueue`]).
 //!
 //! Configuration that outlives the process (routes, a rewritten
 //! `/etc/resolv.conf`, resolver files, NRPT rules) is recorded in a
@@ -92,6 +96,8 @@ pub use monitor::NetworkMonitor;
 pub use tun::{
     DEFAULT_MTU, FrameFormat, Offloads, Tun, TunConfig, TunError, TunQueue, TunReader, TunWriter,
 };
+#[cfg(feature = "tokio")]
+pub use tun::{TokioTunQueue, TokioTunReader, TokioTunWriter};
 
 /// A network interface as the OS names and numbers it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

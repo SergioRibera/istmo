@@ -8,9 +8,7 @@ use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-use async_io::Async;
-
-use super::unix::{IFNAMSIZ, set_cloexec, set_mtu};
+use super::unix::{IFNAMSIZ, QueueFd, set_cloexec, set_mtu};
 use super::{Created, FrameFormat, Offloads, TunConfig, TunError};
 
 pub(super) use super::unix::{interface_by_index, lookup_interface};
@@ -46,7 +44,7 @@ struct SockaddrCtl {
 
 /// The `utun` socket.
 pub(crate) struct Queue {
-    fd: Async<File>,
+    fd: QueueFd,
 }
 
 /// The unit `utunN` asks for (`sc_unit` is N + 1; 0 lets the kernel pick).
@@ -132,13 +130,14 @@ pub(super) fn create(config: &TunConfig) -> Result<Created, TunError> {
     set_mtu(&name, config.mtu_value()).map_err(|source| TunError::os("SIOCSIFMTU", source))?;
     let interface =
         lookup_interface(&name).map_err(|source| TunError::os("if_nametoindex", source))?;
-    let fd = Async::new(File::from(socket))
-        .map_err(|source| TunError::os("register the utun socket", source))?;
+    set_nonblocking(&socket).map_err(|source| TunError::os("O_NONBLOCK", source))?;
     Ok(Created {
         interface,
         offloads: Offloads::default(),
         format: FrameFormat::Ip,
-        queues: vec![Queue { fd }],
+        queues: vec![Queue {
+            fd: QueueFd::new(File::from(socket)),
+        }],
     })
 }
 
@@ -158,40 +157,57 @@ fn first_byte(frame: &[IoSlice<'_>]) -> Option<u8> {
 
 impl Queue {
     pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.fd.read_with(|file| read_frame(file, buf)).await
+        self.fd.reactor()?.read_with(|_| self.read_now(buf)).await
     }
 
-    pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        match read_frame(self.fd.get_ref(), buf) {
-            Ok(len) => Ok(Some(len)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error),
-        }
+    /// One frame, or [`io::ErrorKind::WouldBlock`] when none is queued.
+    pub(super) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
+        read_frame(self.fd.file(), buf)
     }
 
     pub(super) async fn send_vectored(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
-        let header = af_header(first_byte(frame));
         self.fd
-            .write_with(|mut file| {
-                if frame.len() < STACK_IOV {
-                    let mut iov = [IoSlice::new(&[]); STACK_IOV];
-                    iov[0] = IoSlice::new(&header);
-                    iov[1..=frame.len()].copy_from_slice(frame);
-                    file.write_vectored(&iov[..=frame.len()])
-                } else {
-                    let iov: Vec<IoSlice<'_>> = std::iter::once(IoSlice::new(&header))
-                        .chain(frame.iter().copied())
-                        .collect();
-                    file.write_vectored(&iov)
-                }
-            })
+            .reactor()?
+            .write_with(|_| self.write_now(frame))
             .await
-            .map(drop)
+    }
+
+    /// Writes one frame behind its family header, or fails with
+    /// [`io::ErrorKind::WouldBlock`] when the socket cannot take it now.
+    pub(super) fn write_now(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
+        let header = af_header(first_byte(frame));
+        let mut file = self.fd.file();
+        if frame.len() < STACK_IOV {
+            let mut iov = [IoSlice::new(&[]); STACK_IOV];
+            iov[0] = IoSlice::new(&header);
+            iov[1..=frame.len()].copy_from_slice(frame);
+            file.write_vectored(&iov[..=frame.len()]).map(drop)
+        } else {
+            let iov: Vec<IoSlice<'_>> = std::iter::once(IoSlice::new(&header))
+                .chain(frame.iter().copied())
+                .collect();
+            file.write_vectored(&iov).map(drop)
+        }
     }
 
     pub(super) fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.get_ref().as_fd()
+        self.fd.as_fd()
     }
+}
+
+/// Sets `O_NONBLOCK`, keeping the other status flags.
+fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: `fd` is open; F_GETFL takes no argument.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is open; F_SETFL takes an int argument.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn read_frame(mut file: &File, buf: &mut [u8]) -> io::Result<usize> {

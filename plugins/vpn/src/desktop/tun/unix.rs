@@ -1,8 +1,13 @@
-//! `struct ifreq` helpers shared by Linux and macOS.
+//! `struct ifreq` helpers and the queue descriptor shared by Linux and
+//! macOS.
 
 use std::ffi::CString;
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use async_io::Async;
 
 use crate::desktop::Interface;
 
@@ -176,4 +181,52 @@ pub(crate) fn interface_by_index(index: u32) -> io::Result<Interface> {
         name: name.to_string_lossy().into_owned(),
         index,
     })
+}
+
+/// A queue's non-blocking descriptor, registered with `async-io`'s reactor
+/// only when a queue method first has to wait. Callers that wait on their
+/// own reactor (the descriptor through `AsFd`, then `try_recv` /
+/// `try_send`, or the tokio integration) never start the `async-io`
+/// thread.
+pub(crate) struct QueueFd {
+    file: Arc<File>,
+    reactor: OnceLock<Async<Arc<File>>>,
+    /// Serializes the registration: a descriptor can be added to the
+    /// reactor's poller once.
+    register: Mutex<()>,
+}
+
+impl QueueFd {
+    /// Takes `file`, which must already be in non-blocking mode.
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file: Arc::new(file),
+            reactor: OnceLock::new(),
+            register: Mutex::new(()),
+        }
+    }
+
+    /// The descriptor, for non-blocking reads and writes.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// The `async-io` registration, made on first use.
+    pub(crate) fn reactor(&self) -> io::Result<&Async<Arc<File>>> {
+        if let Some(registered) = self.reactor.get() {
+            return Ok(registered);
+        }
+        let _guard = self.register.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(registered) = self.reactor.get() {
+            return Ok(registered);
+        }
+        let registered = Async::new(Arc::clone(&self.file))?;
+        Ok(self.reactor.get_or_init(|| registered))
+    }
+}
+
+impl AsFd for QueueFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
 }
