@@ -390,7 +390,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::desktop::packet::ip::tests::{checksums_valid, ipv4, ipv6, tcp, udp};
+    use crate::packet::ip::tests::{checksums_valid, ipv4, ipv6, tcp, udp};
 
     fn partial(packet: &mut [u8], l4: usize, field: usize) {
         let header = IpHeader::parse(packet).unwrap();

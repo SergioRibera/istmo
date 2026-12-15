@@ -21,6 +21,11 @@
 //! [`OnDemand`] rules and [`StopReason`] are shared by the features that
 //! use them.
 //!
+//! [`packet`] (IP header views, checksums, GSO / GRO) and [`IpPrefix`]
+//! are pure Rust and built on every target whatever the features, so a
+//! packet engine in the Android `VpnService` or the iOS packet tunnel
+//! extension uses the same code as a desktop client service.
+//!
 //! On Linux, macOS and Windows the `desktop` module (no feature: always
 //! built on those targets, never on mobile) provides the tunnel device,
 //! addresses and routes, and system DNS routing of a VPN client service.
@@ -104,6 +109,8 @@
 #![doc(html_root_url = "https://docs.rs/istmo-vpn")]
 
 mod on_demand;
+pub mod packet;
+mod prefix;
 mod stop;
 
 #[cfg(feature = "tunnel")]
@@ -131,6 +138,7 @@ pub mod system_vpn;
 pub use on_demand::{
     EvaluateAction, EvaluateConnectionRule, InterfaceMatch, OnDemand, OnDemandAction, OnDemandRule,
 };
+pub use prefix::{IpPrefix, PrefixError};
 pub use stop::StopReason;
 
 #[cfg(feature = "tunnel")]

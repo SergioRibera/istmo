@@ -89,6 +89,15 @@ has a typed home in `TunnelConfig` and `ProfileRouting`; what a platform
 cannot apply answers `Unsupported`. The plugin README has the full
 per-platform tables.
 
+## Packets and prefixes (every target)
+
+`istmo_vpn::packet` (IP header views, checksums, GSO splitting and GRO
+coalescing) and `istmo_vpn::IpPrefix` are pure Rust and built on Android,
+iOS and desktop whatever the features: a packet engine in the
+`VpnService` or the packet tunnel extension uses the same code as a
+desktop client service. `istmo_vpn::desktop::packet` and
+`desktop::IpPrefix` still name them.
+
 ## OS-run IKEv2 / IPsec (`system-vpn`)
 
 The app hands the OS a profile and the OS runs the tunnel: no packet path

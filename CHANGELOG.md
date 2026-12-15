@@ -4,6 +4,13 @@
 
 ### Added
 
+- `istmo-vpn` `packet` (IP header views, internet checksums, the
+  virtio-net header, GSO splitting and GRO coalescing) and `IpPrefix` /
+  `PrefixError` moved to the crate root and are built on every target
+  whatever the features, Android and iOS included, so a packet engine in
+  the `VpnService` or the packet tunnel extension shares them with a
+  desktop client service. `desktop::packet`, `desktop::IpPrefix` and
+  `desktop::PrefixError` stay as re-exports.
 - `istmo-vpn` `desktop::NetworkInterfaces` lists the host's network
   interfaces and their unicast addresses, on Linux (rtnetlink link and
   address dumps), macOS (`getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA`)

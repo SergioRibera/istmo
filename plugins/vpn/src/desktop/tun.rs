@@ -38,7 +38,7 @@ use macos as imp;
 use windows as imp;
 
 use super::Interface;
-use super::packet::CoalesceConfig;
+use crate::packet::CoalesceConfig;
 
 #[cfg(feature = "tokio")]
 pub use on_tokio::{TokioTunQueue, TokioTunReader, TokioTunWriter};
@@ -236,10 +236,10 @@ pub enum FrameFormat {
     /// One bare IP packet per frame.
     Ip,
     /// A 10-byte `struct virtio_net_hdr`
-    /// ([`VirtioNetHdr`](super::packet::VirtioNetHdr)) followed by an IP
+    /// ([`VirtioNetHdr`](crate::packet::VirtioNetHdr)) followed by an IP
     /// packet, which may be a GSO super-packet of up to 64 KiB on reads
-    /// (split it with [`gso::segment`](super::packet::gso::segment)) and
-    /// on writes (build it with [`Coalescer`](super::packet::Coalescer)).
+    /// (split it with [`gso::segment`](crate::packet::gso::segment)) and
+    /// on writes (build it with [`Coalescer`](crate::packet::Coalescer)).
     /// Linux with offloads only.
     VirtioNet,
 }
@@ -256,7 +256,7 @@ pub struct Offloads {
 }
 
 impl Offloads {
-    /// What a [`Coalescer`](super::packet::Coalescer) may build for this
+    /// What a [`Coalescer`](crate::packet::Coalescer) may build for this
     /// device.
     #[must_use]
     pub const fn coalesce(self) -> CoalesceConfig {
@@ -690,7 +690,7 @@ impl TunWriter {
     /// Writes one frame given as slices (for [`FrameFormat::VirtioNet`],
     /// the header first), as [`Coalescer::io_slices`] hands them out.
     ///
-    /// [`Coalescer::io_slices`]: super::packet::Coalescer::io_slices
+    /// [`Coalescer::io_slices`]: crate::packet::Coalescer::io_slices
     ///
     /// # Errors
     ///

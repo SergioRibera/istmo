@@ -494,8 +494,8 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
-    use crate::desktop::packet::gso::{TCP_FIN, segment};
-    use crate::desktop::packet::ip::tests::{checksums_valid, ipv4, ipv6, tcp, udp};
+    use crate::packet::gso::{TCP_FIN, segment};
+    use crate::packet::ip::tests::{checksums_valid, ipv4, ipv6, tcp, udp};
 
     /// TCP over IPv4 whose IPv4 id follows the sequence number, the way a
     /// sender numbers consecutive segments.
@@ -588,7 +588,7 @@ mod tests {
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut changed_window = v4_tcp(1, 1200, TCP_ACK, &[0; 100]);
         changed_window[34] ^= 1;
-        crate::desktop::packet::ip::tests::fill_l4_checksum(&mut changed_window);
+        crate::packet::ip::tests::fill_l4_checksum(&mut changed_window);
         for packet in [
             v4_tcp(1, 1000, TCP_ACK, &[0; 100]),
             v4_tcp(1, 1100, TCP_ACK, &[0; 100]),

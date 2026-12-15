@@ -233,7 +233,7 @@ pub enum Ports {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::desktop::packet::checksum::Checksum;
+    use crate::packet::checksum::Checksum;
 
     /// IPv4 packet `src` → `dst` carrying `l4` as `protocol`, with a valid
     /// header checksum, DF set and the transport checksum computed when the

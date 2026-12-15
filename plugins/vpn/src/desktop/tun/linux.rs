@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use super::unix::{IfReq, QueueFd, set_mtu};
 use super::{Created, FrameFormat, Offloads, QueueDiscipline, TunConfig, TunError};
 use crate::desktop::link::Rtnetlink;
-use crate::desktop::packet::VNET_HDR_LEN;
+use crate::packet::VNET_HDR_LEN;
 
 pub(super) use super::unix::{interface_by_index, lookup_interface};
 

@@ -328,6 +328,18 @@ pump uses the iOS 18 `Network.NWEndpoint` flow API, and the
 forward to with `ProxyProviderClient::system_dns`. Android has no such
 providers; use the packet tunnel there.
 
+## Packets and prefixes (every target)
+
+Pure Rust, built on Android, iOS and desktop whatever the features, so a
+packet engine in `VpnService` or the packet tunnel extension shares code
+with a desktop client service:
+
+- `packet`: IP header views (`IpHeader`, ports, fragments), incremental
+  internet checksums, the virtio-net header and the GSO splitting / GRO
+  coalescing of offloading Linux TUNs.
+- `IpPrefix` / `PrefixError`: an address with a prefix length (parse,
+  network, mask, truncate).
+
 ## Desktop (no feature)
 
 Rust only, for the privileged client service of a mesh or exit-node VPN,
@@ -353,7 +365,9 @@ Android or iOS):
   multi-homed host.
 - `desktop::NetworkMonitor` and `desktop::DnsWatcher`: when to call
   `refresh_bypass` and `enforce`, and to take a new interface snapshot.
-- `desktop::packet`: GSO splitting and GRO coalescing for offloading TUNs.
+- `desktop::packet` and `desktop::IpPrefix`: re-exports of the crate's
+  [`packet`](#packets-and-prefixes-every-target) module and `IpPrefix`,
+  which are built on every target.
 
 Backends follow the target and are detected at run time. Guide:
 <https://sergioribera.rs/istmo/plugins/vpn-desktop/>.
