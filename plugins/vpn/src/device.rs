@@ -76,8 +76,10 @@ enum Fd {
 ///
 /// [`TunDevice::try_recv`] and [`TunDevice::try_send`] move bare IP
 /// packets whatever the [`Framing`]; with the `tokio` feature,
-/// [`TokioTunDevice`] waits for them on the application's runtime. Any
-/// other reactor can poll the descriptor (`AsFd`) and call them.
+#[cfg_attr(feature = "tokio", doc = "[`TokioTunDevice`]")]
+#[cfg_attr(not(feature = "tokio"), doc = "`TokioTunDevice`")]
+/// waits for them on the application's runtime. Any other reactor can
+/// poll the descriptor (`AsFd`) and call them.
 #[derive(Debug)]
 pub struct TunDevice {
     fd: Fd,
