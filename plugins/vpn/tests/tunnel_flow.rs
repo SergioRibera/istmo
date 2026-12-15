@@ -237,14 +237,42 @@ fn native_start_brings_the_tunnel_up() {
 
 #[test]
 fn native_stop_reaches_the_handler_and_closes_the_device() {
-    let (rt, _native, app) = build();
+    let (rt, native, app) = build();
     call_handler(&rt, "start", start_payload(0, &[])).expect("start");
-    let raw = app.device.lock().unwrap().as_ref().unwrap().as_raw_fd();
+    let log = native.0.lock().unwrap();
+    let peer = log
+        .peers
+        .first()
+        .expect("a tunnel pipe")
+        .try_clone()
+        .unwrap();
+    drop(log);
+    assert!(!reader_closed(&peer), "the device holds the read end");
     // StopReason::Revoked = 1.
     call_handler(&rt, "stop", vec![1]).expect("stop");
     assert_eq!(*app.stopped.lock().unwrap(), vec![StopReason::Revoked]);
-    // SAFETY: `fcntl(F_GETFD)` only queries the descriptor table.
-    assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1);
+    // The device was the only holder of the pipe's read end. Asking the
+    // write end cannot be fooled by another test reusing the descriptor
+    // number, as querying the closed number would be.
+    assert!(
+        reader_closed(&peer),
+        "the device's descriptor is still open"
+    );
+}
+
+/// Whether every read end of the pipe whose write end is `write` is
+/// closed: `poll` then reports `POLLERR` on the write end.
+fn reader_closed(write: &std::os::fd::OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: write.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` points to one live `pollfd` for the call, which does
+    // not wait (timeout 0).
+    let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
+    assert!(ready >= 0, "poll: {}", std::io::Error::last_os_error());
+    poll.revents & libc::POLLERR != 0
 }
 
 #[test]
