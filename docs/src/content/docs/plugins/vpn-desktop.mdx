@@ -111,6 +111,15 @@ super-packet written with a single vectored write, so the kernel walks its
 stack once per frame. Offloads are negotiated down when the kernel refuses
 some (USO needs Linux 6.2; `Tun::offloads` says what was accepted).
 
+The interface's qdisc decides whether super-packets reach the queue at
+all: a qdisc that splits GSO packets segments them before the TUN sees
+them, and the queue then only reads MSS-sized packets (with their partial
+checksums) whatever offloads were accepted. `cake` does so by default
+(`split-gso`), and it is the default qdisc on hosts with
+`net.core.default_qdisc = cake`. `noqueue` (`tc qdisc replace dev <tun>
+root noqueue`) or `cake no-split-gso` keep them whole; istmo does not
+change the qdisc of the interfaces it creates.
+
 Reading takes `&mut self`: a queue has exactly one reader, which the type
 system enforces (`TunQueue::split` gives the one `TunReader` and a
 `Clone`able `TunWriter`).
@@ -169,13 +178,15 @@ reads from a dedicated thread waiting on `read_event`.
 
 Measured with `cargo test --release -p istmo-vpn --features tokio --test
 desktop_tun_tokio -- --ignored --nocapture` (Linux 6.18, Ryzen 9 9950X3D,
-user namespace): a task on a multi-thread tokio runtime mirrors every
-frame back into the tunnel. A UDP round trip through it, where every
-packet finds the queue empty, takes a median 12.1 µs with `async-io` and
-8.4 µs with `TokioTunQueue`; one bulk TCP flow (MTU 1280) moves 5.6 Gb/s
-and 6.1 Gb/s (medians of 10 runs). The difference grows with the number
-of wakeups per packet, as in a data plane whose sockets already run on
-tokio.
+user namespace, `noqueue`): a task on a multi-thread tokio runtime
+mirrors every frame, TCP super-packets whole, back into the tunnel. A UDP
+round trip through it, where every packet finds the queue empty, takes a
+median 20.3–20.7 µs with `async-io` and 10.7–11.0 µs with
+`TokioTunQueue`; one bulk TCP flow (8 GiB per run) moves 35–38 Gb/s and
+45–54 Gb/s (medians of 10 runs in two invocations; single runs range
+from 18 to 77 Gb/s, so compare medians). The difference grows with the
+number of wakeups per packet, as in a data plane whose sockets already
+run on tokio.
 
 `NetworkMonitor` and `DnsWatcher` stay on `async-io`: they report a few
 events per network change, where one thread hop does not matter.
@@ -362,7 +373,8 @@ Notes per backend:
   network namespaces (`unshare -rn`, run by `cargo test -p istmo-vpn`):
   TCP over IPv4 and IPv6 and UDP through an offloading and a plain TUN,
   multi-queue, MTU, address and route updates, cleanup and journal
-  recovery; TCP and UDP through a queue waited on with `TokioTunQueue`
+  recovery; the offloading tunnel's TCP (IPv4 and IPv6) and UDP (USO)
+  super-packets counted as they are split; TCP and UDP through a queue waited on with `TokioTunQueue`
   (`--features tokio`) and the non-blocking calls on an empty queue; a full tunnel (`/0` as `/1` halves) over a veth underlay with
   bypass routes following the default gateway to another link, their
   cleanup and crash recovery; the network monitor reporting a route

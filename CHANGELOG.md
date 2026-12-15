@@ -17,8 +17,13 @@
   `TunReader::read_event` hands out Wintun's read event. Queues register
   with `async-io` only when an async method first has to wait, so callers
   on their own reactor never start its thread. Measured through a mirrored
-  tunnel on tokio: a UDP round trip 12.1 µs → 8.4 µs, one bulk TCP flow
-  5.6 → 6.1 Gb/s (`tests/desktop_tun_tokio.rs`, `--ignored`).
+  tunnel on tokio: a UDP round trip about 20 µs → 11 µs, one bulk TCP flow
+  with super-packets about 35–38 → 45–54 Gb/s (medians;
+  `tests/desktop_tun_tokio.rs`, `--ignored`). The docs explain that a
+  qdisc splitting GSO packets (`cake`'s default `split-gso`) keeps
+  super-packets from ever reaching the TUN; the namespace tests now run
+  the offloading tunnel on `noqueue` and require TCP and UDP
+  super-packets to arrive and be split.
 - `istmo-vpn` `desktop` module, built on Linux, macOS and Windows without a
   feature (never on Android or iOS): the network primitives of a VPN
   client service. `desktop::Tun` creates the tunnel device (Linux

@@ -114,6 +114,15 @@ recorre su pila una vez por trama. Los offloads se negocian a menos si el
 kernel rechaza alguno (USO necesita Linux 6.2; `Tun::offloads` dice qué
 se aceptó).
 
+La qdisc de la interfaz decide si los superpaquetes llegan a la cola: una
+qdisc que divide los paquetes GSO los segmenta antes de que el TUN los
+vea, y la cola solo lee paquetes del tamaño del MSS (con sus checksums
+parciales) sean cuales sean los offloads aceptados. `cake` lo hace por
+defecto (`split-gso`), y es la qdisc por defecto en hosts con
+`net.core.default_qdisc = cake`. `noqueue` (`tc qdisc replace dev <tun>
+root noqueue`) o `cake no-split-gso` los mantienen enteros; istmo no
+cambia la qdisc de las interfaces que crea.
+
 Leer toma `&mut self`: una cola tiene exactamente un lector, y el sistema
 de tipos lo garantiza (`TunQueue::split` entrega el único `TunReader` y un
 `TunWriter` clonable).
@@ -173,13 +182,15 @@ quien no quiera el salto lee desde un hilo dedicado que espera en
 
 Medido con `cargo test --release -p istmo-vpn --features tokio --test
 desktop_tun_tokio -- --ignored --nocapture` (Linux 6.18, Ryzen 9 9950X3D,
-namespace de usuario): una tarea en un runtime multi-hilo de tokio
-devuelve cada trama al túnel. Un viaje de ida y vuelta UDP a través de
-ella, donde cada paquete encuentra la cola vacía, tarda una mediana de
-12,1 µs con `async-io` y 8,4 µs con `TokioTunQueue`; un flujo TCP masivo
-(MTU 1280) mueve 5,6 Gb/s y 6,1 Gb/s (medianas de 10 corridas). La
-diferencia crece con la cantidad de avisos por paquete, como en un plano
-de datos cuyos sockets ya corren en tokio.
+namespace de usuario, `noqueue`): una tarea en un runtime multi-hilo de
+tokio devuelve cada trama al túnel, los superpaquetes TCP enteros. Un
+viaje de ida y vuelta UDP a través de ella, donde cada paquete encuentra
+la cola vacía, tarda una mediana de 20,3–20,7 µs con `async-io` y
+10,7–11,0 µs con `TokioTunQueue`; un flujo TCP masivo (8 GiB por
+corrida) mueve 35–38 Gb/s y 45–54 Gb/s (medianas de 10 corridas en dos
+invocaciones; las corridas sueltas van de 18 a 77 Gb/s, así que conviene
+comparar medianas). La diferencia crece con la cantidad de avisos por
+paquete, como en un plano de datos cuyos sockets ya corren en tokio.
 
 `NetworkMonitor` y `DnsWatcher` siguen en `async-io`: informan unos pocos
 eventos por cambio de red, donde un salto de hilo no importa.
@@ -370,8 +381,9 @@ Notas por backend:
   punta en namespaces de usuario y red sin privilegios (`unshare -rn`, que
   corre `cargo test -p istmo-vpn`): TCP sobre IPv4 e IPv6 y UDP a través
   de un TUN con y sin offloads, varias colas, MTU, actualización de
-  direcciones y rutas, limpieza y recuperación desde el journal; TCP y UDP
-  a través de una cola esperada con `TokioTunQueue` (`--features tokio`)
+  direcciones y rutas, limpieza y recuperación desde el journal; los
+  superpaquetes TCP (IPv4 e IPv6) y UDP (USO) del túnel con offloads,
+  contados al dividirlos; TCP y UDP a través de una cola esperada con `TokioTunQueue` (`--features tokio`)
   y las llamadas no bloqueantes sobre una cola vacía; un túnel
   completo (`/0` como mitades `/1`) sobre un underlay de veth con rutas de
   bypass que siguen al gateway por defecto a otro enlace, su limpieza y su
