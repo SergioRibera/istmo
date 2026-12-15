@@ -14,6 +14,7 @@ Swift sources and generated iOS extension targets.
 | `dns-settings` | `dns_settings` | `NEDNSSettingsManager` (14+) | Private DNS state (9+) | `dns-settings`, `ACCESS_NETWORK_STATE` |
 | `app-proxy` | `flow_proxy` | `NEAppProxyProvider` | — | `app-proxy-provider`, app proxy extension |
 | `dns-proxy` | `flow_proxy` | `NEDNSProxyProvider` | — | `dns-proxy`, DNS proxy extension |
+| `desktop` | `desktop` | — | — | none; Linux, macOS and Windows tunnel device, addresses and routes, system DNS ([below](#desktop-desktop)) |
 
 ```toml
 [dependencies]
@@ -327,3 +328,17 @@ pump uses the iOS 18 `Network.NWEndpoint` flow API, and the
 forward to with `ProxyProviderClient::system_dns`. Android has no such
 providers; use the packet tunnel there.
 
+## Desktop (`desktop`)
+
+Rust only, for the privileged client service of a mesh or exit-node VPN
+on Linux, macOS and Windows: `desktop::Tun` (Linux `/dev/net/tun` with
+virtio-net offloads and multi-queue, macOS `utun`, Windows Wintun),
+`desktop::LinkSetup` (link up, addresses without DAD, routes; exact
+cleanup and crash recovery through a journal in the app's state
+directory) and `desktop::SystemDns` (split DNS and the default resolver
+through systemd-resolved, NetworkManager, openresolv, Debian resolvconf
+or `/etc/resolv.conf` on Linux, `/etc/resolver` and the dynamic store on
+macOS, NRPT on Windows). Backends follow the target and are detected at
+run time; `desktop::packet` splits and coalesces GSO super-packets.
+Windows apps ship the signed `wintun.dll` next to their executable.
+Guide: <https://sergioribera.rs/istmo/plugins/vpn-desktop/>.

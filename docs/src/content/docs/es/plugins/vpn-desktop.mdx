@@ -1,0 +1,228 @@
+---
+title: VPN en escritorio
+description: El dispositivo de túnel, las direcciones y rutas de la interfaz y el enrutamiento del DNS del sistema que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
+sidebar:
+  order: 16
+---
+
+La feature `desktop` de `istmo-vpn` le da a un servicio cliente de VPN
+con privilegios (un daemon, ver
+[Despliegue en escritorio](/istmo/es/advanced/desktop-deployment/)) las
+tres primitivas de red que toda VPN mesh o de nodo de salida necesita, en
+Rust, en Linux, macOS y Windows:
+
+| Primitiva | Linux | macOS | Windows |
+| --------- | ----- | ----- | ------- |
+| `Tun` (dispositivo de túnel) | `/dev/net/tun`, offloads `IFF_VNET_HDR` (TSO4/6, USO4/6, checksum), varias colas | control de kernel `utun` | anillos de Wintun |
+| `LinkSetup` (direcciones, rutas) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, socket de rutas | IP Helper |
+| `SystemDns` (DNS dividido, resolver por defecto) | systemd-resolved, NetworkManager, openresolv, resolvconf de Debian, `/etc/resolv.conf` | `/etc/resolver/<dominio>`, dynamic store de `SystemConfiguration` | reglas NRPT, servidores de nombres del adaptador |
+
+No hay nada que elegir con features de Cargo además de `desktop`: el
+backend sale del target y, donde un host puede estar configurado de varias
+formas (quién maneja el DNS en Linux), se detecta en tiempo de ejecución,
+con alternativas y una línea de log que dice por qué. Las apps móviles
+siguen con el túnel de paquetes de la [feature `tunnel`](/istmo/es/plugins/vpn/);
+`desktop` no agrega piezas nativas.
+
+```toml
+[dependencies]
+istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["desktop"] }
+```
+
+La E/S no depende de un executor, como el resto de istmo: las colas del
+túnel corren sobre el reactor de `async-io` y las llamadas D-Bus sobre
+`zbus` con `async-io`, así que tokio, smol o un `block_on` simple pueden
+manejarlas.
+
+## Uso
+
+```rust
+use istmo_vpn::desktop::{
+    DnsRouting, Journal, LinkConfig, LinkSetup, SplitFallback, SystemDns, Tun, TunConfig,
+};
+
+let tun = Tun::create(&TunConfig::default().name("acme%d").mtu(1280))?;
+
+let link = LinkSetup::apply(
+    tun.interface(),
+    &LinkConfig::default()
+        .address("100.64.0.7/32".parse()?)
+        .address("fd7a:115c:a1e0::7/128".parse()?)
+        .route("100.64.0.0/10".parse()?)
+        .route("fd7a:115c:a1e0::/48".parse()?),
+    Journal::in_state_dir("link"),
+)
+.await?;
+
+let dns = SystemDns::apply(
+    tun.interface(),
+    &DnsRouting::new("100.100.100.100:53".parse()?)
+        .domain("acme.internal")
+        .domain("64.100.in-addr.arpa")
+        // En hosts que no pueden dividir, el stub pasa a ser el resolver
+        // por defecto; reenvía lo demás a `dns.upstreams()`.
+        .split_fallback(SplitFallback::DefaultRoute),
+    Journal::in_state_dir("dns"),
+)
+.await?;
+let upstreams = dns.upstreams().await?;
+
+let (_interface, queues) = tun.into_parts();
+// Una tarea por cola: `recv` / `recv_batch`, `send` / `send_vectored`.
+
+// Al terminar.
+dns.revert().await?;
+link.cleanup().await?;
+```
+
+`LinkSetup::update` y `SystemDns::update` llevan una configuración en
+marcha a una nueva; solo se aplica la diferencia.
+
+## Dispositivo de túnel
+
+`Tun::create` crea la interfaz y sus colas; soltar la última cola la
+elimina con todas sus direcciones y rutas.
+
+| | Linux | macOS | Windows |
+| - | ----- | ----- | ------- |
+| nombre sugerido | el nombre, `%d` lo numera el kernel (por defecto `istmo%d`) | `utunN` pide la unidad N; si no, el siguiente `utun` libre | el nombre del adaptador, sin `%d` (por defecto `istmo`) |
+| colas | un descriptor por cola (`IFF_MULTI_QUEUE`) | una | una |
+| tramas | `FrameFormat::VirtioNet` con offloads, `FrameFormat::Ip` sin ellos | `FrameFormat::Ip` (la cabecera de familia de 4 bytes se agrega y quita por vos) | `FrameFormat::Ip` |
+| MTU | `SIOCSIFMTU` | `SIOCSIFMTU` | `SetIpInterfaceEntry`, ambas familias |
+| anillo lleno | — | — | el paquete se descarta, como en un enlace congestionado |
+
+Con offloads (Linux, por defecto) el kernel entrega superpaquetes TCP y
+UDP de hasta 64 KiB con checksums parciales: se parten con
+`packet::gso::segment`, que completa cada checksum. Al entrar,
+`packet::Coalescer` agrupa segmentos consecutivos de un flujo en un
+superpaquete escrito con una sola escritura vectorizada, así el kernel
+recorre su pila una vez por trama. Los offloads se negocian a menos si el
+kernel rechaza alguno (USO necesita Linux 6.2; `Tun::offloads` dice qué
+se aceptó).
+
+Leé cada cola desde una sola tarea a la vez; escribir desde otra está bien.
+
+### Wintun en Windows
+
+Windows necesita `wintun.dll` de <https://www.wintun.net> (la DLL firmada
+de la arquitectura del target, `bin/<arch>/wintun.dll` en el zip). istmo
+la carga en tiempo de ejecución desde el directorio del ejecutable y
+luego `System32` (`LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+LOAD_LIBRARY_SEARCH_SYSTEM32`, nunca el directorio actual ni el `PATH`), o
+desde la ruta dada con `TunConfig::wintun_dll`.
+
+La DLL no está embebida en istmo: su *Prebuilt Binaries License* permite
+redistribuir la `wintun.dll` sin modificar junto con software que use su
+API, que es lo que hace una app al instalarla al lado de su `.exe`. Con
+nix-bundle-app, poné la DLL en `bin/` de la derivación junto al
+ejecutable; los bundles de Windows dejan las DLL al lado del `.exe` sin
+tocarlas:
+
+```nix
+wintun = pkgs.fetchzip {
+  url = "https://www.wintun.net/builds/wintun-0.14.1.zip";
+  hash = "sha256-…";
+};
+# en la fase de instalación de la derivación de Windows
+postInstall = ''
+  cp ${wintun}/bin/amd64/wintun.dll $out/bin/
+'';
+```
+
+`TunConfig::wintun_guid` mantiene estable el GUID del adaptador entre
+reinicios, para que Windows no cree un perfil de red nuevo cada vez.
+
+## Direcciones y rutas
+
+`LinkSetup::apply` levanta el enlace, asigna las direcciones (IPv6 sin
+detección de direcciones duplicadas, usables al instante) y agrega rutas
+por la interfaz, reemplazando una ruta que ya exista. `cleanup` quita
+exactamente lo agregado; lo que ya no existe no es error.
+
+| | Linux | macOS | Windows |
+| - | ----- | ----- | ------- |
+| direcciones | `RTM_NEWADDR` (`IFA_F_NODAD`) | `SIOCAIFADDR` (punto a punto), `SIOCAIFADDR_IN6` (`IN6_IFF_NODAD`, vida infinita) | `CreateUnicastIpAddressEntry` (estado DAD preferido) |
+| rutas | `RTM_NEWROUTE`, tabla main, interfaz de salida | `RTM_ADD` con la dirección de enlace de la interfaz como gateway; `/0` se instala como dos mitades `/1` | `CreateIpForwardEntry2`, on-link |
+
+Una ruta por defecto también se lleva el underlay: agregá antes una ruta
+de host al endpoint del underlay por fuera del túnel.
+
+### El journal
+
+Antes de cada cambio, la configuración lo anota en su `Journal`
+(`Journal::in_state_dir(nombre)` es `<state dir>/istmo-vpn/<nombre>.journal`,
+en el `istmo_core::path::state_dir` de la app; un servicio del sistema
+apunta `XDG_STATE_HOME` / `%LOCALAPPDATA%` a su directorio de estado). El
+archivo se reescribe de forma atómica y se borra tras un `cleanup` /
+`revert` limpio. Si el servicio se cayó, el siguiente `apply` deshace
+primero lo que lista el journal; `LinkSetup::recover` /
+`SystemDns::recover` lo hacen por sí solos. Cerrar un TUN quita sus
+direcciones y rutas en todos los sistemas, así que el journal del enlace
+importa sobre todo para interfaces que sobreviven al proceso; el de DNS
+importa siempre: un `/etc/resolv.conf` reescrito, los archivos de
+resolver y las reglas NRPT persisten.
+
+## DNS del sistema
+
+`SystemDns::detect` informa el backend; `apply` lo detecta, compara el
+enrutamiento con lo que el backend puede hacer y lo aplica.
+
+| Host | Backend | DNS dividido | Puerto ≠ 53 |
+| ---- | ------- | ------------ | ----------- |
+| Linux, `/etc/resolv.conf` apunta a `127.0.0.53` / `127.0.0.54` y resolved está en el bus | `SystemdResolved`: `SetLinkDNS` / `SetLinkDNSEx`, dominios de ruteo `~dominio`, `SetLinkDefaultRoute`, `RevertLink` | sí | sí |
+| Linux, el archivo dice "Generated by NetworkManager" y NetworkManager está en el bus | `NetworkManager`: el dispositivo pasa a gestionado; su conexión aplicada recibe `dns`, entradas `~dominio` y una prioridad de DNS, y luego `Reapply` | con el plugin dnsmasq; en modo simple solo lista servidores | no |
+| Linux, openresolv generó el archivo | `Openresolv`: `resolvconf -x -a <iface>` | no | no |
+| Linux, el resolvconf de Debian generó el archivo | `DebianResolvconf`: `resolvconf -a tun.istmo-<iface>` | no | no |
+| Linux, nadie gestiona el archivo y se puede escribir | `ResolvConfFile`: respaldado, reescrito solo con el resolver (manteniendo `search`, `options`) y restaurado (un symlink como symlink) | no | no |
+| macOS | `MacSystemConfiguration`: `/etc/resolver/<dominio>` por dominio; el resolver por defecto reemplazando `State:/Network/Service/<id>/DNS` del servicio primario | sí | sí |
+| Windows | `WindowsNrpt`: reglas NRPT (`.dominio`, `.` para todo nombre) en el `DnsPolicyConfig` local o, si existe, el de Group Policy, más el `NameServer` del adaptador; se vacía la caché y se avisa a Dnscache | sí | no |
+
+Donde un backend no puede dividir, `SplitFallback::Refuse` (por defecto)
+falla con `DnsError::SplitUnsupported` y `SplitFallback::DefaultRoute`
+hace al resolver el predeterminado para todo nombre. Entonces debe
+reenviar los nombres fuera de sus dominios a `SystemDns::upstreams()`:
+los servidores de los demás enlaces (resolved, NetworkManager, adaptadores
+de Windows) o los vigentes antes de que tomara el control (resolvconf,
+`/etc/resolv.conf`, macOS).
+
+Notas por backend:
+
+- **systemd-resolved** apaga LLMNR, mDNS, DNSSEC y DNS-over-TLS en el
+  enlace del túnel; resolved olvida el enlace junto con su interfaz.
+- **NetworkManager** necesita que la interfaz exista; un dispositivo que
+  no gestionaba vuelve a no gestionado al revertir, si no se reaplica la
+  conexión como estaba.
+- **`/etc/resolv.conf`** se restaura solo mientras tenga la línea marcadora
+  de istmo; una versión escrita mientras tanto por otro (un cliente DHCP)
+  se respeta. glibc no tiene servidores por dominio, por eso no divide.
+- **macOS**: solo se escriben o borran archivos de resolver con la marca
+  de istmo; los propios de un administrador hacen fallar `apply`. El
+  cliente DHCP reescribe la clave DNS del servicio primario al renovar,
+  así que volvé a aplicar la ruta por defecto tras cambios de red.
+- **Windows** solo consulta servidores NRPT en el puerto 53.
+
+## Privilegios
+
+| | Linux | macOS | Windows |
+| - | ----- | ----- | ------- |
+| TUN, direcciones, rutas | `CAP_NET_ADMIN` (`AmbientCapabilities=` en la unidad) | root | administrador o `LocalSystem` |
+| DNS | permisos polkit para resolved / NetworkManager (root los tiene), o escritura en `/etc` | root | administrador o `LocalSystem` (`HKLM`) |
+
+## Qué está probado
+
+- Linux: tests unitarios de cada mensaje y archivo que escriben los
+  backends (mensajes netlink, llamadas a resolved, ajustes de
+  NetworkManager, comandos de resolvconf, reescritura y restauración de
+  resolv.conf sobre una raíz temporal, detección), tests de punta a punta
+  en namespaces de usuario y red sin privilegios (`unshare -rn`, que corre
+  `cargo test -p istmo-vpn --features desktop`): TCP sobre IPv4 e IPv6 y
+  UDP a través de un TUN con y sin offloads, varias colas, MTU,
+  actualización de direcciones y rutas, limpieza y recuperación desde el
+  journal; resolved y NetworkManager se consultan en vivo, solo lectura
+  (`cargo test … -- --ignored`).
+- macOS y Windows: las partes puras (mensajes de ioctl y de rutas,
+  archivos de resolver, valores NRPT) tienen tests unitarios en cualquier
+  host; los backends pasan clippy para `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` y
+  `x86_64-pc-windows-gnu`. Su comportamiento en tiempo de ejecución aún no
+  lo ejercita la suite de tests.

@@ -4,6 +4,24 @@
 
 ### Added
 
+- `istmo-vpn` `desktop` feature: the network primitives of a VPN client
+  service on Linux, macOS and Windows. `desktop::Tun` creates the tunnel
+  device (Linux `/dev/net/tun` with `IFF_VNET_HDR` checksum, TSO and USO
+  offloads negotiated down as the kernel allows, multi-queue; macOS
+  `utun`; Windows Wintun loaded from `wintun.dll` beside the executable)
+  with async, executor-agnostic queues. `desktop::LinkSetup` brings the
+  link up and applies addresses (IPv6 without DAD) and routes through
+  rtnetlink, `ioctl` and the routing socket, or IP Helper, updates them
+  by difference and removes exactly what it added; a `Journal` in the
+  app's state directory lets the next start undo what a crashed run left.
+  `desktop::SystemDns` routes domains (split DNS) or every name to a
+  resolver through systemd-resolved, NetworkManager, openresolv, Debian
+  resolvconf or a backed-up `/etc/resolv.conf` on Linux (detected at run
+  time), `/etc/resolver` files and the dynamic store on macOS, and NRPT
+  rules on Windows, reports the upstream servers and reverts.
+  `desktop::packet` splits GSO super-packets and coalesces segments into
+  them.
+
 - `istmo-build`: `DesktopServiceContract` describes a hardened system
   service. `systemd` (`SystemdOptions`): `Type=notify` / `exec`,
   `DynamicUser=`, typed `AmbientCapabilities=` and

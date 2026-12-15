@@ -1,7 +1,7 @@
 [package]
 name = "istmo-vpn"
 version = "0.1.1-alpha.11"
-description = "Mobile VPN and network extension points for the istmo framework: packet tunnel (VpnService / NEPacketTunnelProvider), OS-run IKEv2 VPNs, relays, system DNS settings and flow proxies, one cargo feature each."
+description = "VPN and network extension points for the istmo framework: packet tunnel (VpnService / NEPacketTunnelProvider), OS-run IKEv2 VPNs, relays, system DNS settings, flow proxies and the desktop tunnel device, routes and system DNS, one cargo feature each."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
