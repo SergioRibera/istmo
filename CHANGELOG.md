@@ -4,6 +4,21 @@
 
 ### Added
 
+- `istmo-vpn` desktop tunnel queues can wait on the application's own
+  runtime instead of `async-io`'s reactor thread. The `tokio` feature (an
+  executor integration; every platform works without it) adds
+  `desktop::TokioTunQueue`, which registers the queue with the current
+  tokio runtime's I/O driver (the `unsafe` `AsyncFd::register` is done by
+  istmo, which owns the descriptor) and splits into `TokioTunReader` /
+  `TokioTunWriter` with the methods of `TunReader` / `TunWriter`. For any
+  other reactor, `TunWriter::try_send` / `try_send_vectored` complete the
+  non-blocking `try_recv`, the descriptor (`AsFd`) is documented to stay
+  open and the same while any half of the queue lives, and on Windows
+  `TunReader::read_event` hands out Wintun's read event. Queues register
+  with `async-io` only when an async method first has to wait, so callers
+  on their own reactor never start its thread. Measured through a mirrored
+  tunnel on tokio: a UDP round trip 12.1 µs → 8.4 µs, one bulk TCP flow
+  5.6 → 6.1 Gb/s (`tests/desktop_tun_tokio.rs`, `--ignored`).
 - `istmo-vpn` `desktop` module, built on Linux, macOS and Windows without a
   feature (never on Android or iOS): the network primitives of a VPN
   client service. `desktop::Tun` creates the tunnel device (Linux

@@ -36,9 +36,11 @@ istmo-vpn = { version = "0.1.1-alpha.11", default-features = false }
 ```
 
 La E/S no depende de un executor, como el resto de istmo: las colas del
-túnel corren sobre el reactor de `async-io` y las llamadas D-Bus sobre
-`zbus` con `async-io`, así que tokio, smol o un `block_on` simple pueden
-manejarlas.
+túnel esperan por defecto en el reactor de `async-io` y las llamadas D-Bus
+corren sobre `zbus` con `async-io`, así que tokio, smol o un `block_on`
+simple pueden manejarlas. Para el plano de datos, las colas del túnel
+también pueden esperar en el runtime de la propia aplicación (ver
+[Esperar en tu runtime](#esperar-en-tu-runtime)).
 
 ## Uso
 
@@ -115,6 +117,72 @@ se aceptó).
 Leer toma `&mut self`: una cola tiene exactamente un lector, y el sistema
 de tipos lo garantiza (`TunQueue::split` entrega el único `TunReader` y un
 `TunWriter` clonable).
+
+### Esperar en tu runtime
+
+`TunReader::recv` y `TunWriter::send` esperan en el reactor de
+`async-io`, que corre en su propio hilo: cuando una cola está vacía, el
+aviso pasa de ese hilo al executor que corre la tarea. Un plano de datos
+sobre tokio paga ese salto en cada paquete que encuentra la cola vacía.
+Hay dos formas de esperar en el runtime de la aplicación:
+
+**tokio** (la feature `tokio` de cargo). `TokioTunQueue` registra la cola
+en el driver de E/S del runtime actual; sus mitades tienen los mismos
+métodos que `TunReader` / `TunWriter`:
+
+```toml
+istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["tokio"] }
+```
+
+```rust
+use istmo_vpn::desktop::TokioTunQueue;
+
+// Dentro de un runtime de tokio con E/S habilitada.
+for queue in queues {
+    let (mut reader, writer) = TokioTunQueue::new(queue)?.split();
+    // reader.recv(&mut buf).await? / reader.recv_batch(..)
+    // writer.send(&frame).await? / writer.send_vectored(..)
+}
+```
+
+La feature es una integración con un executor, no soporte de plataforma:
+todos los sistemas funcionan sin ella, y solo agrega las piezas `net` y
+`rt` de tokio. `AsyncFd::register` de tokio es `unsafe` (el descriptor
+debe seguir abierto y ser el mismo mientras está registrado); istmo hace
+esa llamada, donde la cola es dueña del descriptor, así que quien llama no
+escribe `unsafe`. `TokioTunQueue::new` toma la cola entera, así que su
+descriptor se registra una sola vez, y falla fuera de un runtime.
+
+**Cualquier otro reactor.** Los métodos async se registran en `async-io`
+solo la primera vez que tienen que esperar, así que una cola manejada
+solo con las llamadas no bloqueantes nunca arranca el hilo de `async-io`:
+
+| | Linux, macOS | Windows |
+| - | ------------ | ------- |
+| disponibilidad | el descriptor (`AsFd` en `TunQueue`, `TunReader`, `TunWriter`; un solo descriptor, se registra una vez por reactor) | `TunReader::read_event`: el evento de lectura de Wintun, activo cuando el anillo de recepción tiene paquetes |
+| leer | `TunReader::try_recv` hasta que devuelva `None`, luego esperar lectura | `TunReader::try_recv` hasta `None`, luego esperar el evento |
+| escribir | `TunWriter::try_send` / `try_send_vectored`; `false` significa esperar escritura (raro en un TUN) | nunca espera; un anillo lleno descarta la trama |
+
+El descriptor es no bloqueante y sigue abierto, refiriendo a la misma
+descripción de archivo, mientras viva cualquier mitad de la cola: es la
+invariante que los reactores que toman un descriptor crudo piden
+garantizar a quien llama. En Windows, `TokioTunQueue` mantiene el hilo de
+espera por defecto (tokio no puede esperar un handle de evento sin uno);
+quien no quiera el salto lee desde un hilo dedicado que espera en
+`read_event`.
+
+Medido con `cargo test --release -p istmo-vpn --features tokio --test
+desktop_tun_tokio -- --ignored --nocapture` (Linux 6.18, Ryzen 9 9950X3D,
+namespace de usuario): una tarea en un runtime multi-hilo de tokio
+devuelve cada trama al túnel. Un viaje de ida y vuelta UDP a través de
+ella, donde cada paquete encuentra la cola vacía, tarda una mediana de
+12,1 µs con `async-io` y 8,4 µs con `TokioTunQueue`; un flujo TCP masivo
+(MTU 1280) mueve 5,6 Gb/s y 6,1 Gb/s (medianas de 10 corridas). La
+diferencia crece con la cantidad de avisos por paquete, como en un plano
+de datos cuyos sockets ya corren en tokio.
+
+`NetworkMonitor` y `DnsWatcher` siguen en `async-io`: informan unos pocos
+eventos por cambio de red, donde un salto de hilo no importa.
 
 ### Wintun en Windows
 
@@ -302,7 +370,9 @@ Notas por backend:
   punta en namespaces de usuario y red sin privilegios (`unshare -rn`, que
   corre `cargo test -p istmo-vpn`): TCP sobre IPv4 e IPv6 y UDP a través
   de un TUN con y sin offloads, varias colas, MTU, actualización de
-  direcciones y rutas, limpieza y recuperación desde el journal; un túnel
+  direcciones y rutas, limpieza y recuperación desde el journal; TCP y UDP
+  a través de una cola esperada con `TokioTunQueue` (`--features tokio`)
+  y las llamadas no bloqueantes sobre una cola vacía; un túnel
   completo (`/0` como mitades `/1`) sobre un underlay de veth con rutas de
   bypass que siguen al gateway por defecto a otro enlace, su limpieza y su
   recuperación tras una caída; el monitor de red informando un cambio de

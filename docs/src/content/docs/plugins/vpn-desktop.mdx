@@ -33,9 +33,11 @@ no native pieces.
 istmo-vpn = { version = "0.1.1-alpha.11", default-features = false }
 ```
 
-The I/O is executor-agnostic, like the rest of istmo: tunnel queues run on
-`async-io`'s reactor and D-Bus calls on `zbus` with `async-io`, so tokio,
-smol or a plain `block_on` can drive them.
+The I/O is executor-agnostic, like the rest of istmo: tunnel queues wait
+on `async-io`'s reactor by default and D-Bus calls run on `zbus` with
+`async-io`, so tokio, smol or a plain `block_on` can drive them. For the
+data plane, tunnel queues can also wait on the application's own runtime
+(see [Waiting on your runtime](#waiting-on-your-runtime)).
 
 ## Usage
 
@@ -112,6 +114,71 @@ some (USO needs Linux 6.2; `Tun::offloads` says what was accepted).
 Reading takes `&mut self`: a queue has exactly one reader, which the type
 system enforces (`TunQueue::split` gives the one `TunReader` and a
 `Clone`able `TunWriter`).
+
+### Waiting on your runtime
+
+`TunReader::recv` and `TunWriter::send` wait on `async-io`'s reactor,
+which runs on its own thread: when a queue is empty, the wakeup goes from
+that thread to the executor running the task. A data plane on tokio pays
+that hop on every packet that finds the queue empty. Two ways to wait on
+the application's runtime instead:
+
+**tokio** (the `tokio` cargo feature). `TokioTunQueue` registers the
+queue with the current runtime's I/O driver; its halves have the same
+methods as `TunReader` / `TunWriter`:
+
+```toml
+istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["tokio"] }
+```
+
+```rust
+use istmo_vpn::desktop::TokioTunQueue;
+
+// Inside a tokio runtime with I/O enabled.
+for queue in queues {
+    let (mut reader, writer) = TokioTunQueue::new(queue)?.split();
+    // reader.recv(&mut buf).await? / reader.recv_batch(..)
+    // writer.send(&frame).await? / writer.send_vectored(..)
+}
+```
+
+The feature is an executor integration, not platform support: every OS
+works without it, and it adds nothing but tokio's `net` and `rt` pieces.
+tokio's `AsyncFd::register` is `unsafe` (the descriptor must stay open and
+the same while registered); istmo makes that call itself, where the queue
+owns the descriptor, so callers write no `unsafe`. `TokioTunQueue::new`
+takes the whole queue, so its descriptor is registered once, and fails
+outside a runtime.
+
+**Any other reactor.** The async methods register with `async-io` only the
+first time they have to wait, so a queue driven entirely through the
+non-blocking calls never starts `async-io`'s thread:
+
+| | Linux, macOS | Windows |
+| - | ------------ | ------- |
+| readiness | the descriptor (`AsFd` on `TunQueue`, `TunReader`, `TunWriter`; one descriptor, register it once per reactor) | `TunReader::read_event`: Wintun's read event, set when the receive ring has packets |
+| read | `TunReader::try_recv` until it returns `None`, then wait for readability | `TunReader::try_recv` until `None`, then wait on the event |
+| write | `TunWriter::try_send` / `try_send_vectored`; `false` means wait for writability (rare on a TUN) | never waits; a full ring drops the frame |
+
+The descriptor is non-blocking and stays open, referring to the same file
+description, for as long as any half of the queue lives: that is the
+invariant reactors taking a raw descriptor ask their caller to guarantee.
+On Windows, `TokioTunQueue` keeps the default waiter thread (tokio has no
+way to wait on an event handle without one); a caller that wants no hop
+reads from a dedicated thread waiting on `read_event`.
+
+Measured with `cargo test --release -p istmo-vpn --features tokio --test
+desktop_tun_tokio -- --ignored --nocapture` (Linux 6.18, Ryzen 9 9950X3D,
+user namespace): a task on a multi-thread tokio runtime mirrors every
+frame back into the tunnel. A UDP round trip through it, where every
+packet finds the queue empty, takes a median 12.1 µs with `async-io` and
+8.4 µs with `TokioTunQueue`; one bulk TCP flow (MTU 1280) moves 5.6 Gb/s
+and 6.1 Gb/s (medians of 10 runs). The difference grows with the number
+of wakeups per packet, as in a data plane whose sockets already run on
+tokio.
+
+`NetworkMonitor` and `DnsWatcher` stay on `async-io`: they report a few
+events per network change, where one thread hop does not matter.
 
 ### Wintun on Windows
 
@@ -295,7 +362,8 @@ Notes per backend:
   network namespaces (`unshare -rn`, run by `cargo test -p istmo-vpn`):
   TCP over IPv4 and IPv6 and UDP through an offloading and a plain TUN,
   multi-queue, MTU, address and route updates, cleanup and journal
-  recovery; a full tunnel (`/0` as `/1` halves) over a veth underlay with
+  recovery; TCP and UDP through a queue waited on with `TokioTunQueue`
+  (`--features tokio`) and the non-blocking calls on an empty queue; a full tunnel (`/0` as `/1` halves) over a veth underlay with
   bypass routes following the default gateway to another link, their
   cleanup and crash recovery; the network monitor reporting a route
   change; the resolv.conf watcher reporting a rewrite of a symlink's
