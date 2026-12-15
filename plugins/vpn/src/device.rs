@@ -5,6 +5,7 @@
 mod on_tokio;
 mod packet_flow;
 mod packet_io;
+mod protect;
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos"))]
 mod utun;
 
@@ -17,6 +18,7 @@ use crate::{TunnelClient, TunnelConfig, TunnelError};
 
 #[cfg(feature = "tokio")]
 pub use on_tokio::TokioTunDevice;
+pub use protect::{ProtectError, ProtectHandle};
 
 /// How packets are framed on a [`TunDevice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -295,7 +297,8 @@ impl TunnelClient {
 
     /// Keep `socket` (the underlay UDP socket) out of the tunnel. Call it
     /// before the socket sends, and again for every new socket after an
-    /// underlay change.
+    /// underlay change. Code that cannot await (a transport's socket
+    /// hook) uses [`Self::protect_handle`] instead.
     pub async fn protect_socket(&self, socket: BorrowedFd<'_>) -> Result<(), TunnelError> {
         self.protect(socket.as_raw_fd())
             .await

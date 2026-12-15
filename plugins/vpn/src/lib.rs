@@ -64,7 +64,9 @@
 //! 5. The handler protects its underlay UDP socket with
 //!    `TunnelClient::protect_socket` (Android `VpnService.protect`; a
 //!    no-op on iOS, where the provider's own sockets never enter the
-//!    tunnel) and moves packets.
+//!    tunnel) and moves packets. Socket hooks that cannot await protect
+//!    through a `ProtectHandle` (`TunnelClient::protect_handle`), which
+//!    calls `VpnService.protect` through JNI on the calling thread.
 //! 6. Underlay changes arrive on [`Tunnel::underlay`]; the handler
 //!    re-protects or calls `TunnelClient::open` again to apply new
 //!    settings (Android re-establishes, iOS calls
@@ -155,7 +157,7 @@ pub use config::{
 #[cfg(all(feature = "tunnel", feature = "tokio", unix))]
 pub use device::TokioTunDevice;
 #[cfg(all(feature = "tunnel", unix))]
-pub use device::{Framing, OpenError, PacketPath, TunDevice};
+pub use device::{Framing, OpenError, PacketPath, ProtectError, ProtectHandle, TunDevice};
 #[cfg(feature = "tunnel")]
 pub use handler::{LifecycleEvent, StartTrigger};
 #[cfg(feature = "tunnel")]

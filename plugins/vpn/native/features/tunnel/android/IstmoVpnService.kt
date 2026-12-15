@@ -158,6 +158,9 @@ class IstmoVpnService : VpnService() {
             shutDown()
             return
         }
+        // The library is loaded now: Rust's synchronous `ProtectHandle`
+        // works from the handler's first line on.
+        IstmoVpnProtector.bind()
         scope.launch {
             session.withLock {
                 if (running) {

@@ -49,6 +49,11 @@ istmo-macros = { workspace = true }
 [target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
+# Android `ProtectHandle`: `VpnService.protect` through JNI on the
+# caller's thread.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+
 # Desktop (Linux, macOS, Windows) tunnel device, link configuration and
 # system DNS, always built on those targets and never on Android / iOS.
 # Tunnel queues wait on async-io's reactor by default, so any executor

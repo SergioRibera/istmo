@@ -307,6 +307,31 @@ fn open_surfaces_native_refusals_as_tunnel_errors() {
     assert_eq!(native.0.lock().unwrap().configs.len(), 0);
 }
 
+/// Without a `VpnService` or a packet tunnel provider the synchronous
+/// handle refuses, as `io::ErrorKind::Unsupported` for socket hooks.
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "tvos"
+)))]
+#[test]
+fn protect_handle_is_unsupported_without_a_vpn_service() {
+    let (_rt, _native, app) = build();
+    let protect = app.client.get().unwrap().protect_handle().unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hook =
+        move |socket: &std::net::UdpSocket| -> std::io::Result<()> { Ok(protect.protect(socket)?) };
+    assert_eq!(
+        hook(&socket).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        protect.protect(&socket),
+        Err(istmo_vpn::ProtectError::Unsupported)
+    );
+}
+
 #[test]
 fn underlay_stream_reaches_rust() {
     let (_rt, _native, app) = build();
