@@ -19,7 +19,7 @@
 //!     -- --ignored --nocapture
 //! ```
 //!
-//! `ISTMO_VPN_BENCH_BYTES` (default 1 GiB per run) and
+//! `ISTMO_VPN_BENCH_BYTES` (default 8 GiB per run) and
 //! `ISTMO_VPN_BENCH_RUNS` (default 10) size it.
 #![cfg(target_os = "linux")]
 #![expect(clippy::unwrap_used, reason = "setup failures should fail the test")]
@@ -143,6 +143,20 @@ impl Mirrored {
             .address(IpPrefix::host(IpAddr::V4(LOCAL)))
             .route("10.78.0.0/24".parse().unwrap());
         let setup = async_io::block_on(LinkSetup::apply(&interface, &config, journal)).unwrap();
+        // A default qdisc that splits GSO packets (`cake`) would hand the
+        // TUN only MSS-sized packets.
+        let status = Command::new("tc")
+            .args([
+                "qdisc",
+                "replace",
+                "dev",
+                interface.name(),
+                "root",
+                "noqueue",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "tc qdisc replace … noqueue");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_io()
             .build()
@@ -324,7 +338,7 @@ fn throughput_async_io_vs_tokio() {
     if !in_netns("throughput_async_io_vs_tokio", true) {
         return;
     }
-    let bytes = env_usize("ISTMO_VPN_BENCH_BYTES", 1 << 30);
+    let bytes = env_usize("ISTMO_VPN_BENCH_BYTES", 8 << 30);
     let runs = env_usize("ISTMO_VPN_BENCH_RUNS", 10).max(1);
     for (base, waiter) in [(44_000, Waiter::AsyncIo), (45_000, Waiter::Tokio)] {
         let mirrored = Mirrored::start(waiter);

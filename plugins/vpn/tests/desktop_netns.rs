@@ -10,6 +10,11 @@
 //! `10.77.0.1` talking to `10.77.0.2` talks to itself through the whole
 //! path: kernel → TUN (offloads) → segmentation → coalescing → TUN →
 //! kernel.
+//!
+//! The offloading tunnel's qdisc is replaced with `noqueue`: a host whose
+//! `net.core.default_qdisc` is `cake` (which splits GSO packets by default)
+//! or another qdisc that segments would otherwise hand the TUN only
+//! MSS-sized packets, and the GSO path would never be exercised.
 #![cfg(target_os = "linux")]
 #![expect(clippy::unwrap_used, reason = "setup failures should fail the test")]
 
@@ -18,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::num::NonZeroUsize;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use istmo_vpn::desktop::packet::gro::MAX_IOV;
@@ -97,8 +102,28 @@ fn mirror(packet: &mut [u8]) {
     }
 }
 
+/// GSO super-packets the mirror read, per kind.
+#[derive(Debug, Default)]
+struct GsoSeen {
+    tcp4: AtomicUsize,
+    tcp6: AtomicUsize,
+    udp: AtomicUsize,
+}
+
+impl GsoSeen {
+    fn count(&self, kind: GsoKind) {
+        let counter = match kind {
+            GsoKind::None => return,
+            GsoKind::TcpV4 => &self.tcp4,
+            GsoKind::TcpV6 => &self.tcp6,
+            GsoKind::UdpL4 => &self.udp,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Reads frames, mirrors their packets and writes them back until `stop`.
-fn run_mirror(queue: &mut TunQueue, stop: &AtomicBool) {
+fn run_mirror(queue: &mut TunQueue, stop: &AtomicBool, gso: &GsoSeen) {
     let coalesce = queue.offloads().coalesce();
     let mut frame = vec![0u8; MAX_FRAME];
     let mut out = vec![0u8; 4 * MAX_FRAME];
@@ -119,6 +144,7 @@ fn run_mirror(queue: &mut TunQueue, stop: &AtomicBool) {
                     istmo_vpn::desktop::packet::gso::complete_checksum(&hdr, packet).unwrap();
                     packets.push(packet.to_vec());
                 } else {
+                    gso.count(hdr.gso);
                     let mut ranges = Vec::new();
                     segment(&hdr, packet, &mut out, 0, |range| {
                         ranges.push(range);
@@ -184,6 +210,9 @@ async fn race<T>(
 struct Mirrored {
     interface: Interface,
     setup: Option<LinkSetup>,
+    /// The kernel accepted UDP segmentation offload.
+    uso: bool,
+    gso: Arc<GsoSeen>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -199,18 +228,37 @@ impl Mirrored {
                 FrameFormat::Ip
             }
         );
+        let uso = tun.offloads().uso;
         let (interface, mut queues) = tun.into_parts();
         let setup =
             async_io::block_on(LinkSetup::apply(&interface, &config(), journal(tag))).unwrap();
+        if offload {
+            let status = Command::new("tc")
+                .args([
+                    "qdisc",
+                    "replace",
+                    "dev",
+                    interface.name(),
+                    "root",
+                    "noqueue",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "tc qdisc replace … noqueue");
+        }
         let mut queue = queues.pop().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let gso = Arc::new(GsoSeen::default());
         let thread = {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || run_mirror(&mut queue, &stop))
+            let gso = Arc::clone(&gso);
+            std::thread::spawn(move || run_mirror(&mut queue, &stop, &gso))
         };
         Self {
             interface,
             setup: Some(setup),
+            uso,
+            gso,
             stop,
             thread: Some(thread),
         }
@@ -284,6 +332,12 @@ fn tcp_and_udp_cross_an_offloading_tunnel() {
         data
     );
 
+    // The kernel handed out TCP super-packets, which `segment` split.
+    let tcp4 = mirrored.gso.tcp4.load(Ordering::Relaxed);
+    let tcp6 = mirrored.gso.tcp6.load(Ordering::Relaxed);
+    assert!(tcp4 >= 16, "{tcp4} TCPv4 super-packets for 8 MiB");
+    assert!(tcp6 >= 16, "{tcp6} TCPv6 super-packets for 8 MiB");
+
     let udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(LOCAL4), 42_000)).unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     udp.send_to(b"ping", SocketAddr::new(IpAddr::V4(REMOTE4), 42_000))
@@ -292,6 +346,40 @@ fn tcp_and_udp_cross_an_offloading_tunnel() {
     let (len, from) = udp.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..len], b"ping");
     assert_eq!(from, SocketAddr::new(IpAddr::V4(REMOTE4), 42_000));
+
+    // UDP segmentation (USO, Linux 6.2+): eight datagrams in one send
+    // reach the TUN as one super-packet and come back as eight.
+    if mirrored.uso {
+        set_udp_segment(&udp, 1000);
+        let datagrams = payload(8000);
+        udp.send_to(&datagrams, SocketAddr::new(IpAddr::V4(REMOTE4), 42_000))
+            .unwrap();
+        let mut buf = [0u8; 2000];
+        for chunk in datagrams.chunks(1000) {
+            let (len, _) = udp.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], chunk);
+        }
+        assert!(mirrored.gso.udp.load(Ordering::Relaxed) >= 1);
+    }
+}
+
+/// `UDP_SEGMENT`: sends larger than `size` leave as one GSO packet.
+fn set_udp_segment(socket: &UdpSocket, size: libc::c_int) {
+    // `UDP_SEGMENT` from `<linux/udp.h>`.
+    const UDP_SEGMENT: libc::c_int = 103;
+    let len = libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap();
+    // SAFETY: `socket` is open and the option value is a live `c_int`
+    // of `len` bytes for the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(socket),
+            libc::SOL_UDP,
+            UDP_SEGMENT,
+            (&raw const size).cast(),
+            len,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
 }
 
 #[test]
