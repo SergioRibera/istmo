@@ -4,6 +4,20 @@
 
 ### Added
 
+- `istmo-vpn` `desktop::NetworkInterfaces` lists the host's network
+  interfaces and their unicast addresses, on Linux (rtnetlink link and
+  address dumps), macOS (`getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA`)
+  and Windows (`GetAdaptersAddresses`), without a feature or privileges.
+  Each `NetworkInterface` has its `Interface`, MTU and whether it is up,
+  running, loopback, point-to-point, wireless or a tunnel a live `Tun` of
+  this process created; each `InterfaceAddress` its on-link prefix, an
+  `AddressScope` (loopback, link-local, private, global) and the IPv6
+  temporary, deprecated, tentative and duplicate states.
+  `endpoint_candidates(CandidateFilter)` picks the addresses a peer could
+  reach a multi-homed host on (up and running, not loopback, not istmo's
+  own tunnels, global or private, link-local only when asked, never
+  tentative, duplicate or deprecated), global first and stable before
+  temporary. Re-list when `NetworkMonitor::changed` resolves.
 - `istmo-vpn` `desktop::Forwarding`: a VPN gateway (exit node) forwards
   its tunnel's traffic to the host's other networks with source NAT.
   `ForwardingConfig` names the clients' source prefixes, an optional cap

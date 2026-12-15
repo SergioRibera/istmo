@@ -1,6 +1,6 @@
 ---
 title: VPN en escritorio
-description: El dispositivo de túnel, las direcciones y rutas de la interfaz (con rutas de bypass para nodos de salida), el enrutamiento del DNS del sistema y los avisos de cambios de red que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
+description: El dispositivo de túnel, las direcciones y rutas de la interfaz (con rutas de bypass para nodos de salida), el enrutamiento del DNS del sistema, las interfaces del host y sus candidatos a endpoint, y los avisos de cambios de red que necesita el servicio cliente de una VPN mesh o de nodo de salida en Linux, macOS y Windows, con backends elegidos por target y detectados en tiempo de ejecución.
 sidebar:
   order: 16
 ---
@@ -17,6 +17,7 @@ Rust, en Linux, macOS y Windows:
 | `LinkSetup` (direcciones, rutas) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, socket de rutas | IP Helper |
 | `SystemDns` (DNS dividido, resolver por defecto) | systemd-resolved, NetworkManager, openresolv, resolvconf de Debian, `/etc/resolv.conf` | `/etc/resolver/<dominio>`, dynamic store de `SystemConfiguration` | reglas NRPT, servidores de nombres del adaptador |
 | `Gateway`, `LinkSetup::set_bypass` (nodos de salida) | dump de rutas por rtnetlink | `RTM_GET` | `GetIpForwardTable2` |
+| `NetworkInterfaces` (interfaces, direcciones, candidatos a endpoint) | dumps de enlaces y direcciones por rtnetlink | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
 | `NetworkMonitor` (cambios de enlaces, direcciones, rutas) | multicast de rtnetlink | socket `PF_ROUTE` | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
 | `DnsWatcher` (cambios de la configuración del resolver) | inotify sobre `/etc/resolv.conf` | avisos de `SystemConfiguration` | avisos del registro |
 
@@ -306,6 +307,57 @@ importa sobre todo para interfaces que sobreviven al proceso; el de DNS
 importa siempre: un `/etc/resolv.conf` reescrito, los archivos de
 resolver y las reglas NRPT persisten.
 
+## Interfaces y candidatos a endpoint
+
+`NetworkInterfaces::snapshot()` lista todas las interfaces del host con su
+estado y sus direcciones unicast, leídas en un mismo momento (no hacen
+falta privilegios):
+
+| | Linux | macOS | Windows |
+| - | ----- | ----- | ------- |
+| Interfaces, direcciones | dumps `RTM_GETLINK` / `RTM_GETADDR` por rtnetlink | `getifaddrs` | `GetAdaptersAddresses` |
+| Activa / operativa | `IFF_UP` / `IFF_RUNNING` | `IFF_UP` / `IFF_RUNNING` | `OperStatus` activo (ambas) |
+| Punto a punto | `IFF_POINTOPOINT` | `IFF_POINTOPOINT` | tipos de interfaz PPP y túnel |
+| Inalámbrica | `phy80211` o `wireless` en sysfs | medio IEEE 802.11 (`SIOCGIFMEDIA`) | `IF_TYPE_IEEE80211` |
+| IPv6 temporal, obsoleta, tentativa, duplicada | `IFA_FLAGS` | `SIOCGIFAFLAG_IN6` | orígenes, estado DAD, vida preferida |
+
+Cada `NetworkInterface` da su `Interface` (para pasarla a las demás
+primitivas), MTU, `is_up`, `is_running`, `is_loopback`,
+`is_point_to_point`, `is_wireless` e `is_istmo_tunnel` (un túnel que creó
+un `Tun` vivo de este proceso), y sus `InterfaceAddress`: la dirección con
+su longitud de prefijo en el enlace, un `AddressScope` (`Loopback`,
+`LinkLocal`, `Private` para RFC 1918, el espacio compartido `100.64/10` y
+las ULA de IPv6, `Global`) y si es temporal, obsoleta, tentativa o
+duplicada.
+
+Un host con varias redes informa más que la única dirección de origen que
+la tabla de rutas elige hacia un servidor: `endpoint_candidates` devuelve
+las direcciones por las que los pares podrían alcanzarlo directamente, la
+mejor primero:
+
+```rust
+use istmo_vpn::desktop::{CandidateFilter, NetworkInterfaces};
+
+let interfaces = NetworkInterfaces::snapshot()?;
+let endpoints: Vec<_> = interfaces
+    .endpoint_candidates(CandidateFilter::default())
+    .iter()
+    .map(|candidate| candidate.socket_addr(port))
+    .collect();
+```
+
+Se queda con interfaces activas y operativas, que no sean loopback ni
+túneles propios de este proceso; con direcciones globales y privadas
+(link-local solo con `.link_local(true)`, con la interfaz como scope id de
+IPv6); nunca con direcciones tentativas, duplicadas u obsoletas. Las
+direcciones IPv6 temporales se mantienen salvo con `.temporary(false)`;
+`.ipv4(false)` / `.ipv6(false)` eligen familia. Orden: globales, luego
+privadas, luego link-local; dentro de cada grupo, las estables antes que
+las temporales.
+
+Un snapshot no sigue los cambios: tome uno nuevo cuando se resuelva
+`NetworkMonitor::changed`.
+
 ## Seguir los cambios de red
 
 `NetworkMonitor::changed` se resuelve cuando cambian enlaces, direcciones o
@@ -318,6 +370,7 @@ el backend. En ambos casos se llama a la reaplicación idempotente:
 | - | --------- | -------- |
 | rutas | `LinkSetup::refresh_bypass` | si se movió una ruta de bypass |
 | DNS | `SystemDns::enforce` | `Enforcement::Intact`, `Restored` (otro lo había cambiado) o `Reasserted` (resolved no se puede consultar y se reenvió) |
+| endpoints | `NetworkInterfaces::snapshot` | las interfaces y direcciones actuales |
 
 ```rust
 let mut watcher = dns.watch()?;
@@ -399,11 +452,17 @@ Notas por backend:
   completo (`/0` como mitades `/1`) sobre un underlay de veth con rutas de
   bypass que siguen al gateway por defecto a otro enlace, su limpieza y su
   recuperación tras una caída; el monitor de red informando un cambio de
-  ruta; el watcher de resolv.conf informando la reescritura del destino de
+  ruta; el snapshot de interfaces (loopback, un veth con direcciones IPv4
+  e IPv6, una dirección IPv6 temporal creada por el kernel, una obsoleta
+  y una tentativa, MTU, una interfaz caída, el TUN propio de istmo) y los
+  candidatos a endpoint que produce; el watcher de resolv.conf informando la reescritura del destino de
   un symlink e ignorando archivos ajenos. resolved y NetworkManager se
   consultan en vivo, solo lectura (`cargo test … -- --ignored`).
 - macOS y Windows: las partes puras (mensajes de ioctl y de rutas, el
-  parser de respuestas `RTM_GET`, archivos de resolver, valores NRPT)
+  parser de respuestas `RTM_GET`, archivos de resolver, valores NRPT, las
+  direcciones y máscaras de `getifaddrs`, las peticiones de flags de
+  direcciones IPv6 y de medio, los tipos de adaptador y estados de
+  dirección)
   tienen tests unitarios en cualquier host; los backends pasan clippy para
   `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`
   y `x86_64-pc-windows-gnu` (`just clippy-cross`). Su comportamiento en

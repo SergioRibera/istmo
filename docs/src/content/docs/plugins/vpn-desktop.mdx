@@ -1,6 +1,6 @@
 ---
 title: VPN on desktop
-description: The tunnel device, interface addresses and routes (with exit-node bypass routes), system DNS routing and network change notifications a mesh or exit-node VPN client service needs on Linux, macOS and Windows, with backends picked by target and detected at run time.
+description: The tunnel device, interface addresses and routes (with exit-node bypass routes), system DNS routing, the host's interfaces and endpoint candidates, and network change notifications a mesh or exit-node VPN client service needs on Linux, macOS and Windows, with backends picked by target and detected at run time.
 sidebar:
   order: 16
 ---
@@ -16,6 +16,7 @@ Linux, macOS and Windows:
 | `LinkSetup` (addresses, routes) | rtnetlink | `SIOCAIFADDR` / `SIOCAIFADDR_IN6`, routing socket | IP Helper |
 | `SystemDns` (split DNS, default resolver) | systemd-resolved, NetworkManager, openresolv, Debian resolvconf, `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT rules, adapter name servers |
 | `Gateway`, `LinkSetup::set_bypass` (exit nodes) | rtnetlink route dump | `RTM_GET` | `GetIpForwardTable2` |
+| `NetworkInterfaces` (interfaces, addresses, endpoint candidates) | rtnetlink link and address dumps | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
 | `NetworkMonitor` (links, addresses, routes changed) | rtnetlink multicast | `PF_ROUTE` socket | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
 | `DnsWatcher` (resolver configuration changed) | inotify on `/etc/resolv.conf` | `SystemConfiguration` notifications | registry notifications |
 
@@ -296,6 +297,54 @@ on every OS, so the link journal matters most for interfaces that outlive
 the process; the DNS journal matters always: a rewritten
 `/etc/resolv.conf`, resolver files and NRPT rules persist.
 
+## Interfaces and endpoint candidates
+
+`NetworkInterfaces::snapshot()` lists every interface of the host with its
+state and unicast addresses, read at one moment (no privileges needed):
+
+| | Linux | macOS | Windows |
+| - | ----- | ----- | ------- |
+| Interfaces, addresses | rtnetlink `RTM_GETLINK` / `RTM_GETADDR` dumps | `getifaddrs` | `GetAdaptersAddresses` |
+| Up / running | `IFF_UP` / `IFF_RUNNING` | `IFF_UP` / `IFF_RUNNING` | `OperStatus` up (both) |
+| Point-to-point | `IFF_POINTOPOINT` | `IFF_POINTOPOINT` | PPP and tunnel interface types |
+| Wireless | sysfs `phy80211` or `wireless` | IEEE 802.11 media (`SIOCGIFMEDIA`) | `IF_TYPE_IEEE80211` |
+| IPv6 temporary, deprecated, tentative, duplicate | `IFA_FLAGS` | `SIOCGIFAFLAG_IN6` | origins, DAD state, preferred lifetime |
+
+Each `NetworkInterface` gives its `Interface` (to pass to the other
+primitives), MTU, `is_up`, `is_running`, `is_loopback`,
+`is_point_to_point`, `is_wireless` and `is_istmo_tunnel` (a tunnel a live
+`Tun` of this process created), and its `InterfaceAddress`es: the address
+with its on-link prefix length, an `AddressScope` (`Loopback`,
+`LinkLocal`, `Private` for RFC 1918, the `100.64/10` shared space and
+IPv6 ULA, `Global`) and whether it is temporary, deprecated, tentative or
+duplicate.
+
+A multi-homed host reports more than the one source address the routing
+table picks towards a server: `endpoint_candidates` returns the addresses
+peers could reach it on directly, best first:
+
+```rust
+use istmo_vpn::desktop::{CandidateFilter, NetworkInterfaces};
+
+let interfaces = NetworkInterfaces::snapshot()?;
+let endpoints: Vec<_> = interfaces
+    .endpoint_candidates(CandidateFilter::default())
+    .iter()
+    .map(|candidate| candidate.socket_addr(port))
+    .collect();
+```
+
+It keeps interfaces that are up and running, not loopback and not this
+process's own tunnels; global and private addresses (link-local only with
+`.link_local(true)`, carrying the interface as IPv6 scope id); never
+tentative, duplicate or deprecated addresses. Temporary IPv6 addresses
+are kept unless `.temporary(false)`; `.ipv4(false)` / `.ipv6(false)` pick
+a family. Order: global, then private, then link-local, stable before
+temporary within each.
+
+A snapshot does not follow changes: take a new one when
+`NetworkMonitor::changed` resolves.
+
 ## Following network changes
 
 `NetworkMonitor::changed` resolves when links, addresses or routes change
@@ -308,6 +357,7 @@ someone else. In both cases call the idempotent re-apply:
 | - | -------- | ------- |
 | routes | `LinkSetup::refresh_bypass` | whether a bypass route moved |
 | DNS | `SystemDns::enforce` | `Enforcement::Intact`, `Restored` (something else had changed it) or `Reasserted` (resolved cannot be queried, the routing was sent again) |
+| endpoints | `NetworkInterfaces::snapshot` | the interfaces and addresses now |
 
 ```rust
 let mut watcher = dns.watch()?;
@@ -387,11 +437,16 @@ Notes per backend:
   (`--features tokio`) and the non-blocking calls on an empty queue; a full tunnel (`/0` as `/1` halves) over a veth underlay with
   bypass routes following the default gateway to another link, their
   cleanup and crash recovery; the network monitor reporting a route
-  change; the resolv.conf watcher reporting a rewrite of a symlink's
+  change; the interface snapshot (loopback, a veth with IPv4 and IPv6
+  addresses, a kernel-made temporary, a deprecated and a tentative IPv6
+  address, MTU, a down interface, istmo's own TUN) and the endpoint
+  candidates it yields; the resolv.conf watcher reporting a rewrite of a symlink's
   target and ignoring unrelated files. resolved and NetworkManager are
   probed live, read-only (`cargo test … -- --ignored`).
 - macOS and Windows: the pure parts (ioctl and routing messages, the
-  `RTM_GET` reply parser, resolver files, NRPT values) are unit-tested on
+  `RTM_GET` reply parser, resolver files, NRPT values, the `getifaddrs`
+  socket addresses and netmasks, the IPv6 address flag and media
+  requests, the adapter types and address states) are unit-tested on
   every host; the backends pass clippy for `aarch64-apple-darwin`,
   `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` and
   `x86_64-pc-windows-gnu` (`just clippy-cross`). Their run-time behaviour

@@ -346,8 +346,13 @@ Android or iOS):
   systemd-resolved, NetworkManager, openresolv, Debian resolvconf or
   `/etc/resolv.conf` on Linux, `/etc/resolver` and the dynamic store on
   macOS, NRPT on Windows; `enforce` re-applies what the system reverted.
+- `desktop::NetworkInterfaces`: every interface (up, running, loopback,
+  point-to-point, wireless, istmo's own TUNs, MTU) with its unicast
+  addresses (prefix length, scope, IPv6 temporary / deprecated /
+  tentative), and the endpoint candidates to offer peers on a
+  multi-homed host.
 - `desktop::NetworkMonitor` and `desktop::DnsWatcher`: when to call
-  `refresh_bypass` and `enforce`.
+  `refresh_bypass` and `enforce`, and to take a new interface snapshot.
 - `desktop::packet`: GSO splitting and GRO coalescing for offloading TUNs.
 
 Backends follow the target and are detected at run time. Guide:
