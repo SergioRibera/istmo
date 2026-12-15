@@ -30,8 +30,9 @@ use istmo_vpn::desktop::packet::gro::MAX_IOV;
 use istmo_vpn::desktop::packet::gso::{MAX_FRAME, segment};
 use istmo_vpn::desktop::packet::{Coalescer, GsoKind, IpHeader, VNET_HDR_LEN, VirtioNetHdr};
 use istmo_vpn::desktop::{
-    FrameFormat, Gateway, Interface, IpPrefix, Journal, LinkConfig, LinkSetup, NetworkMonitor,
-    QueueDiscipline, Recovered, Tun, TunConfig, TunQueue,
+    AddressScope, CandidateFilter, FrameFormat, Gateway, Interface, InterfaceAddress, IpPrefix,
+    Journal, LinkConfig, LinkSetup, NetworkInterfaces, NetworkMonitor, QueueDiscipline, Recovered,
+    Tun, TunConfig, TunQueue,
 };
 
 const ENV: &str = "ISTMO_VPN_IN_NETNS";
@@ -689,4 +690,194 @@ fn monitor_reports_route_changes() {
         Duration::from_millis(300),
     ));
     assert!(quiet.is_none(), "a second, unexpected change");
+}
+
+/// Loopback up; `phys0` (MTU 1400) with private and global IPv4, a stable
+/// IPv6 address the kernel derives temporary addresses from and a
+/// deprecated one; `down0`, down, with an address.
+fn multi_homed_host() {
+    ip("link set lo up");
+    ip("link add phys0 type veth peer name phys0p");
+    std::fs::write("/proc/sys/net/ipv6/conf/phys0/use_tempaddr", "2").unwrap();
+    ip("link set phys0 mtu 1400");
+    ip("link set phys0 up");
+    ip("link set phys0p up");
+    ip("addr add 10.0.2.2/24 dev phys0");
+    ip("addr add 198.51.100.9/25 dev phys0");
+    ip("-6 addr add 2001:db8:1::5/64 dev phys0 mngtmpaddr nodad");
+    ip("-6 addr add 2001:db8:1::99/64 dev phys0 nodad preferred_lft 0");
+    ip("link add down0 type veth peer name down0p");
+    ip("addr add 203.0.113.5/24 dev down0");
+}
+
+/// Snapshots until no address of `phys0` is in duplicate address
+/// detection (one probe, about a second).
+fn settled_snapshot() -> NetworkInterfaces {
+    for _ in 0..50 {
+        let interfaces = NetworkInterfaces::snapshot().unwrap();
+        let busy = interfaces
+            .by_name("phys0")
+            .unwrap()
+            .addresses()
+            .iter()
+            .any(InterfaceAddress::is_tentative);
+        if !busy {
+            return interfaces;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("duplicate address detection did not finish");
+}
+
+/// The address `ip` of `interface` in `interfaces`.
+fn address_of<'a>(
+    interfaces: &'a NetworkInterfaces,
+    interface: &str,
+    ip: &str,
+) -> &'a InterfaceAddress {
+    interfaces
+        .by_name(interface)
+        .unwrap()
+        .addresses()
+        .iter()
+        .find(|address| address.ip().to_string() == ip)
+        .unwrap()
+}
+
+/// The endpoint candidates of the settled `multi_homed_host`: global
+/// first (stable before temporary), then private; never the loopback,
+/// deprecated, down or own tunnel addresses.
+fn check_candidates(settled: &NetworkInterfaces) {
+    let temporary: Vec<String> = settled
+        .by_name("phys0")
+        .unwrap()
+        .addresses()
+        .iter()
+        .filter(|address| address.is_temporary())
+        .map(|address| address.ip().to_string())
+        .collect();
+    assert!(
+        !temporary.is_empty(),
+        "the kernel made no temporary address"
+    );
+
+    let sorted = |mut ips: Vec<String>| {
+        ips.sort();
+        ips
+    };
+    let all = candidate_ips(settled, CandidateFilter::default());
+    let stable_global = sorted(vec![
+        "198.51.100.9".to_owned(),
+        "2001:db8:1::5".to_owned(),
+        "2001:db8:1::77".to_owned(),
+    ]);
+    assert_eq!(sorted(all[..3].to_vec()), stable_global, "{all:?}");
+    assert_eq!(
+        sorted(all[3..all.len() - 1].to_vec()),
+        sorted(temporary),
+        "{all:?}"
+    );
+    assert_eq!(all.last().unwrap(), "10.0.2.2");
+
+    let stable = candidate_ips(settled, CandidateFilter::default().temporary(false));
+    assert_eq!(stable.len(), 4, "{stable:?}");
+    assert_eq!(stable.last().unwrap(), "10.0.2.2");
+    let linked =
+        settled.endpoint_candidates(CandidateFilter::default().ipv4(false).link_local(true));
+    let link_local = linked.last().unwrap();
+    assert!(link_local.address().is_link_local());
+    assert_eq!(
+        link_local.scope_id(),
+        settled.by_name("phys0").unwrap().index()
+    );
+}
+
+/// The candidate endpoint addresses of `interfaces` under `filter`.
+fn candidate_ips(interfaces: &NetworkInterfaces, filter: CandidateFilter) -> Vec<String> {
+    interfaces
+        .endpoint_candidates(filter)
+        .iter()
+        .map(|candidate| candidate.ip().to_string())
+        .collect()
+}
+
+#[test]
+fn interfaces_list_states_addresses_and_candidates() {
+    if !in_netns("interfaces_list_states_addresses_and_candidates") {
+        return;
+    }
+    multi_homed_host();
+
+    let tun = Tun::create(&TunConfig::default().name("own%d")).unwrap();
+    let own = tun.interface().clone();
+    let link = async_io::block_on(LinkSetup::apply(
+        &own,
+        &LinkConfig::default().address("100.64.0.7/32".parse().unwrap()),
+        journal("interfaces"),
+    ))
+    .unwrap();
+
+    // Still in duplicate address detection: tentative.
+    ip("-6 addr add 2001:db8:1::77/64 dev phys0");
+    let interfaces = NetworkInterfaces::snapshot().unwrap();
+    let phys = interfaces.by_name("phys0").unwrap();
+    assert!(address_of(&interfaces, "phys0", "2001:db8:1::77").is_tentative());
+
+    let lo = interfaces.by_name("lo").unwrap();
+    assert!(lo.is_loopback() && lo.is_up());
+    assert!(
+        lo.addresses()
+            .iter()
+            .any(|address| address.scope() == AddressScope::Loopback)
+    );
+
+    assert!(phys.is_up() && phys.is_running());
+    assert!(!phys.is_loopback() && !phys.is_point_to_point() && !phys.is_wireless());
+    assert!(!phys.is_istmo_tunnel());
+    assert_eq!(phys.mtu(), 1400);
+    assert_eq!(phys.interface(), &Interface::by_name("phys0").unwrap());
+    let prefixes: Vec<String> = phys
+        .addresses()
+        .iter()
+        .map(|address| address.prefix().to_string())
+        .collect();
+    for expected in [
+        "10.0.2.2/24",
+        "198.51.100.9/25",
+        "2001:db8:1::5/64",
+        "2001:db8:1::99/64",
+    ] {
+        assert!(
+            prefixes.iter().any(|p| p == expected),
+            "{expected} in {prefixes:?}"
+        );
+    }
+    let deprecated = address_of(&interfaces, "phys0", "2001:db8:1::99");
+    assert!(deprecated.is_deprecated() && !deprecated.is_temporary());
+    assert!(
+        phys.addresses()
+            .iter()
+            .any(|address| address.is_link_local() && address.prefix().prefix_len() == 64)
+    );
+
+    let down = interfaces.by_name("down0").unwrap();
+    assert!(!down.is_up() && !down.is_running());
+
+    let tunnel = interfaces.by_index(own.index()).unwrap();
+    assert!(tunnel.is_istmo_tunnel() && tunnel.is_point_to_point());
+    assert_eq!(tunnel.mtu(), tun.mtu());
+    assert_eq!(tunnel.addresses()[0].prefix().to_string(), "100.64.0.7/32");
+
+    check_candidates(&settled_snapshot());
+
+    // The tunnel is gone with its queues, and is no longer ours.
+    async_io::block_on(link.cleanup()).unwrap();
+    let index = own.index();
+    drop(tun);
+    let after = NetworkInterfaces::snapshot().unwrap();
+    assert!(
+        after
+            .by_index(index)
+            .is_none_or(|interface| !interface.is_istmo_tunnel())
+    );
 }

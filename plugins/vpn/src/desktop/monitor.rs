@@ -12,7 +12,11 @@
 //! re-apply idempotently ([`LinkSetup::refresh_bypass`] returns whether a
 //! route moved), so a change they cause ends after one quiet round.
 //!
+//! The notification carries no detail: re-read what matters, such as a
+//! new [`NetworkInterfaces`] snapshot for the addresses to offer peers.
+//!
 //! [`LinkSetup::refresh_bypass`]: super::LinkSetup::refresh_bypass
+//! [`NetworkInterfaces`]: super::NetworkInterfaces
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -44,6 +48,10 @@ use windows as imp;
 ///         // The default gateway moved: the underlay sockets may want to
 ///         // rebind or re-probe.
 ///     }
+///     // Addresses may have come or gone: list them again.
+///     let interfaces = istmo_vpn::desktop::NetworkInterfaces::snapshot()?;
+///     let candidates = interfaces.endpoint_candidates(Default::default());
+///     # let _ = candidates;
 /// }
 /// # }
 /// ```

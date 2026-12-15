@@ -9,7 +9,7 @@
 //! crashed run left.
 
 #[cfg(any(target_os = "macos", test))]
-mod darwin_msg;
+pub(super) mod darwin_msg;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

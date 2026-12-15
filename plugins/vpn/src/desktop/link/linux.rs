@@ -2,7 +2,8 @@
 //! blocking rtnetlink socket (the kernel acknowledges each request
 //! inline). IPv6 addresses carry `IFA_F_NODAD`; routes go to the main
 //! table with the interface as output. The same socket replaces the root
-//! qdisc of the TUN devices istmo creates.
+//! qdisc of the TUN devices istmo creates and dumps the host's links and
+//! addresses.
 
 use std::io;
 use std::net::IpAddr;
@@ -12,6 +13,7 @@ use netlink_packet_core::{
     NetlinkPayload,
 };
 use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
+use netlink_packet_route::link::LinkMessage;
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
@@ -113,6 +115,30 @@ impl Backend {
             .into_iter()
             .filter_map(|reply| match reply {
                 RouteNetlinkMessage::NewRoute(route) => default_route(&route),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Every link of the namespace (`RTM_GETLINK` dump).
+    pub(crate) fn links(&mut self) -> io::Result<Vec<LinkMessage>> {
+        let replies = self.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))?;
+        Ok(replies
+            .into_iter()
+            .filter_map(|reply| match reply {
+                RouteNetlinkMessage::NewLink(link) => Some(link),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Every address of both families (`RTM_GETADDR` dump).
+    pub(crate) fn addresses(&mut self) -> io::Result<Vec<AddressMessage>> {
+        let replies = self.dump(RouteNetlinkMessage::GetAddress(AddressMessage::default()))?;
+        Ok(replies
+            .into_iter()
+            .filter_map(|reply| match reply {
+                RouteNetlinkMessage::NewAddress(address) => Some(address),
                 _ => None,
             })
             .collect())

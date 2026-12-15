@@ -28,7 +28,7 @@ use std::io::{self, IoSlice};
 use std::num::NonZeroUsize;
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 #[cfg(target_os = "linux")]
 use linux as imp;
@@ -303,17 +303,19 @@ impl Tun {
         );
         let format = created.format;
         let offloads = created.offloads;
+        let queues: Vec<TunQueue> = created
+            .queues
+            .into_iter()
+            .map(|inner| TunQueue::new(inner, format, offloads))
+            .collect();
+        OwnTunnels::track(created.interface.index(), &queues);
         Ok(Self {
             interface: created.interface,
             mtu: config.mtu_value(),
             offloads,
             format,
             qdisc_replaced: created.qdisc_replaced,
-            queues: created
-                .queues
-                .into_iter()
-                .map(|inner| TunQueue::new(inner, format, offloads))
-                .collect(),
+            queues,
         })
     }
 
@@ -362,6 +364,37 @@ impl Tun {
     #[must_use]
     pub fn into_parts(self) -> (Interface, Vec<TunQueue>) {
         (self.interface, self.queues)
+    }
+}
+
+/// The interfaces this process's [`Tun`]s created, by index, each with
+/// its queues held weakly: the interface lives exactly as long as one of
+/// its queues does (closing the last one removes the interface or the
+/// Wintun adapter), so an entry whose queues are all gone is stale even
+/// when the OS has given its index to another interface since.
+pub(crate) struct OwnTunnels;
+
+static OWN_TUNNELS: Mutex<Vec<(u32, Weak<imp::Queue>)>> = Mutex::new(Vec::new());
+
+impl OwnTunnels {
+    fn track(index: u32, queues: &[TunQueue]) {
+        let mut own = OWN_TUNNELS.lock().unwrap_or_else(PoisonError::into_inner);
+        own.retain(|(_, queue)| queue.strong_count() > 0);
+        own.extend(
+            queues
+                .iter()
+                .map(|queue| (index, Arc::downgrade(&queue.reader.inner))),
+        );
+    }
+
+    /// Whether interface `index` is a tunnel a live [`Tun`] of this
+    /// process created.
+    pub(crate) fn contains(index: u32) -> bool {
+        OWN_TUNNELS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(own, queue)| *own == index && queue.strong_count() > 0)
     }
 }
 

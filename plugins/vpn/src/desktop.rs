@@ -2,7 +2,8 @@
 //! and Windows.
 //!
 //! The tunnel device, the interface's addresses and routes (with bypass
-//! routes for exit nodes), routing DNS names to a resolver, and watching
+//! routes for exit nodes), routing DNS names to a resolver, the host's
+//! interfaces and addresses (the endpoints to offer peers), and watching
 //! the network for changes that call for re-applying them.
 //!
 //! Built on those three targets whatever the cargo features (never on
@@ -16,6 +17,8 @@
 //! | [`LinkSetup`] | rtnetlink | `ioctl` (`SIOCAIFADDR`, `SIOCAIFADDR_IN6`), routing socket | IP Helper |
 //! | [`Forwarding`] | sysctls, nftables or iptables (NAT and guards) | sysctls, `pf` anchor | interface forwarding, Windows NAT |
 //! | [`SystemDns`] | systemd-resolved, `NetworkManager`, resolvconf (openresolv / Debian), static `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT, interface name servers |
+//! | [`NetworkInterfaces`] | rtnetlink `RTM_GETLINK` / `RTM_GETADDR` dumps | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
+//! | [`NetworkMonitor`] | rtnetlink multicast | `PF_ROUTE` socket | IP Helper change notifications |
 //!
 //! The I/O is executor-agnostic: tunnel queues wait on `async-io`'s
 //! reactor by default (any executor, tokio included, can poll them), and
@@ -79,6 +82,7 @@
 
 mod dns;
 mod forward;
+mod interfaces;
 mod journal;
 mod link;
 mod monitor;
@@ -93,6 +97,10 @@ pub use dns::{
     DnsBackend, DnsError, DnsRouting, DnsWatcher, Enforcement, SplitFallback, SystemDns,
 };
 pub use forward::{Forwarding, ForwardingBackend, ForwardingConfig, ForwardingError};
+pub use interfaces::{
+    AddressScope, CandidateFilter, EndpointCandidate, InterfaceAddress, InterfacesError,
+    NetworkInterface, NetworkInterfaces,
+};
 pub use journal::Journal;
 pub use link::{BypassRoute, Gateway, LinkConfig, LinkError, LinkSetup, Recovered};
 pub use monitor::NetworkMonitor;
