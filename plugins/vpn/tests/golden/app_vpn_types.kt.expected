@@ -226,7 +226,8 @@ data class UnderlayPath(
     val available: Boolean,
     val kind: UnderlayKind,
     val expensive: Boolean,
-    val `interface`: String?
+    val `interface`: String?,
+    val dnsServers: List<IpAddress>
 )
 
 sealed class TunnelError {

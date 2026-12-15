@@ -679,6 +679,14 @@ pub struct UnderlayPath {
     /// [`Tunnel::bind_to_underlay`](crate::Tunnel::bind_to_underlay) binds
     /// to this network.
     pub interface: Option<String>,
+    /// The underlying (non-VPN) network's resolvers, which a stub resolver
+    /// inside the tunnel forwards names to. Android fills it from
+    /// `ConnectivityManager.getLinkProperties(network).dnsServers` of the
+    /// network reported here. iOS sends it empty: `NWPath` exposes no
+    /// resolvers, so apps there route only their own domains to the tunnel
+    /// with split DNS (`DnsConfig::match_domains`) and leave the rest to
+    /// the system.
+    pub dns_servers: Vec<IpAddress>,
 }
 
 /// Failures of the [`Tunnel`](crate::Tunnel) contract and of

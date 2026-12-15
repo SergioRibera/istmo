@@ -363,12 +363,14 @@ extension Vpn {
         public let kind: UnderlayKind
         public let expensive: Bool
         public let interface: String?
+        public let dnsServers: [IpAddress]
 
-        public init(available: Bool, kind: UnderlayKind, expensive: Bool, interface: String?) {
+        public init(available: Bool, kind: UnderlayKind, expensive: Bool, interface: String?, dnsServers: [IpAddress]) {
             self.available = available
             self.kind = kind
             self.expensive = expensive
             self.interface = interface
+            self.dnsServers = dnsServers
         }
     }
 

@@ -4,6 +4,14 @@
 
 ### Added
 
+- `istmo-vpn` `UnderlayPath::dns_servers`: the underlying (non-VPN)
+  network's resolvers, which a stub resolver inside the tunnel forwards
+  names to. Android fills it from `LinkProperties.dnsServers` of the
+  network it reports (and now reports a path only when it changed); iOS
+  sends it empty, as `NWPath` exposes no resolvers, so apps there route
+  their own domains to the tunnel with split DNS (`match_domains`). The
+  field is appended to the message, so native code and Rust must come from
+  the same istmo version.
 - `istmo-vpn` `TunDevice` moves packets itself: `try_recv` / `try_send`
   read and write bare IP packets whatever the `Framing` (the 4-byte family
   prefix of an iOS `utun` is stripped on reads and derived from the

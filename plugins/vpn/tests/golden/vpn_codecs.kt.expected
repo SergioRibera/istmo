@@ -675,7 +675,9 @@ class VpnCodecsImpl : VpnCodecs {
         val expensive = d_expensive.value
         val d_interface = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_interface.consumed
         val `interface` = d_interface.value
-        return Bincode.Decoded(UnderlayPath(available = available, kind = kind, expensive = expensive, `interface` = `interface`), cursor)
+        val d_dnsServers = Bincode.readVec(bytes, cursor) { b1, c1 -> readIpAddress(b1, c1) }; cursor = d_dnsServers.consumed
+        val dnsServers = d_dnsServers.value
+        return Bincode.Decoded(UnderlayPath(available = available, kind = kind, expensive = expensive, `interface` = `interface`, dnsServers = dnsServers), cursor)
     }
 
     override fun writeUnderlayPath(out: ByteArrayOutputStream, value: UnderlayPath) {
@@ -683,6 +685,7 @@ class VpnCodecsImpl : VpnCodecs {
         writeUnderlayKind(out, value.kind)
         Bincode.writeBool(out, value.expensive)
         Bincode.writeOption(out, value.`interface`) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeVec(out, value.dnsServers) { s1, v1 -> writeIpAddress(s1, v1) }
     }
 
     override fun readTunnelError(bytes: ByteArray, offset: Int): Bincode.Decoded<TunnelError> {

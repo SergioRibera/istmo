@@ -399,6 +399,7 @@ The physical network under the tunnel.
 | `kind` | `kind` | `UnderlayKind` | — |
 | `expensive` | `expensive` | `bool` | Metered (Android) / expensive (iOS). |
 | `interface` | `interface` | `Option<String>` | Interface name (`wlan0`, `en0`), when the platform reports one. [`Tunnel::bind_to_underlay`](crate::Tunnel::bind_to_underlay) binds to this network. |
+| `dns_servers` | `dnsServers` | `Vec<IpAddress>` | The underlying (non-VPN) network's resolvers, which a stub resolver inside the tunnel forwards names to. Android fills it from `ConnectivityManager.getLinkProperties(network).dnsServers` of the network reported here. iOS sends it empty: `NWPath` exposes no resolvers, so apps there route only their own domains to the tunnel with split DNS (`DnsConfig::match_domains`) and leave the rest to the system. |
 
 ### `TunnelError`
 
@@ -554,7 +555,7 @@ The DNS proxy configuration the app installs
 | ----- | ---- | ---- | ----------- |
 | `name` | `name` | `String` | Name shown in Settings (`localizedDescription`). |
 | `provider_bundle_id` | `providerBundleId` | `Option<String>` | Bundle id of the DNS proxy extension. `None` uses `<app bundle id>.dns-proxy`. |
-| `options` | `options` | `Vec<u8>` | Bytes handed to [`FlowHandler::start`](crate::flow_proxy::FlowHandler::start) (`providerConfiguration`). |
+| `options` | `options` | `Vec<u8>` | Bytes handed to `FlowHandler::start` (`providerConfiguration`). |
 
 ### `AppProxyInfo`
 

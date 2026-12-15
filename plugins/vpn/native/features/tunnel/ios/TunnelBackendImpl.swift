@@ -269,7 +269,10 @@ enum IstmoTunnelSettings {
             available: path.status == .satisfied,
             kind: kind,
             expensive: path.isExpensive,
-            interface: path.availableInterfaces.first?.name
+            interface: path.availableInterfaces.first?.name,
+            // NWPath exposes no resolvers; apps route their own domains to
+            // the tunnel with split DNS (`matchDomains`) instead.
+            dnsServers: []
         )
     }
 

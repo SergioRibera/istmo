@@ -173,6 +173,7 @@ same at run time, for the OS version the app runs on.
 | `protect_socket` | `VpnService.protect` | no-op (provider sockets bypass the tunnel) |
 | `bind_socket_to_underlay` | 6+ `Network.bindSocket` | `IP_BOUND_IF` / `IPV6_BOUND_IF` |
 | `underlay` stream (with interface name) | non-VPN networks | `NWPathMonitor` without `.other` |
+| `UnderlayPath::dns_servers` (the underlay's resolvers, for a stub inside the tunnel) | `LinkProperties.dnsServers` of the reported network | always empty (`NWPath` exposes no resolvers): use split DNS `match_domains` |
 | `provider_configuration` | saved by `prepare` in app storage | `providerConfiguration` |
 | `always_on` (always-on, lockdown) | 10+ | unsupported |
 | `set_reasserting` | no-op | `reasserting` |

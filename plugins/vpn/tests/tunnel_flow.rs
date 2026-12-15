@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use istmo_core::{IstmoError, Runtime};
 use istmo_vpn::{
-    AlwaysOn, DnsConfig, Established, Framing, IpNet, LifecycleEvent, OpenError, PacketPath,
-    StartTrigger, StopReason, TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient, TunnelConfig,
-    TunnelError, TunnelHandler, TunnelHandlerHost, TunnelHost, UnderlayKind, UnderlayPath,
+    AlwaysOn, DnsConfig, Established, Framing, IpAddress, IpNet, LifecycleEvent, OpenError,
+    PacketPath, StartTrigger, StopReason, TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient,
+    TunnelConfig, TunnelError, TunnelHandler, TunnelHandlerHost, TunnelHost, UnderlayKind,
+    UnderlayPath,
 };
 
 /// What the scripted native side saw.
@@ -90,6 +91,7 @@ impl Tunnel for ScriptedTunnel {
             kind: UnderlayKind::Wifi,
             expensive: false,
             interface: Some("wlan0".into()),
+            dns_servers: vec![std::net::IpAddr::from([192, 168, 1, 1]).into()],
         })
         .unwrap();
         rx
@@ -315,6 +317,8 @@ fn underlay_stream_reaches_rust() {
     };
     assert!(first.available);
     assert_eq!(first.kind, UnderlayKind::Wifi);
+    let servers: Vec<_> = first.dns_servers.iter().map(IpAddress::ip).collect();
+    assert_eq!(servers, [Some(std::net::IpAddr::from([192, 168, 1, 1]))]);
 }
 
 #[test]

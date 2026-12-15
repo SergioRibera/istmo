@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import java.net.InetAddress
 
 /**
  * The physical networks under the tunnel. Once the VPN runs, the app's
@@ -23,8 +24,22 @@ internal class UnderlayWatcher(
     /** Guarded by [networks]. */
     private val networks = LinkedHashMap<Network, NetworkCapabilities>()
 
-    /** Interface names; guarded by [networks]. */
-    private val interfaces = HashMap<Network, String>()
+    /** Interface names and resolvers; guarded by [networks]. */
+    private val links = HashMap<Network, Link>()
+
+    /** The last report; guarded by [networks]. */
+    private var reported: Report? = null
+
+    /** What [publish] reports from a network's link properties. */
+    private data class Link(val name: String?, val dnsServers: List<InetAddress>)
+
+    /** What [publish] reported, compared by value. */
+    private data class Report(
+        val network: Network?,
+        val kind: UnderlayKind,
+        val expensive: Boolean,
+        val link: Link?,
+    )
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -33,18 +48,15 @@ internal class UnderlayWatcher(
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            val name = linkProperties.interfaceName
-            val changed = synchronized(networks) {
-                val previous = if (name == null) interfaces.remove(network) else interfaces.put(network, name)
-                previous != name
-            }
+            val link = Link(linkProperties.interfaceName, linkProperties.dnsServers)
+            val changed = synchronized(networks) { links.put(network, link) != link }
             if (changed) publish()
         }
 
         override fun onLost(network: Network) {
             synchronized(networks) {
                 networks.remove(network)
-                interfaces.remove(network)
+                links.remove(network)
             }
             publish()
         }
@@ -67,26 +79,36 @@ internal class UnderlayWatcher(
         }
     }
 
+    /**
+     * Reports the best network when what is reported changed. `UnderlayPath`
+     * compares its addresses' octets by reference, so the state flow it goes
+     * to cannot drop repeats itself.
+     */
     private fun publish() {
-        val (best, name) = synchronized(networks) {
-            val entry = networks.entries.maxByOrNull { score(it.value) }
-            entry to entry?.let { interfaces[it.key] }
+        val report = synchronized(networks) {
+            val best = networks.entries.maxByOrNull { score(it.value) }
+            val next = if (best == null) {
+                Report(network = null, kind = UnderlayKind.Other, expensive = false, link = null)
+            } else {
+                Report(
+                    network = best.key,
+                    kind = kind(best.value),
+                    expensive = !best.value.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                    link = links[best.key],
+                )
+            }
+            if (next == reported) return
+            reported = next
+            next
         }
-        if (best == null) {
-            onChange(
-                null,
-                UnderlayPath(available = false, kind = UnderlayKind.Other, expensive = false, `interface` = null),
-            )
-            return
-        }
-        val caps = best.value
         onChange(
-            best.key,
+            report.network,
             UnderlayPath(
-                available = true,
-                kind = kind(caps),
-                expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-                `interface` = name,
+                available = report.network != null,
+                kind = report.kind,
+                expensive = report.expensive,
+                `interface` = report.link?.name,
+                dnsServers = report.link?.dnsServers.orEmpty().map { IpAddress(octets = it.address) },
             ),
         )
     }

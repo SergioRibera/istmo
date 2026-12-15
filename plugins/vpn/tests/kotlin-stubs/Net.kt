@@ -55,6 +55,7 @@ class LinkProperties {
     val interfaceName: String? get() = null
     val isPrivateDnsActive: Boolean get() = false
     val privateDnsServerName: String? get() = null
+    val dnsServers: List<java.net.InetAddress> get() = emptyList()
 }
 
 class NetworkCapabilities {

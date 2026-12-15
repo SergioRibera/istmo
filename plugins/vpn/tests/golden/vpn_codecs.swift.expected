@@ -526,7 +526,8 @@ public final class VpnCodecsImpl: VpnCodecs {
         let kind = try self.readUnderlayKind(&c)
         let expensive = try Bincode.readBool(&c)
         let interface = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
-        return Vpn.UnderlayPath(available: available, kind: kind, expensive: expensive, interface: interface)
+        let dnsServers = try Bincode.readVec(&c) { c1 in try self.readIpAddress(&c1) }
+        return Vpn.UnderlayPath(available: available, kind: kind, expensive: expensive, interface: interface, dnsServers: dnsServers)
     }
 
     public func writeUnderlayPath(_ out: inout Data, _ value: Vpn.UnderlayPath) {
@@ -534,6 +535,7 @@ public final class VpnCodecsImpl: VpnCodecs {
         self.writeUnderlayKind(&out, value.kind)
         Bincode.writeBool(&out, value.expensive)
         Bincode.writeOption(&out, value.interface) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeVec(&out, value.dnsServers) { o1, v1 in self.writeIpAddress(&o1, v1) }
     }
 
     public func readTunnelError(_ c: inout Bincode.Cursor) throws -> Vpn.TunnelError {
