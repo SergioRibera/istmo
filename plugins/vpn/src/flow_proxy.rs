@@ -9,7 +9,16 @@
 //! |---|---|---|---|
 //! | [`FlowProxy`] (`istmo.vpn.flow_proxy`) | `FlowProxyClient` | app | `NEAppProxyProviderManager` (read only), `NEDNSProxyManager` |
 //! | [`ProxyProvider`] (`istmo.vpn.flow_proxy.provider`) | `ProxyProviderClient` | extension | `cancelProxyWithError` |
-//! | [`ProxyHandler`] (`istmo.vpn.flow_proxy.handler`) | [`FlowBridge`] over your [`FlowHandler`] | extension | called by `IstmoAppProxyProvider` / `IstmoDNSProxyProvider` |
+// The flow bridge exists on unix targets only: linked there, plain text
+// elsewhere.
+#![cfg_attr(
+    unix,
+    doc = "| [`ProxyHandler`] (`istmo.vpn.flow_proxy.handler`) | [`FlowBridge`] over your [`FlowHandler`] | extension | called by `IstmoAppProxyProvider` / `IstmoDNSProxyProvider` |"
+)]
+#![cfg_attr(
+    not(unix),
+    doc = "| [`ProxyHandler`] (`istmo.vpn.flow_proxy.handler`) | `FlowBridge` over your `FlowHandler` | extension | called by `IstmoAppProxyProvider` / `IstmoDNSProxyProvider` |"
+)]
 //!
 //! # Deployment limits (Apple TN3134)
 //!
@@ -84,7 +93,7 @@ pub trait FlowProxy {
 #[plugin(name = "istmo.vpn.flow_proxy.provider", crate = "::istmo_core")]
 pub trait ProxyProvider {
     /// Stop the provider from inside (`cancelProxyWithError`). The handler
-    /// still gets [`FlowHandler::stop`].
+    /// still gets `FlowHandler::stop`.
     async fn stop(&self, error: Option<String>) -> Result<(), ProxyError>;
 
     /// The system's resolvers, for a DNS proxy forwarding upstream
@@ -95,7 +104,7 @@ pub trait ProxyProvider {
     async fn system_dns(&self) -> Result<Vec<SystemDns>, ProxyError>;
 }
 
-/// The provider's owner, implemented in Rust (through [`FlowBridge`]) and
+/// The provider's owner, implemented in Rust (through `FlowBridge`) and
 /// called by the native provider in the extension process.
 ///
 /// The native side encodes these calls by hand (no generated client), so

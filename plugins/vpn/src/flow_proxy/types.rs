@@ -96,7 +96,7 @@ pub struct DnsProxyProfile {
     /// Bundle id of the DNS proxy extension. `None` uses
     /// `<app bundle id>.dns-proxy`.
     pub provider_bundle_id: Option<String>,
-    /// Bytes handed to [`FlowHandler::start`](crate::flow_proxy::FlowHandler::start)
+    /// Bytes handed to `FlowHandler::start`
     /// (`providerConfiguration`).
     pub options: Vec<u8>,
 }
