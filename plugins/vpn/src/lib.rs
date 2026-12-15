@@ -12,7 +12,6 @@
 //! | `dns-settings` | `dns_settings` | `NEDNSSettingsManager`, `dns-settings` | — (reads Private DNS state) |
 //! | `app-proxy` | `flow_proxy` | `NEAppProxyProvider` extension, `app-proxy-provider` | — |
 //! | `dns-proxy` | `flow_proxy` | `NEDNSProxyProvider` extension, `dns-proxy` | — |
-//! | `desktop` | `desktop` | — (Linux, macOS, Windows: TUN / `utun` / Wintun, addresses and routes, system DNS) | — |
 //!
 //! ```toml
 //! # Only system-wide encrypted DNS: no VpnService, no packet tunnel.
@@ -21,6 +20,10 @@
 //!
 //! [`OnDemand`] rules and [`StopReason`] are shared by the features that
 //! use them.
+//!
+//! On Linux, macOS and Windows the `desktop` module (no feature: always
+//! built on those targets, never on mobile) provides the tunnel device,
+//! addresses and routes, and system DNS routing of a VPN client service.
 //!
 //! # Packet tunnel (`tunnel`)
 //!
@@ -114,10 +117,7 @@ mod handler;
 #[cfg(feature = "tunnel")]
 mod tunnel;
 
-#[cfg(all(
-    feature = "desktop",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod desktop;
 #[cfg(feature = "dns-settings")]
 pub mod dns_settings;

@@ -1,7 +1,7 @@
 [package]
 name = "istmo-vpn"
 version = "0.1.1-alpha.11"
-description = "VPN and network extension points for the istmo framework: packet tunnel (VpnService / NEPacketTunnelProvider), OS-run IKEv2 VPNs, relays, system DNS settings, flow proxies and the desktop tunnel device, routes and system DNS, one cargo feature each."
+description = "VPN and network extension points for the istmo framework: packet tunnel (VpnService / NEPacketTunnelProvider), OS-run IKEv2 VPNs, relays, system DNS settings, flow proxies (one cargo feature each), and on Linux, macOS and Windows the tunnel device, routes and system DNS."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -34,21 +34,6 @@ dns-proxy = ["flow-proxy"]
 # The flow proxy contracts and flow bridge both proxy kinds share; enabled
 # by `app-proxy` / `dns-proxy`, not meant to be enabled alone.
 flow-proxy = []
-# Desktop (Linux, macOS, Windows) tunnel device, link configuration and
-# system DNS routing, Rust only. The platform backends are chosen by target
-# and detected at run time; nothing else to enable.
-desktop = [
-    "dep:async-io",
-    "dep:tracing",
-    "dep:netlink-packet-core",
-    "dep:netlink-packet-route",
-    "dep:netlink-sys",
-    "dep:zbus",
-    "dep:system-configuration",
-    "dep:core-foundation",
-    "dep:windows-sys",
-    "dep:flume",
-]
 
 [dependencies]
 istmo-core = { workspace = true }
@@ -59,33 +44,35 @@ istmo-macros = { workspace = true }
 [target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "linux"))'.dependencies]
 libc = "0.2"
 
-# `desktop`: tunnel queues on async-io's reactor, so any executor (tokio
+# Desktop (Linux, macOS, Windows) tunnel device, link configuration and
+# system DNS, always built on those targets and never on Android / iOS.
+# Tunnel queues run on async-io's reactor, so any executor (tokio
 # included) can await them; istmo never needs a tokio runtime.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-async-io = { version = "2.6", optional = true }
-tracing = { workspace = true, optional = true }
+async-io = "2.6"
+tracing = { workspace = true }
 
-# `desktop` on Linux: blocking rtnetlink requests (the kernel answers
+# Desktop on Linux: blocking rtnetlink requests (the kernel answers
 # inline), and D-Bus for systemd-resolved / NetworkManager on async-io
 # like every other istmo plugin.
 [target.'cfg(target_os = "linux")'.dependencies]
-netlink-packet-core = { version = "0.9", optional = true }
-netlink-packet-route = { version = "0.34", optional = true }
-netlink-sys = { version = "0.9", default-features = false, optional = true }
-zbus = { version = "5", default-features = false, features = ["async-io"], optional = true }
+netlink-packet-core = "0.9"
+netlink-packet-route = "0.34"
+netlink-sys = { version = "0.9", default-features = false }
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 
-# `desktop` on macOS: the dynamic store for the default resolver.
+# Desktop on macOS: the dynamic store for the default resolver.
 [target.'cfg(target_os = "macos")'.dependencies]
-system-configuration = { version = "0.8", optional = true }
-core-foundation = { version = "0.10", optional = true }
+system-configuration = "0.8"
+core-foundation = "0.10"
 
-# `desktop` on Windows: Wintun loaded at run time, IP Helper, the
+# Desktop on Windows: Wintun loaded at run time, IP Helper, the
 # registry (NRPT) and the service manager; the read waiter hands events to
 # async readers over flume.
 [target.'cfg(target_os = "windows")'.dependencies]
-tracing = { workspace = true, optional = true }
-flume = { workspace = true, optional = true }
-windows-sys = { version = "0.61", optional = true, features = [
+tracing = { workspace = true }
+flume = { workspace = true }
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -112,7 +99,6 @@ libc = "0.2"
 # The namespace tests bind before connecting (TCP simultaneous open).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 socket2 = "0.6"
-async-io = "2.6"
 
 [[test]]
 name = "tunnel_flow"
@@ -122,9 +108,6 @@ required-features = ["tunnel"]
 name = "flow_proxy_wire"
 required-features = ["flow-proxy"]
 
-[[test]]
-name = "desktop_netns"
-required-features = ["desktop"]
 
 [lints.rust]
 # Toolchains older than clippy 1.100 do not know `unused_async_trait_impl`.
