@@ -1,11 +1,14 @@
-//! Desktop network primitives for a VPN client service (feature
-//! `desktop`; Linux, macOS and Windows): the tunnel device, the
-//! interface's addresses and routes, and routing DNS names to a resolver.
+//! Desktop network primitives for a VPN client service on Linux, macOS
+//! and Windows.
 //!
-//! Every platform backend is chosen by `target_os` at build time and, where
-//! a host can be set up in more than one way (who manages DNS on Linux),
-//! detected at run time with fallbacks. There is nothing to select with
-//! cargo features beyond `desktop` itself.
+//! The tunnel device, the interface's addresses and routes (with bypass
+//! routes for exit nodes), routing DNS names to a resolver, and watching
+//! the network for changes that call for re-applying them.
+//!
+//! Built on those three targets whatever the cargo features (never on
+//! Android or iOS). Every platform backend is chosen by `target_os` at
+//! build time and, where a host can be set up in more than one way (who
+//! manages DNS on Linux), detected at run time with fallbacks.
 //!
 //! | Primitive | Linux | macOS | Windows |
 //! | --------- | ----- | ----- | ------- |
@@ -57,13 +60,14 @@
 //! )
 //! .await?;
 //!
-//! let queue = &tun.queues()[0];
+//! let (_interface, queues) = tun.into_parts();
+//! let (mut reader, writer) = queues.into_iter().next().expect("one queue").split();
 //! let mut frame = vec![0u8; 65_535 + 10];
-//! let len = queue.recv(&mut frame).await?;
-//! # let _ = len;
+//! let len = reader.recv(&mut frame).await?;
+//! writer.send(&frame[..len]).await?;
 //!
 //! dns.revert().await?;
-//! link.cleanup().await;
+//! link.cleanup().await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -71,6 +75,7 @@
 mod dns;
 mod journal;
 mod link;
+mod monitor;
 pub mod packet;
 mod tun;
 
@@ -80,8 +85,11 @@ use std::str::FromStr;
 
 pub use dns::{DnsBackend, DnsError, DnsRouting, SplitFallback, SystemDns};
 pub use journal::Journal;
-pub use link::{LinkConfig, LinkError, LinkSetup, Recovered};
-pub use tun::{DEFAULT_MTU, FrameFormat, Offloads, Tun, TunConfig, TunError, TunQueue};
+pub use link::{BypassRoute, Gateway, LinkConfig, LinkError, LinkSetup, Recovered};
+pub use monitor::NetworkMonitor;
+pub use tun::{
+    DEFAULT_MTU, FrameFormat, Offloads, Tun, TunConfig, TunError, TunQueue, TunReader, TunWriter,
+};
 
 /// A network interface as the OS names and numbers it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -100,6 +108,15 @@ impl Interface {
     /// [`std::io::ErrorKind::NotFound`] when no interface has that name.
     pub fn by_name(name: &str) -> std::io::Result<Self> {
         tun::lookup_interface(name)
+    }
+
+    /// Looks the interface up by index.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::ErrorKind::NotFound`] when no interface has that index.
+    pub fn by_index(index: u32) -> std::io::Result<Self> {
+        tun::interface_by_index(index)
     }
 
     /// Interface name (`tun0`, `utun4`, the Wintun adapter's alias).

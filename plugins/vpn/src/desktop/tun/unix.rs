@@ -158,3 +158,22 @@ pub(crate) fn lookup_interface(name: &str) -> io::Result<Interface> {
         index,
     })
 }
+
+/// The interface with index `index`.
+pub(crate) fn interface_by_index(index: u32) -> io::Result<Interface> {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` holds IF_NAMESIZE bytes, as if_indextoname requires.
+    let found = unsafe { libc::if_indextoname(index, name.as_mut_ptr()) };
+    if found.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no interface with index {index}"),
+        ));
+    }
+    // SAFETY: on success the buffer holds a NUL-terminated name.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Ok(Interface {
+        name: name.to_string_lossy().into_owned(),
+        index,
+    })
+}

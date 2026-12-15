@@ -25,8 +25,8 @@ use istmo_vpn::desktop::packet::gro::MAX_IOV;
 use istmo_vpn::desktop::packet::gso::{MAX_FRAME, segment};
 use istmo_vpn::desktop::packet::{Coalescer, GsoKind, IpHeader, VNET_HDR_LEN, VirtioNetHdr};
 use istmo_vpn::desktop::{
-    FrameFormat, Interface, IpPrefix, Journal, LinkConfig, LinkSetup, Recovered, Tun, TunConfig,
-    TunQueue,
+    FrameFormat, Gateway, Interface, IpPrefix, Journal, LinkConfig, LinkSetup, NetworkMonitor,
+    Recovered, Tun, TunConfig, TunQueue,
 };
 
 const ENV: &str = "ISTMO_VPN_IN_NETNS";
@@ -98,7 +98,7 @@ fn mirror(packet: &mut [u8]) {
 }
 
 /// Reads frames, mirrors their packets and writes them back until `stop`.
-fn run_mirror(queue: &TunQueue, stop: &AtomicBool) {
+fn run_mirror(queue: &mut TunQueue, stop: &AtomicBool) {
     let coalesce = queue.offloads().coalesce();
     let mut frame = vec![0u8; MAX_FRAME];
     let mut out = vec![0u8; 4 * MAX_FRAME];
@@ -202,11 +202,11 @@ impl Mirrored {
         let (interface, mut queues) = tun.into_parts();
         let setup =
             async_io::block_on(LinkSetup::apply(&interface, &config(), journal(tag))).unwrap();
-        let queue = queues.pop().unwrap();
+        let mut queue = queues.pop().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || run_mirror(&queue, &stop))
+            std::thread::spawn(move || run_mirror(&mut queue, &stop))
         };
         Self {
             interface,
@@ -319,7 +319,7 @@ fn offloads_and_queues() {
             .mtu(1400),
     )
     .unwrap();
-    assert_eq!(tun.queues().len(), 4);
+    assert_eq!(tun.queue_count(), 4);
     assert!(tun.offloads().csum && tun.offloads().tso);
     assert_eq!(tun.mtu(), 1400);
     let found = Interface::by_name(tun.interface().name()).unwrap();
@@ -408,7 +408,8 @@ fn update_cleanup_and_recovery() {
         recovered,
         Recovered {
             addresses: 2,
-            routes: 2
+            routes: 2,
+            bypass: 0,
         }
     );
     assert!(!can_bind(IpAddr::V4(LOCAL4)));
@@ -438,4 +439,144 @@ fn update_cleanup_and_recovery() {
     let recovered = async_io::block_on(LinkSetup::recover(&journal)).unwrap();
     assert_eq!(recovered, Recovered::default());
     assert!(!journal.path().exists());
+}
+
+/// Runs `ip` (iproute2) inside the namespace to build the fake underlay.
+fn ip(args: &str) {
+    let status = Command::new("ip")
+        .args(args.split_whitespace())
+        .status()
+        .unwrap();
+    assert!(status.success(), "ip {args}");
+}
+
+/// `ip route get <dst>` output.
+fn route_get(destination: &str) -> String {
+    let out = Command::new("ip")
+        .args(["route", "get", destination])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A veth pair with `address` on `name` and its far end up.
+fn underlay(name: &str, peer: &str, v4: &str, v6: &str) {
+    ip(&format!("link add {name} type veth peer name {peer}"));
+    ip(&format!("addr add {v4} dev {name}"));
+    ip(&format!("-6 addr add {v6} dev {name} nodad"));
+    ip(&format!("link set {name} up"));
+    ip(&format!("link set {peer} up"));
+}
+
+#[test]
+fn bypass_routes_follow_the_physical_gateway() {
+    if !in_netns("bypass_routes_follow_the_physical_gateway") {
+        return;
+    }
+    underlay("phys0", "phys0p", "192.0.2.2/24", "2001:db8:1::2/64");
+    ip("route add default via 192.0.2.1 dev phys0");
+    ip("-6 route add default via 2001:db8:1::1 dev phys0");
+
+    let gateway = async_io::block_on(Gateway::find(false, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(gateway.interface().name(), "phys0");
+    assert_eq!(gateway.address(), Some("192.0.2.1".parse().unwrap()));
+    let gateway6 = async_io::block_on(Gateway::find(true, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(gateway6.address(), Some("2001:db8:1::1".parse().unwrap()));
+
+    // A full tunnel: both default routes into the TUN.
+    let tun = Tun::create(&TunConfig::default().name("exit%d")).unwrap();
+    let interface = tun.interface().clone();
+    let full = config()
+        .route("0.0.0.0/0".parse().unwrap())
+        .route("::/0".parse().unwrap());
+    let journal = journal("bypass");
+    let mut setup =
+        async_io::block_on(LinkSetup::apply(&interface, &full, journal.clone())).unwrap();
+    assert!(
+        route_get("8.8.8.8").contains(interface.name()),
+        "{}",
+        route_get("8.8.8.8")
+    );
+    // The physical default route is still there underneath.
+    let still = async_io::block_on(Gateway::find(false, Some(&interface)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.interface().name(), "phys0");
+
+    let endpoints: [IpAddr; 2] = [
+        "198.51.100.7".parse().unwrap(),
+        "2001:db8:ff::7".parse().unwrap(),
+    ];
+    async_io::block_on(setup.set_bypass(&endpoints)).unwrap();
+    assert_eq!(setup.bypass().len(), 2);
+    let via = route_get("198.51.100.7");
+    assert!(via.contains("via 192.0.2.1 dev phys0"), "{via}");
+    let via6 = route_get("2001:db8:ff::7");
+    assert!(via6.contains("via 2001:db8:1::1 dev phys0"), "{via6}");
+    assert!(!async_io::block_on(setup.refresh_bypass()).unwrap());
+
+    // The default gateway moves to another link.
+    underlay("phys1", "phys1p", "203.0.113.2/24", "2001:db8:2::2/64");
+    ip("route replace default via 203.0.113.1 dev phys1");
+    assert!(async_io::block_on(setup.refresh_bypass()).unwrap());
+    let moved = route_get("198.51.100.7");
+    assert!(moved.contains("via 203.0.113.1 dev phys1"), "{moved}");
+    assert!(!async_io::block_on(setup.refresh_bypass()).unwrap());
+
+    // Clean shutdown removes the bypass routes too.
+    async_io::block_on(setup.cleanup()).unwrap();
+    let shown = Command::new("ip")
+        .args(["route", "show", "198.51.100.7"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&shown.stdout), "");
+
+    // Crash: the next run's recovery removes the bypass routes.
+    let mut crashed =
+        async_io::block_on(LinkSetup::apply(&interface, &full, journal.clone())).unwrap();
+    async_io::block_on(crashed.set_bypass(&endpoints)).unwrap();
+    std::mem::forget(crashed);
+    let recovered = async_io::block_on(LinkSetup::recover(&journal)).unwrap();
+    assert_eq!(recovered.bypass, 2);
+    assert_eq!(recovered.routes, 4);
+    let shown = Command::new("ip")
+        .args(["route", "show", "198.51.100.7"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&shown.stdout), "");
+    // The physical default route survived everything.
+    let left = async_io::block_on(Gateway::find(false, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(left.interface().name(), "phys1");
+    drop(tun);
+}
+
+#[test]
+fn monitor_reports_route_changes() {
+    if !in_netns("monitor_reports_route_changes") {
+        return;
+    }
+    underlay("phys0", "phys0p", "192.0.2.2/24", "2001:db8:1::2/64");
+    let mut monitor = NetworkMonitor::new().unwrap();
+    let changer = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(100));
+        ip("route add default via 192.0.2.1 dev phys0");
+    });
+    let seen = async_io::block_on(futures_lite_timeout(
+        monitor.changed(),
+        Duration::from_secs(5),
+    ));
+    assert!(matches!(seen, Some(Ok(()))), "no change reported");
+    changer.join().unwrap();
+    // Nothing else happens: the burst was drained.
+    let quiet = async_io::block_on(futures_lite_timeout(
+        monitor.changed(),
+        Duration::from_millis(300),
+    ));
+    assert!(quiet.is_none(), "a second, unexpected change");
 }

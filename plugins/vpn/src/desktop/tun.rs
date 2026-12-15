@@ -17,6 +17,7 @@ use std::io::{self, IoSlice};
 use std::num::NonZeroUsize;
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use linux as imp;
@@ -261,11 +262,7 @@ impl Tun {
             queues: created
                 .queues
                 .into_iter()
-                .map(|inner| TunQueue {
-                    inner,
-                    format,
-                    offloads,
-                })
+                .map(|inner| TunQueue::new(inner, format, offloads))
                 .collect(),
         })
     }
@@ -294,10 +291,10 @@ impl Tun {
         self.format
     }
 
-    /// The queues.
+    /// Number of queues.
     #[must_use]
-    pub fn queues(&self) -> &[TunQueue] {
-        &self.queues
+    pub const fn queue_count(&self) -> usize {
+        self.queues.len()
     }
 
     /// The interface and its queues, to hand each queue to its own task.
@@ -315,18 +312,46 @@ pub(crate) struct Created {
     pub(crate) queues: Vec<imp::Queue>,
 }
 
-/// One queue of a [`Tun`]. Every method takes `&self`: one task may read
-/// while another writes. Reads return whole frames; writes are one frame
-/// each and never partial.
+/// One queue of a [`Tun`]: its reader and its writer.
+///
+/// Reads take `&mut self`, so one queue has exactly one reader; writes take
+/// `&self`. [`TunQueue::split`] separates the two for a reading task and
+/// any number of writing tasks ([`TunWriter`] is `Clone`, [`TunReader`]
+/// is not). Reads return whole frames; writes are one frame each and never
+/// partial.
+#[derive(Debug)]
 pub struct TunQueue {
-    inner: imp::Queue,
+    reader: TunReader,
+    writer: TunWriter,
+}
+
+/// The reading half of a [`TunQueue`]: the only reader of that queue.
+pub struct TunReader {
+    inner: Arc<imp::Queue>,
     format: FrameFormat,
     offloads: Offloads,
 }
 
-impl fmt::Debug for TunQueue {
+/// The writing half of a [`TunQueue`]; clones write to the same queue.
+#[derive(Clone)]
+pub struct TunWriter {
+    inner: Arc<imp::Queue>,
+    format: FrameFormat,
+    offloads: Offloads,
+}
+
+impl fmt::Debug for TunReader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TunQueue")
+        f.debug_struct("TunReader")
+            .field("format", &self.format)
+            .field("offloads", &self.offloads)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for TunWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunWriter")
             .field("format", &self.format)
             .field("offloads", &self.offloads)
             .finish_non_exhaustive()
@@ -334,6 +359,100 @@ impl fmt::Debug for TunQueue {
 }
 
 impl TunQueue {
+    fn new(inner: imp::Queue, format: FrameFormat, offloads: Offloads) -> Self {
+        let inner = Arc::new(inner);
+        Self {
+            reader: TunReader {
+                inner: Arc::clone(&inner),
+                format,
+                offloads,
+            },
+            writer: TunWriter {
+                inner,
+                format,
+                offloads,
+            },
+        }
+    }
+
+    /// The reader and the writer, to move into separate tasks.
+    #[must_use]
+    pub fn split(self) -> (TunReader, TunWriter) {
+        (self.reader, self.writer)
+    }
+
+    /// Frame layout.
+    #[must_use]
+    pub const fn frame_format(&self) -> FrameFormat {
+        self.reader.format
+    }
+
+    /// Offloads in effect.
+    #[must_use]
+    pub const fn offloads(&self) -> Offloads {
+        self.reader.offloads
+    }
+
+    /// See [`TunReader::recv`].
+    ///
+    /// # Errors
+    ///
+    /// The device failed or was removed.
+    pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader.recv(buf).await
+    }
+
+    /// See [`TunReader::try_recv`].
+    ///
+    /// # Errors
+    ///
+    /// The device failed or was removed.
+    pub fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.reader.try_recv(buf)
+    }
+
+    /// See [`TunReader::recv_batch`].
+    ///
+    /// # Errors
+    ///
+    /// The device failed or was removed.
+    pub async fn recv_batch<B: AsMut<[u8]>>(
+        &mut self,
+        bufs: &mut [B],
+        lens: &mut [usize],
+    ) -> io::Result<usize> {
+        self.reader.recv_batch(bufs, lens).await
+    }
+
+    /// See [`TunWriter::send`].
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the frame or the device failed.
+    pub async fn send(&self, frame: &[u8]) -> io::Result<()> {
+        self.writer.send(frame).await
+    }
+
+    /// See [`TunWriter::send_vectored`].
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the frame or the device failed.
+    pub async fn send_vectored(&self, frame: &[IoSlice<'_>]) -> io::Result<()> {
+        self.writer.send_vectored(frame).await
+    }
+
+    /// See [`TunWriter::send_batch`].
+    ///
+    /// # Errors
+    ///
+    /// The first frame the OS refused; the frames before it were written.
+    pub async fn send_batch<F: AsRef<[u8]> + Sync>(&self, frames: &[F]) -> io::Result<()> {
+        self.writer.send_batch(frames).await
+    }
+}
+
+impl TunReader {
     /// Frame layout.
     #[must_use]
     pub const fn frame_format(&self) -> FrameFormat {
@@ -353,7 +472,7 @@ impl TunQueue {
     /// # Errors
     ///
     /// The device failed or was removed.
-    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+    pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.recv(buf).await
     }
 
@@ -362,7 +481,7 @@ impl TunQueue {
     /// # Errors
     ///
     /// The device failed or was removed.
-    pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    pub fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
         self.inner.try_recv(buf)
     }
 
@@ -374,7 +493,7 @@ impl TunQueue {
     ///
     /// The device failed or was removed.
     pub async fn recv_batch<B: AsMut<[u8]>>(
-        &self,
+        &mut self,
         bufs: &mut [B],
         lens: &mut [usize],
     ) -> io::Result<usize> {
@@ -394,6 +513,20 @@ impl TunQueue {
             }
         }
         Ok(count)
+    }
+}
+
+impl TunWriter {
+    /// Frame layout.
+    #[must_use]
+    pub const fn frame_format(&self) -> FrameFormat {
+        self.format
+    }
+
+    /// Offloads in effect.
+    #[must_use]
+    pub const fn offloads(&self) -> Offloads {
+        self.offloads
     }
 
     /// Writes one frame.
@@ -433,12 +566,30 @@ impl TunQueue {
 #[cfg(unix)]
 impl std::os::fd::AsFd for TunQueue {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.reader.inner.as_fd()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for TunReader {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for TunWriter {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.inner.as_fd()
     }
 }
 
 pub(crate) fn lookup_interface(name: &str) -> io::Result<Interface> {
     imp::lookup_interface(name)
+}
+
+pub(crate) fn interface_by_index(index: u32) -> io::Result<Interface> {
+    imp::interface_by_index(index)
 }
 
 /// Why the tunnel device could not be created.

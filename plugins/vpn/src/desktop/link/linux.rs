@@ -7,7 +7,8 @@ use std::io;
 use std::net::IpAddr;
 
 use netlink_packet_core::{
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
+    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE, NLM_F_REQUEST, NetlinkMessage,
+    NetlinkPayload,
 };
 use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage};
 use netlink_packet_route::route::{
@@ -17,6 +18,7 @@ use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::NETLINK_ROUTE;
 use netlink_sys::{Socket, SocketAddr};
 
+use super::DefaultRoute;
 pub(super) use crate::desktop::tun::unix::set_up as link_up;
 use crate::desktop::{Interface, IpPrefix};
 
@@ -60,9 +62,14 @@ impl Backend {
         )
     }
 
-    pub(super) fn add_route(&mut self, interface: &Interface, route: IpPrefix) -> io::Result<()> {
+    pub(super) fn add_route(
+        &mut self,
+        interface: &Interface,
+        route: IpPrefix,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
         self.request(
-            RouteNetlinkMessage::NewRoute(route_message(interface.index(), route)),
+            RouteNetlinkMessage::NewRoute(route_message(interface.index(), route, gateway)),
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
         )
     }
@@ -71,11 +78,74 @@ impl Backend {
         &mut self,
         interface: &Interface,
         route: IpPrefix,
+        gateway: Option<IpAddr>,
     ) -> io::Result<()> {
         self.request(
-            RouteNetlinkMessage::DelRoute(route_message(interface.index(), route)),
+            RouteNetlinkMessage::DelRoute(route_message(interface.index(), route, gateway)),
             NLM_F_REQUEST | NLM_F_ACK,
         )
+    }
+
+    /// Default routes of the main table for one family.
+    pub(super) fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>> {
+        let mut query = RouteMessage::default();
+        query.header.address_family = if ipv6 {
+            AddressFamily::Inet6
+        } else {
+            AddressFamily::Inet
+        };
+        let replies = self.dump(RouteNetlinkMessage::GetRoute(query))?;
+        Ok(replies
+            .into_iter()
+            .filter_map(|reply| match reply {
+                RouteNetlinkMessage::NewRoute(route) => default_route(&route),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Sends a dump request and collects every reply until `NLMSG_DONE`.
+    fn dump(&mut self, message: RouteNetlinkMessage) -> io::Result<Vec<RouteNetlinkMessage>> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let mut request = NetlinkMessage::from(message);
+        request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+        request.header.sequence_number = self.sequence;
+        request.finalize();
+        let mut buf = vec![0u8; request.buffer_len()];
+        request.serialize(&mut buf);
+        self.socket.send(&buf, 0)?;
+
+        let mut out = Vec::new();
+        let mut reply = Vec::with_capacity(32 * 1024);
+        loop {
+            reply.clear();
+            self.socket.recv(&mut reply, 0)?;
+            let mut offset = 0;
+            while offset < reply.len() {
+                let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply[offset..])
+                    .map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+                    })?;
+                let length = usize::try_from(message.header.length).unwrap_or(0);
+                if length == 0 {
+                    break;
+                }
+                offset += length;
+                if message.header.sequence_number != self.sequence {
+                    continue;
+                }
+                match message.payload {
+                    NetlinkPayload::InnerMessage(inner) => out.push(inner),
+                    NetlinkPayload::Done(_) => return Ok(out),
+                    NetlinkPayload::Error(error) => {
+                        return error.code.map_or(Ok(out), |code| {
+                            Err(errno_error(code.get().saturating_neg()))
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Sends one request and waits for its acknowledgement. Objects that
@@ -164,9 +234,44 @@ fn address_message(index: u32, address: IpPrefix) -> AddressMessage {
     message
 }
 
+/// A main-table unicast default route as [`DefaultRoute`].
+fn default_route(route: &RouteMessage) -> Option<DefaultRoute> {
+    let table = route
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            RouteAttribute::Table(table) => Some(*table),
+            _ => None,
+        })
+        .unwrap_or_else(|| u32::from(route.header.table));
+    if route.header.destination_prefix_length != 0
+        || table != u32::from(RouteHeader::RT_TABLE_MAIN)
+        || route.header.kind != RouteType::Unicast
+    {
+        return None;
+    }
+    let mut index = None;
+    let mut gateway = None;
+    let mut metric = 0;
+    for attribute in &route.attributes {
+        match attribute {
+            RouteAttribute::Oif(oif) => index = Some(*oif),
+            RouteAttribute::Gateway(RouteAddress::Inet(v4)) => gateway = Some(IpAddr::V4(*v4)),
+            RouteAttribute::Gateway(RouteAddress::Inet6(v6)) => gateway = Some(IpAddr::V6(*v6)),
+            RouteAttribute::Priority(priority) => metric = *priority,
+            _ => {}
+        }
+    }
+    Some(DefaultRoute {
+        index: index?,
+        gateway,
+        metric,
+    })
+}
+
 /// `RTM_NEWROUTE` / `RTM_DELROUTE` body: `route` through interface
-/// `index` in the main table.
-fn route_message(index: u32, route: IpPrefix) -> RouteMessage {
+/// `index` in the main table, through `gateway` when given.
+fn route_message(index: u32, route: IpPrefix, gateway: Option<IpAddr>) -> RouteMessage {
     let mut message = RouteMessage::default();
     message.header.table = RouteHeader::RT_TABLE_MAIN;
     message.header.protocol = RouteProtocol::Static;
@@ -189,6 +294,15 @@ fn route_message(index: u32, route: IpPrefix) -> RouteMessage {
             .push(RouteAttribute::Destination(destination));
     }
     message.attributes.push(RouteAttribute::Oif(index));
+    match gateway {
+        Some(IpAddr::V4(v4)) => message
+            .attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet(v4))),
+        Some(IpAddr::V6(v6)) => message
+            .attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet6(v6))),
+        None => {}
+    }
     message
 }
 
@@ -210,10 +324,10 @@ mod tests {
             "100.127.255.255".parse().unwrap()
         )));
 
-        let route = route_message(3, "100.64.0.0/10".parse().unwrap());
+        let route = route_message(3, "100.64.0.0/10".parse().unwrap(), None);
         assert_eq!(route.header.destination_prefix_length, 10);
         assert!(route.attributes.contains(&RouteAttribute::Oif(3)));
-        let default = route_message(3, "::/0".parse().unwrap());
+        let default = route_message(3, "::/0".parse().unwrap(), None);
         assert!(
             !default
                 .attributes
@@ -221,6 +335,26 @@ mod tests {
                 .any(|a| matches!(a, RouteAttribute::Destination(_)))
         );
         assert_eq!(errno_error(libc::ENODEV).kind(), io::ErrorKind::NotFound);
+
+        let gateway: IpAddr = "192.0.2.1".parse().unwrap();
+        let via = route_message(2, "198.51.100.7/32".parse().unwrap(), Some(gateway));
+        assert!(
+            via.attributes
+                .contains(&RouteAttribute::Gateway(RouteAddress::Inet(
+                    "192.0.2.1".parse().unwrap()
+                )))
+        );
+        let mut default = route_message(2, "0.0.0.0/0".parse().unwrap(), Some(gateway));
+        default.attributes.push(RouteAttribute::Priority(600));
+        assert_eq!(
+            default_route(&default),
+            Some(DefaultRoute {
+                index: 2,
+                gateway: Some(gateway),
+                metric: 600
+            })
+        );
+        assert_eq!(default_route(&via), None);
         assert_ne!(errno_error(libc::EPERM).kind(), io::ErrorKind::NotFound);
     }
 }

@@ -13,8 +13,9 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, NO_ERROR, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GetIpInterfaceEntry,
-    InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW, SetIpInterfaceEntry,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias,
+    ConvertInterfaceLuidToIndex, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
+    MIB_IPINTERFACE_ROW, SetIpInterfaceEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -147,6 +148,30 @@ pub(super) fn lookup_interface(name: &str) -> io::Result<Interface> {
     Ok(Interface {
         name: name.to_owned(),
         index: luid_index(luid)?,
+        luid,
+    })
+}
+
+pub(super) fn interface_by_index(index: u32) -> io::Result<Interface> {
+    let mut luid = NET_LUID_LH { Value: 0 };
+    // SAFETY: `luid` is writable.
+    win32(unsafe { ConvertInterfaceIndexToLuid(index, &raw mut luid) }).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no interface with index {index}"),
+        )
+    })?;
+    let mut alias = [0u16; 257];
+    // SAFETY: `alias` is writable for its length in characters.
+    win32(unsafe {
+        ConvertInterfaceLuidToAlias(&raw const luid, alias.as_mut_ptr(), alias.len())
+    })?;
+    let len = alias.iter().position(|&c| c == 0).unwrap_or(alias.len());
+    // SAFETY: every bit pattern is a valid u64.
+    let luid = unsafe { luid.Value };
+    Ok(Interface {
+        name: String::from_utf16_lossy(&alias[..len]),
+        index,
         luid,
     })
 }

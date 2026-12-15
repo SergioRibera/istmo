@@ -4,20 +4,22 @@
 //! adapter is always up.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
-    DeleteUnicastIpAddressEntry, InitializeIpForwardEntry, InitializeUnicastIpAddressEntry,
-    MIB_IPFORWARD_ROW2, MIB_UNICASTIPADDRESS_ROW,
+    DeleteUnicastIpAddressEntry, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
+    InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
+    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, IpDadStatePreferred, SOCKADDR_IN,
-    SOCKADDR_IN6, SOCKADDR_INET,
+    ADDRESS_FAMILY, AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
+    IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
 };
 
+use super::DefaultRoute;
 use crate::desktop::{Interface, IpPrefix};
 
 /// Stateless: every call goes straight to IP Helper.
@@ -89,7 +91,11 @@ fn address_row(interface: &Interface, address: IpPrefix) -> MIB_UNICASTIPADDRESS
     row
 }
 
-fn route_row(interface: &Interface, route: IpPrefix) -> MIB_IPFORWARD_ROW2 {
+fn route_row(
+    interface: &Interface,
+    route: IpPrefix,
+    gateway: Option<IpAddr>,
+) -> MIB_IPFORWARD_ROW2 {
     let mut row: MIB_IPFORWARD_ROW2 = unsafe_zeroed();
     // SAFETY: `row` is a writable MIB_IPFORWARD_ROW2.
     unsafe { InitializeIpForwardEntry(&raw mut row) };
@@ -98,11 +104,11 @@ fn route_row(interface: &Interface, route: IpPrefix) -> MIB_IPFORWARD_ROW2 {
     };
     row.DestinationPrefix.Prefix = sockaddr(route.network());
     row.DestinationPrefix.PrefixLength = route.prefix_len();
-    // On-link: the unspecified next hop of the destination's family.
-    row.NextHop = sockaddr(match route.addr() {
-        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-    });
+    // On-link without a gateway: the unspecified next hop of the family.
+    row.NextHop = sockaddr(gateway.unwrap_or_else(|| match route.addr() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }));
     row.Metric = 0;
     row
 }
@@ -141,8 +147,13 @@ impl Backend {
         win32(unsafe { DeleteUnicastIpAddressEntry(&raw const row) })
     }
 
-    pub(super) fn add_route(&mut self, interface: &Interface, route: IpPrefix) -> io::Result<()> {
-        let row = route_row(interface, route);
+    pub(super) fn add_route(
+        &mut self,
+        interface: &Interface,
+        route: IpPrefix,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
+        let row = route_row(interface, route, gateway);
         // SAFETY: `row` is a fully initialized row for the call.
         match unsafe { CreateIpForwardEntry2(&raw const row) } {
             ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
@@ -154,9 +165,73 @@ impl Backend {
         &mut self,
         interface: &Interface,
         route: IpPrefix,
+        gateway: Option<IpAddr>,
     ) -> io::Result<()> {
-        let row = route_row(interface, route);
+        let row = route_row(interface, route, gateway);
         // SAFETY: `row` names the route to delete.
         win32(unsafe { DeleteIpForwardEntry2(&raw const row) })
     }
+
+    /// Every default route of one family, with its effective metric
+    /// (route metric plus interface metric).
+    pub(super) fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>> {
+        let family = if ipv6 { AF_INET6 } else { AF_INET };
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        // SAFETY: `table` receives a table the call allocates.
+        win32(unsafe { GetIpForwardTable2(family, &raw mut table) })?;
+        let mut routes = Vec::new();
+        // SAFETY: on success `table` points to `NumEntries` rows, valid
+        // until FreeMibTable.
+        unsafe {
+            let count = usize::try_from((*table).NumEntries).unwrap_or(0);
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+            for row in rows {
+                if row.DestinationPrefix.PrefixLength != 0 {
+                    continue;
+                }
+                routes.push(DefaultRoute {
+                    index: row.InterfaceIndex,
+                    gateway: next_hop(&row.NextHop),
+                    metric: row
+                        .Metric
+                        .saturating_add(interface_metric(row.InterfaceLuid, family)),
+                });
+            }
+            FreeMibTable(table.cast());
+        }
+        Ok(routes)
+    }
+}
+
+/// The interface metric of `luid` for `family` (0 when unknown).
+fn interface_metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> u32 {
+    let mut row: MIB_IPINTERFACE_ROW = unsafe_zeroed();
+    // SAFETY: `row` is a writable MIB_IPINTERFACE_ROW.
+    unsafe { InitializeIpInterfaceEntry(&raw mut row) };
+    row.Family = family;
+    row.InterfaceLuid = luid;
+    // SAFETY: `row` names the interface and family to read.
+    if unsafe { GetIpInterfaceEntry(&raw mut row) } == NO_ERROR {
+        row.Metric
+    } else {
+        0
+    }
+}
+
+/// The gateway in a next hop, `None` when unspecified (on-link).
+fn next_hop(hop: &SOCKADDR_INET) -> Option<IpAddr> {
+    // SAFETY: `si_family` is the shared first field of every variant.
+    let family = unsafe { hop.si_family };
+    let ip = if family == AF_INET {
+        // SAFETY: an AF_INET next hop is the Ipv4 variant.
+        IpAddr::V4(Ipv4Addr::from(
+            unsafe { hop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
+        ))
+    } else if family == AF_INET6 {
+        // SAFETY: an AF_INET6 next hop is the Ipv6 variant.
+        IpAddr::V6(Ipv6Addr::from(unsafe { hop.Ipv6.sin6_addr.u.Byte }))
+    } else {
+        return None;
+    };
+    (!ip.is_unspecified()).then_some(ip)
 }

@@ -1,0 +1,81 @@
+//! Watching the host's network for changes that call for re-applying
+//! routes or DNS: links going up or down, addresses and routes (the
+//! default gateway) changing.
+//!
+//! | OS | Source |
+//! | -- | ------ |
+//! | Linux | rtnetlink multicast groups (links, IPv4/IPv6 addresses and routes) |
+//! | macOS | a `PF_ROUTE` socket (every routing, interface and address message) |
+//! | Windows | `NotifyRouteChange2`, `NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange` |
+//!
+//! Changes this process makes are reported too: callers re-check and
+//! re-apply idempotently ([`LinkSetup::refresh_bypass`] returns whether a
+//! route moved), so a change they cause ends after one quiet round.
+//!
+//! [`LinkSetup::refresh_bypass`]: super::LinkSetup::refresh_bypass
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+use std::fmt;
+use std::io;
+
+#[cfg(target_os = "linux")]
+use linux as imp;
+#[cfg(target_os = "macos")]
+use macos as imp;
+#[cfg(target_os = "windows")]
+use windows as imp;
+
+/// A stream of "the network changed" notifications.
+///
+/// ```no_run
+/// # async fn run(mut link: istmo_vpn::desktop::LinkSetup) -> Result<(), Box<dyn std::error::Error>> {
+/// use istmo_vpn::desktop::NetworkMonitor;
+///
+/// let mut monitor = NetworkMonitor::new()?;
+/// loop {
+///     monitor.changed().await?;
+///     if link.refresh_bypass().await? {
+///         // The default gateway moved: the underlay sockets may want to
+///         // rebind or re-probe.
+///     }
+/// }
+/// # }
+/// ```
+pub struct NetworkMonitor {
+    inner: imp::Monitor,
+}
+
+impl fmt::Debug for NetworkMonitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkMonitor").finish_non_exhaustive()
+    }
+}
+
+impl NetworkMonitor {
+    /// Subscribes to the OS's network change notifications.
+    ///
+    /// # Errors
+    ///
+    /// The subscription was refused.
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            inner: imp::Monitor::new()?,
+        })
+    }
+
+    /// Waits for the next change. A burst of notifications (one route
+    /// change is several kernel messages) is reported once.
+    ///
+    /// # Errors
+    ///
+    /// The subscription failed.
+    pub async fn changed(&mut self) -> io::Result<()> {
+        self.inner.changed().await
+    }
+}

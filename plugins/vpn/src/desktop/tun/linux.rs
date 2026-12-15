@@ -19,7 +19,7 @@ use super::unix::{IfReq, set_mtu};
 use super::{Created, FrameFormat, Offloads, TunConfig, TunError};
 use crate::desktop::packet::VNET_HDR_LEN;
 
-pub(super) use super::unix::lookup_interface;
+pub(super) use super::unix::{interface_by_index, lookup_interface};
 
 const CLONE_DEVICE: &str = "/dev/net/tun";
 const DEFAULT_NAME: &str = "istmo%d";

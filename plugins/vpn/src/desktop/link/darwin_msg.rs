@@ -37,12 +37,15 @@ const INFINITE_LIFETIME: u32 = u32::MAX;
 const RTM_VERSION: u8 = 5;
 pub(crate) const RTM_ADD: u8 = 1;
 pub(crate) const RTM_DELETE: u8 = 2;
+pub(crate) const RTM_GET: u8 = 4;
 const RTF_UP: i32 = 0x1;
+const RTF_GATEWAY: i32 = 0x2;
 const RTF_HOST: i32 = 0x4;
 const RTF_STATIC: i32 = 0x800;
 const RTA_DST: i32 = 0x1;
 const RTA_GATEWAY: i32 = 0x2;
 const RTA_NETMASK: i32 = 0x4;
+const RTA_IFP: i32 = 0x10;
 /// `sizeof(struct rt_msghdr)`: header fields plus 56 bytes of metrics.
 pub(crate) const RT_MSGHDR: usize = 92;
 
@@ -129,36 +132,22 @@ pub(crate) fn in6_ifreq(name: &str, addr: Ipv6Addr) -> [u8; IN6_IFREQ] {
     out
 }
 
-/// A routing socket message adding or deleting `route` through interface
-/// `index`: destination, the interface's link address as gateway, and the
-/// netmask (left out for host routes).
-pub(crate) fn route_message(kind: u8, seq: i32, pid: i32, index: u16, route: IpPrefix) -> Vec<u8> {
-    let host = match route.addr() {
-        IpAddr::V4(_) => route.prefix_len() == 32,
-        IpAddr::V6(_) => route.prefix_len() == 128,
-    };
-    let mut addrs = RTA_DST | RTA_GATEWAY;
-    let mut body = Vec::with_capacity(3 * SOCKADDR_IN6);
-    let (destination, mask): (Vec<u8>, Vec<u8>) = match route.network() {
-        IpAddr::V4(v4) => (
-            sockaddr_in(v4).to_vec(),
-            sockaddr_in(mask_v4(route.prefix_len())).to_vec(),
-        ),
-        IpAddr::V6(v6) => (
-            sockaddr_in6(v6).to_vec(),
-            sockaddr_in6(mask_v6(route.prefix_len())).to_vec(),
-        ),
-    };
-    body.extend_from_slice(&destination);
-    body.extend_from_slice(&sockaddr_dl(index));
-    if !host {
-        addrs |= RTA_NETMASK;
-        body.extend_from_slice(&mask);
+fn sockaddr_ip(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => sockaddr_in(v4).to_vec(),
+        IpAddr::V6(v6) => sockaddr_in6(v6).to_vec(),
     }
-    let mut flags = RTF_UP | RTF_STATIC;
-    if host {
-        flags |= RTF_HOST;
-    }
+}
+
+fn header(
+    kind: u8,
+    seq: i32,
+    pid: i32,
+    index: u16,
+    flags: i32,
+    addrs: i32,
+    body: &[u8],
+) -> Vec<u8> {
     let total = RT_MSGHDR + body.len();
     let mut out = vec![0u8; RT_MSGHDR];
     out[0..2].copy_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_ne_bytes());
@@ -169,8 +158,136 @@ pub(crate) fn route_message(kind: u8, seq: i32, pid: i32, index: u16, route: IpP
     out[12..16].copy_from_slice(&addrs.to_ne_bytes());
     out[16..20].copy_from_slice(&pid.to_ne_bytes());
     out[20..24].copy_from_slice(&seq.to_ne_bytes());
-    out.extend_from_slice(&body);
+    out.extend_from_slice(body);
     out
+}
+
+/// A routing socket message adding or deleting `route`: through
+/// `gateway` when given, otherwise with interface `index`'s link address
+/// as gateway; the netmask is left out for host routes.
+pub(crate) fn route_message(
+    kind: u8,
+    seq: i32,
+    pid: i32,
+    index: u16,
+    route: IpPrefix,
+    gateway: Option<IpAddr>,
+) -> Vec<u8> {
+    let host = match route.addr() {
+        IpAddr::V4(_) => route.prefix_len() == 32,
+        IpAddr::V6(_) => route.prefix_len() == 128,
+    };
+    let mut addrs = RTA_DST | RTA_GATEWAY;
+    let mut flags = RTF_UP | RTF_STATIC;
+    let mut body = sockaddr_ip(route.network());
+    match gateway {
+        Some(gateway) => {
+            body.extend_from_slice(&sockaddr_ip(gateway));
+            flags |= RTF_GATEWAY;
+        }
+        None => body.extend_from_slice(&sockaddr_dl(index)),
+    }
+    if host {
+        flags |= RTF_HOST;
+    } else {
+        addrs |= RTA_NETMASK;
+        body.extend_from_slice(&match route.addr() {
+            IpAddr::V4(_) => sockaddr_in(mask_v4(route.prefix_len())).to_vec(),
+            IpAddr::V6(_) => sockaddr_in6(mask_v6(route.prefix_len())).to_vec(),
+        });
+    }
+    header(kind, seq, pid, index, flags, addrs, &body)
+}
+
+/// An `RTM_GET` for the exact default route of one family, asking for
+/// its interface (`RTA_IFP`).
+pub(crate) fn default_route_query(seq: i32, pid: i32, ipv6: bool) -> Vec<u8> {
+    let (any, mask) = if ipv6 {
+        (
+            sockaddr_in6(Ipv6Addr::UNSPECIFIED).to_vec(),
+            sockaddr_in6(Ipv6Addr::UNSPECIFIED).to_vec(),
+        )
+    } else {
+        (
+            sockaddr_in(Ipv4Addr::UNSPECIFIED).to_vec(),
+            sockaddr_in(Ipv4Addr::UNSPECIFIED).to_vec(),
+        )
+    };
+    let mut body = any;
+    body.extend_from_slice(&mask);
+    body.extend_from_slice(&sockaddr_dl(0));
+    header(
+        RTM_GET,
+        seq,
+        pid,
+        0,
+        RTF_UP,
+        RTA_DST | RTA_NETMASK | RTA_IFP,
+        &body,
+    )
+}
+
+/// A routing socket message as far as default-route lookups need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RouteReply {
+    pub(crate) kind: u8,
+    pub(crate) index: u16,
+    pub(crate) pid: i32,
+    pub(crate) seq: i32,
+    pub(crate) errno: i32,
+    /// The gateway address; `None` for a link-level gateway.
+    pub(crate) gateway: Option<IpAddr>,
+}
+
+/// Darwin's `ROUNDUP`: socket addresses are padded to 4 bytes.
+const fn roundup(len: usize) -> usize {
+    if len == 0 { 4 } else { 1 + ((len - 1) | 3) }
+}
+
+fn i32_at(bytes: &[u8], at: usize) -> Option<i32> {
+    Some(i32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Parses a routing socket message.
+pub(crate) fn parse_reply(bytes: &[u8]) -> Option<RouteReply> {
+    let header = bytes.get(..RT_MSGHDR)?;
+    let kind = header[3];
+    let index = u16::from_ne_bytes([header[4], header[5]]);
+    let addrs = i32_at(header, 12)?;
+    let pid = i32_at(header, 16)?;
+    let seq = i32_at(header, 20)?;
+    let errno = i32_at(header, 24)?;
+    let mut offset = RT_MSGHDR;
+    let mut gateway = None;
+    for bit in 0..8 {
+        if addrs & (1 << bit) == 0 {
+            continue;
+        }
+        let len = usize::from(*bytes.get(offset)?);
+        if bit == 1 {
+            let family = *bytes.get(offset + 1)?;
+            gateway = match family {
+                AF_INET => {
+                    let octets: [u8; 4] = bytes.get(offset + 4..offset + 8)?.try_into().ok()?;
+                    Some(IpAddr::V4(Ipv4Addr::from(octets)))
+                }
+                AF_INET6 => {
+                    let octets: [u8; 16] = bytes.get(offset + 8..offset + 24)?.try_into().ok()?;
+                    Some(IpAddr::V6(Ipv6Addr::from(octets)))
+                }
+                _ => None,
+            };
+        }
+        offset += roundup(len);
+    }
+    Some(RouteReply {
+        kind,
+        index,
+        pid,
+        seq,
+        errno,
+        gateway,
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +333,7 @@ mod tests {
 
     #[test]
     fn builds_route_messages() {
-        let net = route_message(RTM_ADD, 7, 42, 9, "100.64.0.0/10".parse().unwrap());
+        let net = route_message(RTM_ADD, 7, 42, 9, "100.64.0.0/10".parse().unwrap(), None);
         assert_eq!(net.len(), RT_MSGHDR + 16 + 20 + 16);
         assert_eq!(usize::from(u16::from_ne_bytes([net[0], net[1]])), net.len());
         assert_eq!(net[2], RTM_VERSION);
@@ -232,9 +349,48 @@ mod tests {
             &[255, 192, 0, 0]
         );
 
-        let host = route_message(RTM_DELETE, 8, 42, 9, "fd00::1/128".parse().unwrap());
+        let host = route_message(RTM_DELETE, 8, 42, 9, "fd00::1/128".parse().unwrap(), None);
         assert_eq!(host.len(), RT_MSGHDR + 28 + 20);
         let flags = i32::from_ne_bytes(host[8..12].try_into().unwrap());
         assert_ne!(flags & RTF_HOST, 0);
+
+        let via = route_message(
+            RTM_ADD,
+            9,
+            42,
+            4,
+            "198.51.100.7/32".parse().unwrap(),
+            Some("192.0.2.1".parse().unwrap()),
+        );
+        assert_eq!(via.len(), RT_MSGHDR + 16 + 16);
+        let flags = i32::from_ne_bytes(via[8..12].try_into().unwrap());
+        assert_ne!(flags & RTF_GATEWAY, 0);
+        let parsed = parse_reply(&via).unwrap();
+        assert_eq!(parsed.gateway, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(
+            (parsed.kind, parsed.index, parsed.pid, parsed.seq),
+            (RTM_ADD, 4, 42, 9)
+        );
+    }
+
+    #[test]
+    fn queries_and_parses_the_default_route() {
+        let query = default_route_query(3, 77, false);
+        assert_eq!(query.len(), RT_MSGHDR + 16 + 16 + 20);
+        assert_eq!(query[3], RTM_GET);
+        // A reply with a link-level gateway (point-to-point default).
+        let body = [
+            sockaddr_in(Ipv4Addr::UNSPECIFIED).to_vec(),
+            sockaddr_dl(5).to_vec(),
+        ]
+        .concat();
+        let reply = header(RTM_GET, 3, 77, 5, 0, RTA_DST | RTA_GATEWAY, &body);
+        let parsed = parse_reply(&reply).unwrap();
+        assert_eq!(parsed.gateway, None);
+        assert_eq!(parsed.index, 5);
+        assert_eq!(roundup(0), 4);
+        assert_eq!(roundup(20), 20);
+        assert_eq!(roundup(17), 20);
+        assert_eq!(roundup(28), 28);
     }
 }

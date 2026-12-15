@@ -13,7 +13,7 @@ use async_io::Async;
 use super::unix::{IFNAMSIZ, set_cloexec, set_mtu};
 use super::{Created, FrameFormat, Offloads, TunConfig, TunError};
 
-pub(super) use super::unix::lookup_interface;
+pub(super) use super::unix::{interface_by_index, lookup_interface};
 
 const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
 /// `<sys/kern_control.h>` / `<net/if_utun.h>`.
