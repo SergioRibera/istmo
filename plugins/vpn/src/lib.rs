@@ -12,6 +12,7 @@
 //! | `dns-settings` | `dns_settings` | `NEDNSSettingsManager`, `dns-settings` | — (reads Private DNS state) |
 //! | `app-proxy` | `flow_proxy` | `NEAppProxyProvider` extension, `app-proxy-provider` | — |
 //! | `dns-proxy` | `flow_proxy` | `NEDNSProxyProvider` extension, `dns-proxy` | — |
+//! | `desktop` | `desktop` | — (Linux, macOS, Windows: TUN / `utun` / Wintun, addresses and routes, system DNS) | — |
 //!
 //! ```toml
 //! # Only system-wide encrypted DNS: no VpnService, no packet tunnel.
@@ -113,6 +114,11 @@ mod handler;
 #[cfg(feature = "tunnel")]
 mod tunnel;
 
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod desktop;
 #[cfg(feature = "dns-settings")]
 pub mod dns_settings;
 #[cfg(feature = "flow-proxy")]

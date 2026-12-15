@@ -1,0 +1,101 @@
+//! macOS split DNS through `/etc/resolver/<domain>` files (resolver(5)):
+//! the system resolver sends names under `<domain>` to the `nameserver`
+//! (and `port`) the file lists. Files carry a marker line; only marked
+//! files are replaced or removed, so an administrator's own resolver files
+//! are never touched.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+const MARKER: &str = "# Added by istmo-vpn";
+
+/// The resolver file for `resolver`, written for `interface`.
+pub(crate) fn render(interface: &str, resolver: SocketAddr) -> String {
+    let mut text = format!(
+        "{MARKER} for {interface}; removed when it stops.\nnameserver {}\n",
+        resolver.ip()
+    );
+    if resolver.port() != 53 {
+        let _ = writeln!(text, "port {}", resolver.port());
+    }
+    text
+}
+
+/// Whether the file at `path` is one of ours (or missing).
+pub(crate) fn ours_or_missing(path: &Path) -> io::Result<bool> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text.starts_with(MARKER)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        // A binary or unreadable file is not ours.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// `<dir>/<domain>`.
+pub(crate) fn path(dir: &Path, domain: &str) -> PathBuf {
+    dir.join(domain)
+}
+
+/// Writes the file for `domain` in `dir`, refusing to replace a file that
+/// is not ours.
+pub(crate) fn write(dir: &Path, domain: &str, contents: &str) -> io::Result<PathBuf> {
+    let path = path(dir, domain);
+    if !ours_or_missing(&path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists and was not written by istmo-vpn", path.display()),
+        ));
+    }
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".{domain}.istmo-vpn.tmp"));
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Removes `path` if it is ours.
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    match fs::read_to_string(path) {
+        Ok(text) if text.starts_with(MARKER) => fs::remove_file(path),
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "resolver file replaced meanwhile; leaving it");
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_replaces_and_removes_only_its_own_files() {
+        let dir = std::env::temp_dir().join(format!("istmo-vpn-resolver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let text = render("utun4", "100.100.100.100:5353".parse().unwrap());
+        assert!(text.contains("nameserver 100.100.100.100\nport 5353\n"));
+        assert!(!render("utun4", "100.100.100.100:53".parse().unwrap()).contains("port"));
+
+        let path = write(&dir, "acme.internal", &text).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        write(&dir, "acme.internal", &text).unwrap();
+        remove(&path).unwrap();
+        assert!(!path.exists());
+
+        fs::write(dir.join("corp.example"), "nameserver 10.0.0.1\n").unwrap();
+        assert!(write(&dir, "corp.example", &text).is_err());
+        remove(&dir.join("corp.example")).unwrap();
+        assert!(dir.join("corp.example").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

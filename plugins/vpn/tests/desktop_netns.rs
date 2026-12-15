@@ -1,0 +1,441 @@
+//! Linux end-to-end tests of the desktop primitives against a real TUN
+//! device and rtnetlink, each in its own unprivileged user and network
+//! namespace: the test re-runs itself under `unshare -rn` (no root
+//! needed). Where user namespaces are unavailable the tests say so and
+//! pass without running.
+//!
+//! A mirror thread reads every frame the kernel routes into the tunnel,
+//! splits GSO super-packets, swaps source and destination (addresses and
+//! ports) and writes the packets back coalesced, so a socket on
+//! `10.77.0.1` talking to `10.77.0.2` talks to itself through the whole
+//! path: kernel → TUN (offloads) → segmentation → coalescing → TUN →
+//! kernel.
+#![cfg(target_os = "linux")]
+#![expect(clippy::unwrap_used, reason = "setup failures should fail the test")]
+
+use std::io::{IoSlice, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::num::NonZeroUsize;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use istmo_vpn::desktop::packet::gro::MAX_IOV;
+use istmo_vpn::desktop::packet::gso::{MAX_FRAME, segment};
+use istmo_vpn::desktop::packet::{Coalescer, GsoKind, IpHeader, VNET_HDR_LEN, VirtioNetHdr};
+use istmo_vpn::desktop::{
+    FrameFormat, Interface, IpPrefix, Journal, LinkConfig, LinkSetup, Recovered, Tun, TunConfig,
+    TunQueue,
+};
+
+const ENV: &str = "ISTMO_VPN_IN_NETNS";
+const LOCAL4: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+const REMOTE4: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+const LOCAL6: Ipv6Addr = Ipv6Addr::new(0xfd77, 0, 0, 0, 0, 0, 0, 1);
+const REMOTE6: Ipv6Addr = Ipv6Addr::new(0xfd77, 0, 0, 0, 0, 0, 0, 2);
+
+/// Runs `test` inside a fresh user and network namespace. Returns `true`
+/// in the namespace (run the body), `false` in the parent (done).
+fn in_netns(test: &str) -> bool {
+    if std::env::var_os(ENV).is_some() {
+        return true;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let probe = Command::new("unshare").args(["-rn", "true"]).status();
+    if !probe.is_ok_and(|status| status.success()) {
+        eprintln!("{test}: skipped, `unshare -rn` is unavailable (no user namespaces)");
+        return false;
+    }
+    let status = Command::new("unshare")
+        .arg("-rn")
+        .arg(exe)
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ENV, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{test} failed inside the namespace");
+    false
+}
+
+fn journal(tag: &str) -> Journal {
+    Journal::at(std::env::temp_dir().join(format!(
+        "istmo-vpn-netns-{tag}-{}.journal",
+        std::process::id()
+    )))
+}
+
+fn config() -> LinkConfig {
+    LinkConfig::default()
+        .address(IpPrefix::host(IpAddr::V4(LOCAL4)))
+        .address(IpPrefix::host(IpAddr::V6(LOCAL6)))
+        .route("10.77.0.0/24".parse().unwrap())
+        .route("fd77::/64".parse().unwrap())
+}
+
+/// Swaps source/destination addresses and the transport ports; checksums
+/// stay valid because the sums commute.
+fn mirror(packet: &mut [u8]) {
+    let Ok(header) = IpHeader::parse(packet) else {
+        return;
+    };
+    let (src, dst, len) = if header.is_v6() {
+        (8, 24, 16)
+    } else {
+        (12, 16, 4)
+    };
+    let mut tmp = [0u8; 16];
+    tmp[..len].copy_from_slice(&packet[src..src + len]);
+    packet.copy_within(dst..dst + len, src);
+    packet[dst..dst + len].copy_from_slice(&tmp[..len]);
+    let l4 = header.l4_offset;
+    if matches!(header.protocol, 6 | 17) && packet.len() >= l4 + 4 {
+        let mut ports = [0u8; 4];
+        ports.copy_from_slice(&packet[l4..l4 + 4]);
+        packet[l4..l4 + 2].copy_from_slice(&ports[2..4]);
+        packet[l4 + 2..l4 + 4].copy_from_slice(&ports[0..2]);
+    }
+}
+
+/// Reads frames, mirrors their packets and writes them back until `stop`.
+fn run_mirror(queue: &TunQueue, stop: &AtomicBool) {
+    let coalesce = queue.offloads().coalesce();
+    let mut frame = vec![0u8; MAX_FRAME];
+    let mut out = vec![0u8; 4 * MAX_FRAME];
+    let mut coalescer = Coalescer::new(coalesce);
+    while !stop.load(Ordering::Relaxed) {
+        let read = async_io::block_on(async {
+            futures_lite_timeout(queue.recv(&mut frame), Duration::from_millis(50)).await
+        });
+        let Some(read) = read else { continue };
+        let len = read.unwrap();
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        match queue.frame_format() {
+            FrameFormat::Ip => packets.push(frame[..len].to_vec()),
+            FrameFormat::VirtioNet => {
+                let hdr = VirtioNetHdr::decode(&frame[..len]).unwrap();
+                let packet = &mut frame[VNET_HDR_LEN..len];
+                if hdr.gso == GsoKind::None {
+                    istmo_vpn::desktop::packet::gso::complete_checksum(&hdr, packet).unwrap();
+                    packets.push(packet.to_vec());
+                } else {
+                    let mut ranges = Vec::new();
+                    segment(&hdr, packet, &mut out, 0, |range| {
+                        ranges.push(range);
+                        true
+                    })
+                    .unwrap();
+                    packets.extend(ranges.into_iter().map(|r| out[r].to_vec()));
+                }
+            }
+        }
+        for packet in &mut packets {
+            mirror(packet);
+        }
+        async_io::block_on(async {
+            match queue.frame_format() {
+                FrameFormat::Ip => {
+                    for packet in &packets {
+                        queue.send(packet).await.unwrap();
+                    }
+                }
+                FrameFormat::VirtioNet => {
+                    coalescer.plan(&packets);
+                    let mut slices = [IoSlice::new(&[]); MAX_IOV];
+                    for index in 0..coalescer.frames() {
+                        let used = coalescer.io_slices(&packets, index, &mut slices);
+                        queue.send_vectored(&slices[..used]).await.unwrap();
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// `future` or `None` after `timeout`.
+async fn futures_lite_timeout<F: std::future::Future>(
+    future: F,
+    timeout: Duration,
+) -> Option<F::Output> {
+    let timer = async {
+        async_io::Timer::after(timeout).await;
+        None
+    };
+    let future = async { Some(future.await) };
+    race(future, timer).await
+}
+
+async fn race<T>(
+    a: impl std::future::Future<Output = T>,
+    b: impl std::future::Future<Output = T>,
+) -> T {
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(value) = a.as_mut().poll(cx) {
+            return std::task::Poll::Ready(value);
+        }
+        b.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// A configured tunnel with a mirror thread.
+struct Mirrored {
+    interface: Interface,
+    setup: Option<LinkSetup>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Mirrored {
+    fn start(offload: bool, tag: &str) -> Self {
+        let tun = Tun::create(&TunConfig::default().name("mirror%d").offload(offload)).unwrap();
+        assert_eq!(
+            tun.frame_format(),
+            if offload {
+                FrameFormat::VirtioNet
+            } else {
+                FrameFormat::Ip
+            }
+        );
+        let (interface, mut queues) = tun.into_parts();
+        let setup =
+            async_io::block_on(LinkSetup::apply(&interface, &config(), journal(tag))).unwrap();
+        let queue = queues.pop().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || run_mirror(&queue, &stop))
+        };
+        Self {
+            interface,
+            setup: Some(setup),
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Mirrored {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+        if let Some(setup) = self.setup.take() {
+            async_io::block_on(setup.cleanup()).unwrap();
+        }
+    }
+}
+
+/// A TCP connection to itself (simultaneous open through the mirror)
+/// carrying `bytes`; returns what came back.
+fn tcp_through_tunnel(local: IpAddr, remote: IpAddr, bytes: &[u8]) -> Vec<u8> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(SocketAddr::new(local, 0)),
+        socket2::Type::STREAM,
+        None,
+    )
+    .unwrap();
+    socket.bind(&SocketAddr::new(local, 41_000).into()).unwrap();
+    // The mirrored SYN arrives at the connecting socket itself.
+    socket
+        .connect_timeout(
+            &SocketAddr::new(remote, 41_000).into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let stream: TcpStream = socket.into();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let expected = bytes.len();
+    let receiver = std::thread::spawn(move || {
+        let mut got = vec![0u8; expected];
+        reader.read_exact(&mut got).unwrap();
+        got
+    });
+    let mut writer = stream;
+    writer.write_all(bytes).unwrap();
+    receiver.join().unwrap()
+}
+
+fn payload(len: usize) -> Vec<u8> {
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+#[test]
+fn tcp_and_udp_cross_an_offloading_tunnel() {
+    if !in_netns("tcp_and_udp_cross_an_offloading_tunnel") {
+        return;
+    }
+    let mirrored = Mirrored::start(true, "offload");
+    assert!(mirrored.interface.name().starts_with("mirror"));
+
+    let data = payload(8 << 20);
+    assert_eq!(
+        tcp_through_tunnel(IpAddr::V4(LOCAL4), IpAddr::V4(REMOTE4), &data),
+        data
+    );
+    assert_eq!(
+        tcp_through_tunnel(IpAddr::V6(LOCAL6), IpAddr::V6(REMOTE6), &data),
+        data
+    );
+
+    let udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(LOCAL4), 42_000)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    udp.send_to(b"ping", SocketAddr::new(IpAddr::V4(REMOTE4), 42_000))
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let (len, from) = udp.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..len], b"ping");
+    assert_eq!(from, SocketAddr::new(IpAddr::V4(REMOTE4), 42_000));
+}
+
+#[test]
+fn tcp_crosses_a_plain_tunnel() {
+    if !in_netns("tcp_crosses_a_plain_tunnel") {
+        return;
+    }
+    let _mirrored = Mirrored::start(false, "plain");
+    let data = payload(1 << 20);
+    assert_eq!(
+        tcp_through_tunnel(IpAddr::V6(LOCAL6), IpAddr::V6(REMOTE6), &data),
+        data
+    );
+}
+
+#[test]
+fn offloads_and_queues() {
+    if !in_netns("offloads_and_queues") {
+        return;
+    }
+    let tun = Tun::create(
+        &TunConfig::default()
+            .name("multi%d")
+            .queues(NonZeroUsize::new(4).unwrap())
+            .mtu(1400),
+    )
+    .unwrap();
+    assert_eq!(tun.queues().len(), 4);
+    assert!(tun.offloads().csum && tun.offloads().tso);
+    assert_eq!(tun.mtu(), 1400);
+    let found = Interface::by_name(tun.interface().name()).unwrap();
+    assert_eq!(found.index(), tun.interface().index());
+    assert_eq!(interface_mtu(found.name()), 1400);
+    drop(tun);
+    assert!(Interface::by_name(found.name()).is_err());
+}
+
+/// `SIOCGIFMTU` (`/sys` still shows the parent namespace).
+fn interface_mtu(name: &str) -> i32 {
+    let socket = UdpSocket::bind("0.0.0.0:0");
+    // In an empty namespace without addresses binding INADDR_ANY works.
+    let socket = socket.unwrap();
+    let mut request = [0u8; 40];
+    request[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: `request` is a zeroed `struct ifreq` (40 bytes) holding the
+    // name; the kernel writes `ifr_mtu` into it.
+    let rc = unsafe {
+        libc::ioctl(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            libc::SIOCGIFMTU,
+            request.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc, 0);
+    i32::from_ne_bytes([request[16], request[17], request[18], request[19]])
+}
+
+fn can_bind(ip: IpAddr) -> bool {
+    UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
+fn can_route(ip: IpAddr) -> bool {
+    let local = if ip.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(local, 0)).unwrap();
+    socket.connect(SocketAddr::new(ip, 9)).is_ok()
+}
+
+#[test]
+fn update_cleanup_and_recovery() {
+    if !in_netns("update_cleanup_and_recovery") {
+        return;
+    }
+    // A persistent-looking case: the TUN stays open while a "crashed" run's
+    // configuration is recovered.
+    let tun = Tun::create(&TunConfig::default().name("journal%d")).unwrap();
+    let interface = tun.interface().clone();
+    let journal = journal("recovery");
+
+    let mut setup =
+        async_io::block_on(LinkSetup::apply(&interface, &config(), journal.clone())).unwrap();
+    assert!(can_bind(IpAddr::V4(LOCAL4)));
+    assert!(can_bind(IpAddr::V6(LOCAL6)), "IPv6 usable at once (no DAD)");
+    assert!(can_route(IpAddr::V4(REMOTE4)));
+    assert!(journal.path().exists());
+
+    // Dropping the IPv4 address and route leaves the IPv6 ones.
+    let v6_only = LinkConfig::default()
+        .address(IpPrefix::host(IpAddr::V6(LOCAL6)))
+        .route("fd77::/64".parse().unwrap());
+    async_io::block_on(setup.update(&v6_only)).unwrap();
+    assert!(!can_bind(IpAddr::V4(LOCAL4)));
+    assert!(!can_route(IpAddr::V4(REMOTE4)));
+    assert!(can_route(IpAddr::V6(REMOTE6)));
+    async_io::block_on(setup.update(&config())).unwrap();
+    assert!(can_bind(IpAddr::V4(LOCAL4)));
+
+    // Clean shutdown: everything removed, no journal left.
+    async_io::block_on(setup.cleanup()).unwrap();
+    assert!(!can_bind(IpAddr::V4(LOCAL4)));
+    assert!(!can_route(IpAddr::V6(REMOTE6)));
+    assert!(!journal.path().exists());
+
+    // Crash: the setup is forgotten; the next start undoes it.
+    let crashed =
+        async_io::block_on(LinkSetup::apply(&interface, &config(), journal.clone())).unwrap();
+    std::mem::forget(crashed);
+    assert!(can_bind(IpAddr::V4(LOCAL4)));
+    let recovered = async_io::block_on(LinkSetup::recover(&journal)).unwrap();
+    assert_eq!(
+        recovered,
+        Recovered {
+            addresses: 2,
+            routes: 2
+        }
+    );
+    assert!(!can_bind(IpAddr::V4(LOCAL4)));
+    assert!(!can_bind(IpAddr::V6(LOCAL6)));
+    assert!(!can_route(IpAddr::V4(REMOTE4)));
+    assert!(!journal.path().exists());
+
+    // `apply` recovers by itself too.
+    let crashed =
+        async_io::block_on(LinkSetup::apply(&interface, &config(), journal.clone())).unwrap();
+    std::mem::forget(crashed);
+    let again = async_io::block_on(LinkSetup::apply(
+        &interface,
+        &LinkConfig::default().route("10.78.0.0/16".parse().unwrap()),
+        journal.clone(),
+    ))
+    .unwrap();
+    assert!(!can_bind(IpAddr::V4(LOCAL4)));
+    assert!(can_route("10.78.1.1".parse().unwrap()));
+    async_io::block_on(again.cleanup()).unwrap();
+
+    // A journal whose interface is gone is simply removed.
+    let crashed =
+        async_io::block_on(LinkSetup::apply(&interface, &config(), journal.clone())).unwrap();
+    std::mem::forget(crashed);
+    drop(tun);
+    let recovered = async_io::block_on(LinkSetup::recover(&journal)).unwrap();
+    assert_eq!(recovered, Recovered::default());
+    assert!(!journal.path().exists());
+}
