@@ -4,6 +4,16 @@
 
 ### Added
 
+- Host activities and the iOS app entry publish opened links on the
+  `istmo.deeplinks` queue: `IstmoGameActivity` and `IstmoNativeActivity`
+  publish the `ACTION_VIEW` intent that created them and every one
+  `onNewIntent` delivers (`IstmoDeepLinks.publish`; `content:`/`file:`
+  URIs stay documents), and `IstmoApp.run()` installs `IstmoDeepLinks`,
+  which gives the application delegate (winit's) `application(_:open:options:)`
+  and `application(_:continue:restorationHandler:)` for universal links,
+  added from the delegate setter before UIKit records the delegate's
+  callbacks. `[[app.url_scheme]]` apps on istmo hosts need no native code
+  to receive links.
 - `istmo-vpn` `TunnelClient::protect_handle` returns a `ProtectHandle`
   (`Copy`, `Send`, `Sync`) whose `protect(&socket)` keeps a socket out of
   the tunnel synchronously, for transport socket hooks that cannot await

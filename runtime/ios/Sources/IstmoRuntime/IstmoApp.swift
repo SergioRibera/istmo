@@ -15,9 +15,10 @@ public enum IstmoApp {
     nonisolated(unsafe) private static var builtinObservers: IstmoBuiltinObservers?
 
     /// Start the runtime, call `registerPlugins`, wire the built-in
-    /// system observers, then hand the process over to `entry` — the
-    /// crate's `istmo_run_ios`, which runs the UI event loop and
-    /// normally never returns.
+    /// system observers and the deep-link callbacks
+    /// (`IstmoDeepLinks.install()`), then hand the process over to
+    /// `entry` — the crate's `istmo_run_ios`, which runs the UI event loop
+    /// and normally never returns.
     public static func run(registerPlugins: () -> Void, entry: () -> Int32) -> Never {
         do {
             try IstmoRuntime.shared.start()
@@ -28,6 +29,10 @@ public enum IstmoApp {
         let observers = IstmoBuiltinObservers(runtime: IstmoRuntime.shared)
         observers.registerAll()
         builtinObservers = observers
+        #if canImport(UIKit) && !os(watchOS)
+        // Before `entry` reaches `UIApplicationMain` and sets the delegate.
+        IstmoDeepLinks.install()
+        #endif
         exit(entry())
     }
 }

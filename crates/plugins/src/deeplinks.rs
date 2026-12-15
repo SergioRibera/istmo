@@ -2,7 +2,20 @@
 //!
 //! Cold-start intents and hot URL opens are published to a
 //! [`PreMainQueue`] so no link is lost when the app boots before its
-//! router is ready. The default queue capacity is
+//! router is ready. Who publishes them:
+//!
+//! - **Android**: `IstmoGameActivity` / `IstmoNativeActivity`
+//!   (`IstmoDeepLinks.publish`), for the `ACTION_VIEW` intent that
+//!   started them and every one `onNewIntent` delivers; `content:` and
+//!   `file:` URIs are documents and stay out.
+//! - **iOS**: `IstmoApp.run()` installs `IstmoDeepLinks`, which gives the
+//!   application delegate `application(_:open:options:)` and
+//!   `application(_:continue:restorationHandler:)` (universal links).
+//! - **Desktop**: `DocumentsPublisher` (launch arguments with a URL
+//!   scheme, forwarded launches of a single-instance app).
+//!
+//! Which schemes reach the app is declared in `istmo.toml`
+//! (`[[app.url_scheme]]`). The default queue capacity is
 //! [`DEFAULT_DEEPLINKS_CAPACITY`] — enough for a burst of taps but small
 //! enough to keep memory bounded.
 
