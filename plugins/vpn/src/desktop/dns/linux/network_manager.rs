@@ -203,6 +203,12 @@ impl NmDevice {
         Ok(upstreams_from(&entries, interface.name()))
     }
 
+    /// Whether the device's applied connection still routes `routing`.
+    pub(crate) async fn intact(&self, routing: &DnsRouting) -> Result<bool, DnsError> {
+        let (settings, _) = applied_connection(&self.connection, &self.device).await?;
+        Ok(carries(&settings, routing))
+    }
+
     pub(crate) async fn revert(self) -> Result<(), DnsError> {
         if self.was_managed {
             let (_, version) = applied_connection(&self.connection, &self.device).await?;
@@ -300,6 +306,31 @@ pub(crate) fn with_routing(
     Ok(settings)
 }
 
+/// Whether `settings` hold the routing domains of `routing` in the group of
+/// the resolver's family.
+fn carries(settings: &Settings, routing: &DnsRouting) -> bool {
+    let group = if routing.resolver().is_ipv6() {
+        "ipv6"
+    } else {
+        "ipv4"
+    };
+    let Some(search) = settings
+        .get(group)
+        .and_then(|group| group.get("dns-search"))
+        .and_then(|value| value.try_clone().ok())
+        .and_then(|value| Vec::<String>::try_from(value).ok())
+    else {
+        return false;
+    };
+    let expected = routing
+        .domains()
+        .iter()
+        .map(|domain| format!("~{domain}"))
+        .chain(routing.is_default_route().then(|| "~.".to_owned()));
+    let mut expected = expected.peekable();
+    expected.peek().is_some() && expected.all(|entry| search.contains(&entry))
+}
+
 fn clone_settings(settings: &Settings) -> Result<Settings, DnsError> {
     settings
         .iter()
@@ -389,6 +420,8 @@ mod tests {
             .unwrap();
         assert_eq!(priority, EXCLUSIVE_PRIORITY);
         assert_eq!(base()["ipv4"].len(), 3);
+        assert!(carries(&settings, &v6));
+        assert!(!carries(&base(), &v6));
     }
 
     #[test]

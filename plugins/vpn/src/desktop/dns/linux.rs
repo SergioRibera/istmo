@@ -26,7 +26,9 @@ pub(super) mod network_manager;
 pub(super) mod resolv_conf;
 pub(super) mod resolvconf;
 pub(super) mod resolved;
+pub(super) mod watch;
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -236,6 +238,43 @@ pub(super) async fn recover(record: &Record, journal: &Journal) -> Result<(), Dn
         DnsBackend::Openresolv | DnsBackend::DebianResolvconf => resolvconf::recover(record),
         DnsBackend::ResolvConfFile => resolv_conf::recover(Path::new("/"), record, journal),
         DnsBackend::MacSystemConfiguration | DnsBackend::WindowsNrpt => Ok(()),
+    }
+}
+
+/// Whether the system still has the routing, `None` when the backend
+/// cannot tell (it is then re-asserted).
+pub(super) async fn intact(
+    _backend: DnsBackend,
+    _interface: &Interface,
+    routing: &DnsRouting,
+    applied: &Applied,
+) -> Result<Option<bool>, DnsError> {
+    let resolv_conf_lists = || {
+        std::fs::read_to_string(resolv_conf::RESOLV_CONF)
+            .is_ok_and(|text| resolv_conf::nameservers(&text).contains(&routing.resolver().ip()))
+    };
+    match applied {
+        Applied::Resolved(_) => Ok(None),
+        Applied::NetworkManager(device) => device.intact(routing).await.map(Some),
+        Applied::Resolvconf(_) => Ok(Some(resolv_conf_lists())),
+        Applied::File(_) => Ok(Some(
+            resolv_conf::is_ours(std::path::Path::new(resolv_conf::RESOLV_CONF))
+                && resolv_conf_lists(),
+        )),
+        Applied::Nothing => Ok(Some(false)),
+    }
+}
+
+/// Watches `/etc/resolv.conf` and the file it links to.
+pub(crate) struct Watcher(watch::Watcher);
+
+impl Watcher {
+    pub(crate) fn new() -> io::Result<Self> {
+        watch::Watcher::new(&watch::watched_files(Path::new(resolv_conf::RESOLV_CONF))).map(Self)
+    }
+
+    pub(crate) async fn changed(&mut self) -> io::Result<()> {
+        self.0.changed().await
     }
 }
 

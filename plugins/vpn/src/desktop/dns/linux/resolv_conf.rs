@@ -52,6 +52,11 @@ pub(crate) fn render(original: &str, interface: &str, resolver: IpAddr) -> Strin
     text
 }
 
+/// Whether `path` carries this module's marker.
+pub(crate) fn is_ours(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.starts_with(MARKER))
+}
+
 /// Whether `<root>/etc` lets this process replace `resolv.conf`.
 pub(crate) fn writable(root: &Path) -> bool {
     let dir = root.join("etc");
@@ -145,7 +150,7 @@ impl ResolvConfFile {
 /// Puts the original back while the file is still ours; removes the
 /// backup.
 fn restore(path: &Path, backup: &Path, original: &Original) -> Result<(), DnsError> {
-    let ours = fs::read_to_string(path).is_ok_and(|text| text.starts_with(MARKER));
+    let ours = is_ours(path);
     if ours {
         match original {
             Original::Symlink(target) => {

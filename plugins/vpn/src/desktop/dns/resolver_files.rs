@@ -35,6 +35,11 @@ pub(crate) fn ours_or_missing(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether the file at `path` exists and is one of ours.
+pub(crate) fn is_ours(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.starts_with(MARKER))
+}
+
 /// `<dir>/<domain>`.
 pub(crate) fn path(dir: &Path, domain: &str) -> PathBuf {
     dir.join(domain)
@@ -87,6 +92,7 @@ mod tests {
         assert!(!render("utun4", "100.100.100.100:53".parse().unwrap()).contains("port"));
 
         let path = write(&dir, "acme.internal", &text).unwrap();
+        assert!(is_ours(&path));
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         write(&dir, "acme.internal", &text).unwrap();
         remove(&path).unwrap();

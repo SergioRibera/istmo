@@ -11,8 +11,13 @@
 //!   client rewrites that key when its lease renews, so a long-running
 //!   service re-applies the routing after network changes.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
@@ -23,8 +28,11 @@ use core_foundation::propertylist::{
     CFPropertyList, create_data, create_with_data, kCFPropertyListImmutable,
     kCFPropertyListXMLFormat_v1_0,
 };
+use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
 use core_foundation::string::CFString;
-use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
+use system_configuration::dynamic_store::{
+    SCDynamicStore, SCDynamicStoreBuilder, SCDynamicStoreCallBackContext,
+};
 
 use super::{DnsBackend, DnsError, DnsRouting, Record, resolver_files};
 use crate::desktop::{Interface, Journal};
@@ -319,4 +327,117 @@ pub(super) async fn recover(record: &Record, _journal: &Journal) -> Result<(), D
         resolver_files::remove(Path::new(path)).map_err(|e| error("remove a resolver file", e))?;
     }
     Ok(())
+}
+
+#[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]
+pub(super) async fn intact(
+    _backend: DnsBackend,
+    _interface: &Interface,
+    _routing: &DnsRouting,
+    applied: &Applied,
+) -> Result<Option<bool>, DnsError> {
+    let files = applied
+        .files
+        .iter()
+        .all(|path| resolver_files::is_ours(path));
+    let service = match &applied.service {
+        Some(service) => {
+            let store = store()?;
+            dictionary(&store, &service.key)
+                .is_some_and(|dict| string_value(&dict, MARKER_KEY).is_some())
+        }
+        None => true,
+    };
+    Ok(Some(files && service))
+}
+
+/// Dynamic store keys whose changes are reported.
+const WATCHED_PATTERNS: [&str; 3] = [
+    "State:/Network/Service/.*/DNS",
+    "State:/Network/Global/DNS",
+    "State:/Network/Global/IPv4",
+];
+
+fn on_change(_store: SCDynamicStore, _keys: CFArray<CFString>, sender: &mut flume::Sender<()>) {
+    let _ = sender.try_send(());
+}
+
+/// A thread running a run loop with a dynamic store subscribed to
+/// [`WATCHED_PATTERNS`].
+pub(crate) struct Watcher {
+    receiver: flume::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    pub(crate) fn new() -> io::Result<Self> {
+        let (sender, receiver) = flume::bounded(1);
+        let (ready_tx, ready_rx) = flume::bounded::<bool>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("istmo-vpn-dns-watch".to_owned())
+                .spawn(move || {
+                    let store = SCDynamicStoreBuilder::new("istmo-vpn-watch")
+                        .callback_context(SCDynamicStoreCallBackContext {
+                            callout: on_change,
+                            info: sender,
+                        })
+                        .build();
+                    let Some(store) = store else {
+                        let _ = ready_tx.send(false);
+                        return;
+                    };
+                    let patterns: Vec<CFString> =
+                        WATCHED_PATTERNS.iter().map(|p| CFString::new(p)).collect();
+                    let keys: CFArray<CFString> = CFArray::from_CFTypes(&[]);
+                    let subscribed =
+                        store.set_notification_keys(&keys, &CFArray::from_CFTypes(&patterns));
+                    let Some(source) = store.create_run_loop_source().filter(|_| subscribed) else {
+                        let _ = ready_tx.send(false);
+                        return;
+                    };
+                    // SAFETY: reading the framework's constant mode name.
+                    let mode = unsafe { kCFRunLoopDefaultMode };
+                    CFRunLoop::get_current().add_source(&source, mode);
+                    let _ = ready_tx.send(true);
+                    while !stop.load(Ordering::Relaxed) {
+                        CFRunLoop::run_in_mode(mode, Duration::from_millis(500), false);
+                    }
+                })?
+        };
+        if ready_rx.recv() != Ok(true) {
+            let _ = thread.join();
+            return Err(io::Error::other("cannot subscribe to the dynamic store"));
+        }
+        Ok(Self {
+            receiver,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "same signature as the inotify watcher"
+    )]
+    pub(crate) async fn changed(&mut self) -> io::Result<()> {
+        self.receiver
+            .recv_async()
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the DNS watcher stopped"))?;
+        while self.receiver.try_recv().is_ok() {}
+        Ok(())
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }

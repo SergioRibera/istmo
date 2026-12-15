@@ -400,6 +400,44 @@ impl SystemDns {
         Ok(())
     }
 
+    /// Checks that the system still routes as applied and re-applies when
+    /// something else changed it: a DHCP renewal rewriting
+    /// `/etc/resolv.conf` or the macOS primary service's DNS, a
+    /// `NetworkManager` reconfiguration, an administrator removing NRPT
+    /// rules. Call it after every [`DnsWatcher`] or
+    /// [`NetworkMonitor`](super::NetworkMonitor) event.
+    ///
+    /// # Errors
+    ///
+    /// As [`SystemDns::update`].
+    pub async fn enforce(&mut self) -> Result<Enforcement, DnsError> {
+        let state =
+            imp::intact(self.backend, &self.interface, &self.routing, &self.applied).await?;
+        if state == Some(true) {
+            return Ok(Enforcement::Intact);
+        }
+        let routing = self.routing.clone();
+        self.update(&routing).await?;
+        Ok(if state.is_none() {
+            Enforcement::Reasserted
+        } else {
+            tracing::info!(backend = %self.backend, "system DNS was changed by something else; re-applied");
+            Enforcement::Restored
+        })
+    }
+
+    /// Notifications of changes to the system resolver configuration this
+    /// backend writes, to call [`SystemDns::enforce`] on.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the subscription.
+    pub fn watch(&self) -> io::Result<DnsWatcher> {
+        Ok(DnsWatcher {
+            inner: imp::Watcher::new()?,
+        })
+    }
+
     /// The resolvers the system used for names outside the routed domains
     /// (other links' servers, or those in effect before the resolver
     /// became the default), without the app's resolver: where it forwards
@@ -450,6 +488,59 @@ impl SystemDns {
             .remove()
             .map_err(|source| DnsError::journal(journal, source))?;
         Ok(true)
+    }
+}
+
+/// What [`SystemDns::enforce`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Enforcement {
+    /// The routing was in place.
+    Intact,
+    /// Something else had changed it; it was applied again.
+    Restored,
+    /// The backend cannot be queried (systemd-resolved), so the routing was
+    /// sent again.
+    Reasserted,
+}
+
+/// Changes to the system resolver configuration:
+///
+/// | OS | Source |
+/// | -- | ------ |
+/// | Linux | inotify on `/etc/resolv.conf` and the file it links to |
+/// | macOS | `SystemConfiguration` notifications for every service's DNS and the global DNS and IPv4 state |
+/// | Windows | registry notifications on the DNS Client parameters (NRPT included) and the TCP/IP interfaces |
+///
+/// Writes of this process are reported too; [`SystemDns::enforce`] then
+/// finds the routing intact.
+///
+/// ```no_run
+/// # async fn run(mut dns: istmo_vpn::desktop::SystemDns) -> Result<(), Box<dyn std::error::Error>> {
+/// let mut watcher = dns.watch()?;
+/// loop {
+///     watcher.changed().await?;
+///     dns.enforce().await?;
+/// }
+/// # }
+/// ```
+pub struct DnsWatcher {
+    inner: imp::Watcher,
+}
+
+impl fmt::Debug for DnsWatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DnsWatcher").finish_non_exhaustive()
+    }
+}
+
+impl DnsWatcher {
+    /// Waits for the next change.
+    ///
+    /// # Errors
+    ///
+    /// The subscription failed.
+    pub async fn changed(&mut self) -> io::Result<()> {
+        self.inner.changed().await
     }
 }
 

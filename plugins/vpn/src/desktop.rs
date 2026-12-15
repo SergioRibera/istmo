@@ -83,7 +83,9 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-pub use dns::{DnsBackend, DnsError, DnsRouting, SplitFallback, SystemDns};
+pub use dns::{
+    DnsBackend, DnsError, DnsRouting, DnsWatcher, Enforcement, SplitFallback, SystemDns,
+};
 pub use journal::Journal;
 pub use link::{BypassRoute, Gateway, LinkConfig, LinkError, LinkSetup, Recovered};
 pub use monitor::NetworkMonitor;

@@ -10,9 +10,12 @@
 //! on port 53.
 
 use std::ffi::OsStr;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::ffi::OsStrExt;
+use std::thread::JoinHandle;
 
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
 };
@@ -29,13 +32,17 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE,
-    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
-    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_NOTIFY, REG_DWORD, REG_MULTI_SZ,
+    REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+    RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
     SERVICE_CONTROL_PARAMCHANGE, SERVICE_PAUSE_CONTINUE, SERVICE_STATUS,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
 use windows_sys::core::GUID;
 
@@ -63,6 +70,9 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// An open `HKLM` key, closed on drop.
 struct Key(HKEY);
+
+// SAFETY: registry key handles may be used and closed from any thread.
+unsafe impl Send for Key {}
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -470,4 +480,168 @@ pub(super) async fn recover(record: &Record, _journal: &Journal) -> Result<(), D
     }
     refresh(policy);
     Ok(())
+}
+
+#[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]
+pub(super) async fn intact(
+    _backend: DnsBackend,
+    _interface: &Interface,
+    routing: &DnsRouting,
+    applied: &Applied,
+) -> Result<Option<bool>, DnsError> {
+    let rules = applied
+        .rules
+        .iter()
+        .all(|(parent, name)| Key::open(&format!(r"{parent}\{name}")).is_ok());
+    let server = routing.resolver().ip().to_string();
+    let name_server = applied.name_server.as_ref().is_none_or(|(path, _)| {
+        Key::open(path)
+            .is_ok_and(|key| key.get_string("NameServer").as_deref() == Some(server.as_str()))
+    });
+    Ok(Some(rules && name_server))
+}
+
+/// Keys whose subtrees hold what this backend writes.
+const WATCHED_KEYS: [&str; 4] = [
+    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
+    r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+    TCPIP,
+    TCPIP6,
+];
+
+/// An event handle closed on drop.
+struct Event(HANDLE);
+
+// SAFETY: event handles may be waited on, signalled and closed from any
+// thread.
+unsafe impl Send for Event {}
+// SAFETY: as above.
+unsafe impl Sync for Event {}
+
+impl Event {
+    fn new() -> io::Result<Self> {
+        // SAFETY: an unnamed auto-reset event, initially unset.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Opens `path` for change notifications.
+fn notify_key(path: &str) -> Option<Key> {
+    let path = wide(path);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated and `key` writable.
+    let code = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            0,
+            KEY_NOTIFY,
+            &raw mut key,
+        )
+    };
+    (code == ERROR_SUCCESS).then_some(Key(key))
+}
+
+/// Arms a one-shot notification of `key`'s subtree on `event`.
+fn arm(key: &Key, event: &Event) -> bool {
+    // SAFETY: `key` is open with KEY_NOTIFY and `event` a live event.
+    let code = unsafe {
+        RegNotifyChangeKeyValue(
+            key.0,
+            1,
+            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+            event.0,
+            1,
+        )
+    };
+    code == ERROR_SUCCESS
+}
+
+/// A thread waiting on registry notifications of [`WATCHED_KEYS`].
+pub(crate) struct Watcher {
+    receiver: flume::Receiver<()>,
+    quit: std::sync::Arc<Event>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watcher {
+    pub(crate) fn new() -> io::Result<Self> {
+        let (sender, receiver) = flume::bounded(1);
+        let quit = std::sync::Arc::new(Event::new()?);
+        let mut watched = Vec::new();
+        for path in WATCHED_KEYS {
+            if let Some(key) = notify_key(path) {
+                let event = Event::new()?;
+                if arm(&key, &event) {
+                    watched.push((key, event));
+                }
+            }
+        }
+        let thread = {
+            let quit = std::sync::Arc::clone(&quit);
+            std::thread::Builder::new()
+                .name("istmo-vpn-dns-watch".to_owned())
+                .spawn(move || {
+                    let mut handles: Vec<HANDLE> =
+                        watched.iter().map(|(_, event)| event.0).collect();
+                    handles.push(quit.0);
+                    let count = u32::try_from(handles.len()).unwrap_or(0);
+                    loop {
+                        // SAFETY: every handle is a live event owned by
+                        // this thread or by the watcher.
+                        let result =
+                            unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
+                        let index = usize::try_from(result.wrapping_sub(WAIT_OBJECT_0))
+                            .unwrap_or(usize::MAX);
+                        let Some((key, event)) = watched.get(index) else {
+                            break;
+                        };
+                        let _ = sender.try_send(());
+                        if !arm(key, event) {
+                            break;
+                        }
+                    }
+                })?
+        };
+        Ok(Self {
+            receiver,
+            quit,
+            thread: Some(thread),
+        })
+    }
+
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "same signature as the inotify watcher"
+    )]
+    pub(crate) async fn changed(&mut self) -> io::Result<()> {
+        self.receiver
+            .recv_async()
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the DNS watcher stopped"))?;
+        while self.receiver.try_recv().is_ok() {}
+        Ok(())
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // SAFETY: `quit` is a live event.
+        unsafe { SetEvent(self.quit.0) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }

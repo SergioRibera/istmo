@@ -61,10 +61,12 @@ netlink-packet-route = "0.34"
 netlink-sys = { version = "0.9", default-features = false }
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 
-# Desktop on macOS: the dynamic store for the default resolver.
+# Desktop on macOS: the dynamic store for the default resolver and its
+# change notifications (forwarded to async waiters over flume).
 [target.'cfg(target_os = "macos")'.dependencies]
 system-configuration = "0.8"
 core-foundation = "0.10"
+flume = { workspace = true }
 
 # Desktop on Windows: Wintun loaded at run time, IP Helper, the
 # registry (NRPT) and the service manager; the read waiter hands events to
