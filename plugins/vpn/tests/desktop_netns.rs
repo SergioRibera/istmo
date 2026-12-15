@@ -979,6 +979,198 @@ fn marked_sockets_bypass_a_full_tunnel() {
     async_io::block_on(link.cleanup()).unwrap();
 }
 
+/// `net.ipv4.conf.<scope>.rp_filter` in this namespace.
+fn rp_filter(scope: &str) -> u8 {
+    std::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{scope}/rp_filter"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn set_rp_filter(scope: &str, value: u8) {
+    std::fs::write(
+        format!("/proc/sys/net/ipv4/conf/{scope}/rp_filter"),
+        format!("{value}\n"),
+    )
+    .unwrap();
+}
+
+/// MAC address `phys0` gets in the reverse path tests.
+const PHYS0_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x10, 0x01];
+
+/// A UDP datagram from `source` to `socket`'s port on `192.0.2.2`, sent
+/// from the far end of the underlay (`phys0p`) as if a peer answered, so
+/// it enters the host on `phys0`. Whether `socket` gets it within half a
+/// second.
+fn reply_arrives(socket: &UdpSocket, source: Ipv4Addr, marker: &[u8]) -> bool {
+    use std::os::fd::AsRawFd;
+    let port = socket.local_addr().unwrap().port();
+    let mut packet = Vec::new();
+    let total = u16::try_from(20 + 8 + marker.len()).unwrap();
+    packet.extend_from_slice(&[0x45, 0]);
+    packet.extend_from_slice(&total.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+    packet.extend_from_slice(&source.octets());
+    packet.extend_from_slice(&[192, 0, 2, 2]);
+    let sum = packet
+        .chunks(2)
+        .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+        .sum::<u32>();
+    let folded = (sum & 0xffff) + (sum >> 16);
+    let checksum = !u16::try_from((folded & 0xffff) + (folded >> 16)).unwrap();
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    packet.extend_from_slice(&9u16.to_be_bytes());
+    packet.extend_from_slice(&port.to_be_bytes());
+    packet.extend_from_slice(&u16::try_from(8 + marker.len()).unwrap().to_be_bytes());
+    // A zero UDP checksum means "none" over IPv4.
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(marker);
+
+    let sender = capture("phys0p");
+    // SAFETY: an all-zero `sockaddr_ll` is valid; the fields set below
+    // address `phys0`'s MAC through `phys0p`.
+    let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    address.sll_family = u16::try_from(libc::AF_PACKET).unwrap();
+    address.sll_protocol = u16::try_from(libc::ETH_P_IP).unwrap().to_be();
+    address.sll_ifindex = i32::try_from(Interface::by_name("phys0p").unwrap().index()).unwrap();
+    address.sll_halen = 6;
+    address.sll_addr[..6].copy_from_slice(&PHYS0_MAC);
+    // SAFETY: `packet` and `address` are live for the call with the given
+    // lengths.
+    let sent = unsafe {
+        libc::sendto(
+            sender.as_raw_fd(),
+            packet.as_ptr().cast(),
+            packet.len(),
+            0,
+            (&raw const address).cast(),
+            u32::try_from(size_of::<libc::sockaddr_ll>()).unwrap(),
+        )
+    };
+    assert_eq!(
+        usize::try_from(sent).ok(),
+        Some(packet.len()),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buffer = [0u8; 256];
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        if let Ok((len, from)) = socket.recv_from(&mut buffer)
+            && from.ip() == IpAddr::V4(source)
+            && buffer[..len] == *marker
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn strict_reverse_path_filtering_is_loosened_on_request() {
+    if !in_netns("strict_reverse_path_filtering_is_loosened_on_request") {
+        return;
+    }
+    ip("link set lo up");
+    ip(&format!(
+        "link add phys0 address {} type veth peer name phys0p",
+        PHYS0_MAC.map(|byte| format!("{byte:02x}")).join(":")
+    ));
+    ip("addr add 192.0.2.2/24 dev phys0");
+    ip("-6 addr add 2001:db8:1::2/64 dev phys0 nodad");
+    ip("link set phys0 up");
+    ip("link set phys0p address 02:00:00:00:00:01");
+    ip("link set phys0p up");
+    ip("neigh replace 192.0.2.1 lladdr 02:00:00:00:00:01 dev phys0");
+    ip("route add default via 192.0.2.1 dev phys0");
+
+    let tun = Tun::create(&TunConfig::default().name("exit%d").offload(false)).unwrap();
+    let (interface, _queues) = tun.into_parts();
+    let full = config().route("0.0.0.0/0".parse().unwrap());
+    let link = async_io::block_on(LinkSetup::apply(&interface, &full, journal("rp-full"))).unwrap();
+    let peer = Ipv4Addr::new(198, 51, 100, 7);
+    let journal = journal("rp-filter");
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+
+    // Strict filtering, not asked to loosen it: the bypass leaves it
+    // alone and the peer's reply is dropped.
+    set_rp_filter("all", 1);
+    set_rp_filter("phys0", 0);
+    let plain = SocketBypassConfig::default();
+    assert!(!plain.loosens_rp_filter());
+    let bypass =
+        async_io::block_on(SocketBypass::new(&interface, &plain, journal.clone())).unwrap();
+    bypass.apply(&socket).unwrap();
+    assert_eq!(rp_filter("all"), 1);
+    assert!(
+        !std::fs::read_to_string(journal.path())
+            .unwrap()
+            .contains("rp-filter")
+    );
+    assert!(!reply_arrives(&socket, peer, b"strict"));
+    async_io::block_on(bypass.cleanup()).unwrap();
+
+    // Asked: the strict `all` switch goes loose (the interface's own,
+    // disabled, stays), the reply arrives, cleanup puts it back.
+    let loosen = SocketBypassConfig::default().loosen_rp_filter(true);
+    let bypass =
+        async_io::block_on(SocketBypass::new(&interface, &loosen, journal.clone())).unwrap();
+    bypass.apply(&socket).unwrap();
+    assert_eq!((rp_filter("all"), rp_filter("phys0")), (2, 0));
+    assert!(
+        std::fs::read_to_string(journal.path())
+            .unwrap()
+            .contains("rp-filter all 1")
+    );
+    assert!(reply_arrives(&socket, peer, b"loose"));
+    async_io::block_on(bypass.cleanup()).unwrap();
+    assert_eq!(rp_filter("all"), 1);
+    assert!(!journal.path().exists());
+
+    // The interface's own strict switch, after a crash: the next start
+    // restores and loosens again, `recover` alone restores.
+    set_rp_filter("all", 0);
+    set_rp_filter("phys0", 1);
+    let crashed =
+        async_io::block_on(SocketBypass::new(&interface, &loosen, journal.clone())).unwrap();
+    std::mem::forget(crashed);
+    assert_eq!((rp_filter("all"), rp_filter("phys0")), (0, 2));
+    let again =
+        async_io::block_on(SocketBypass::new(&interface, &loosen, journal.clone())).unwrap();
+    assert_eq!((rp_filter("all"), rp_filter("phys0")), (0, 2));
+    std::mem::forget(again);
+    async_io::block_on(SocketBypass::recover(&journal)).unwrap();
+    assert_eq!((rp_filter("all"), rp_filter("phys0")), (0, 1));
+    assert!(!journal.path().exists());
+
+    // A switch changed by someone else meanwhile is left as they set it.
+    let bypass =
+        async_io::block_on(SocketBypass::new(&interface, &loosen, journal.clone())).unwrap();
+    set_rp_filter("phys0", 0);
+    async_io::block_on(bypass.cleanup()).unwrap();
+    assert_eq!(rp_filter("phys0"), 0);
+
+    // Already loose or disabled: nothing to do, nothing journaled.
+    set_rp_filter("all", 2);
+    set_rp_filter("phys0", 1);
+    let bypass =
+        async_io::block_on(SocketBypass::new(&interface, &loosen, journal.clone())).unwrap();
+    assert_eq!((rp_filter("all"), rp_filter("phys0")), (2, 1));
+    assert!(
+        !std::fs::read_to_string(journal.path())
+            .unwrap()
+            .contains("rp-filter")
+    );
+    async_io::block_on(bypass.cleanup()).unwrap();
+    assert_eq!((rp_filter("all"), rp_filter("phys0")), (2, 1));
+
+    async_io::block_on(link.cleanup()).unwrap();
+}
+
 #[test]
 fn monitor_reports_route_changes() {
     if !in_netns("monitor_reports_route_changes") {

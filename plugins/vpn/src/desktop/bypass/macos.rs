@@ -7,7 +7,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
-use super::{Gateways, SocketBypassConfig};
+use super::{Gateways, RpFilterChange, SocketBypassConfig};
 use crate::desktop::Journal;
 use crate::desktop::link::LinkError;
 
@@ -105,7 +105,10 @@ impl Bypass {
     }
 
     #[expect(clippy::unnecessary_wraps, reason = "same signature on every platform")]
-    pub(super) const fn recover(_config: &SocketBypassConfig) -> Result<(), LinkError> {
+    pub(super) const fn recover(
+        _config: Option<&SocketBypassConfig>,
+        _rp_filter: &[RpFilterChange],
+    ) -> Result<(), LinkError> {
         Ok(())
     }
 }

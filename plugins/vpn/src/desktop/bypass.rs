@@ -60,16 +60,18 @@ pub struct SocketBypassConfig {
     mark: NonZeroU32,
     table: u32,
     priority: u32,
+    loosen_rp_filter: bool,
 }
 
 impl Default for SocketBypassConfig {
     /// Mark `0x69737670`, table `26995` (`0x6973`), rules from priority
-    /// 5100.
+    /// 5100, reverse path filtering left alone.
     fn default() -> Self {
         Self {
             mark: NonZeroU32::new(0x6973_7670).unwrap_or(NonZeroU32::MIN),
             table: 0x6973,
             priority: 5100,
+            loosen_rp_filter: false,
         }
     }
 }
@@ -100,6 +102,32 @@ impl SocketBypassConfig {
     pub const fn priority(mut self, priority: u32) -> Self {
         self.priority = priority;
         self
+    }
+
+    /// Linux: switch IPv4 reverse path filtering from strict to loose
+    /// where strict mode would drop the replies to bypassing sockets (see
+    /// [`SocketBypass`], "Linux reverse path filtering"). Off by default:
+    /// the bypass never touches `rp_filter` unless asked.
+    ///
+    /// When on, the bypass looks at `net.ipv4.conf.all.rp_filter` and
+    /// `net.ipv4.conf.<interface>.rp_filter` of each physical interface
+    /// it routes through (the stricter of the two applies). Only when the
+    /// result is strict (`1`) does it set the switches that are `1` to
+    /// loose (`2`), recording their previous values in the journal first;
+    /// a disabled (`0`) or already loose filter is left as it is.
+    /// [`SocketBypass::cleanup`] and [`SocketBypass::recover`] put the
+    /// recorded values back, except on a switch someone else changed
+    /// meanwhile. Ignored on macOS and Windows.
+    #[must_use]
+    pub const fn loosen_rp_filter(mut self, loosen: bool) -> Self {
+        self.loosen_rp_filter = loosen;
+        self
+    }
+
+    /// Whether the bypass loosens strict reverse path filtering.
+    #[must_use]
+    pub const fn loosens_rp_filter(&self) -> bool {
+        self.loosen_rp_filter
     }
 
     /// The firewall mark.
@@ -134,29 +162,90 @@ impl SocketBypassConfig {
         Ok(())
     }
 
-    /// Journal text recording this configuration.
-    #[cfg(any(target_os = "linux", test))]
-    fn render(&self) -> String {
-        let mut text = format!("{JOURNAL_HEADER}\n");
-        let _ = writeln!(
-            text,
-            "config {} {} {}",
-            self.mark, self.table, self.priority
-        );
-        text
-    }
-
-    /// The configuration a journal recorded; `None` for an unknown or
-    /// damaged journal.
-    fn parse(text: &str) -> Option<Self> {
-        let (_, value) = Entries::parse(text, JOURNAL_HEADER)?.find(|(key, _)| *key == "config")?;
+    /// The configuration of a journal's `config` entry; `None` when
+    /// damaged or invalid. Whether `rp_filter` was to be loosened is not
+    /// recorded: the journal lists what was actually changed.
+    fn parse(value: &str) -> Option<Self> {
         let mut parts = value.split(' ');
         let config = Self {
             mark: parts.next()?.parse().ok()?,
             table: parts.next()?.parse().ok()?,
             priority: parts.next()?.parse().ok()?,
+            loosen_rp_filter: false,
         };
         config.validate().ok().map(|()| config)
+    }
+}
+
+/// A reverse path filter switch (`net.ipv4.conf.<scope>.rp_filter`) a
+/// Linux bypass loosened, and the value it had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RpFilterChange {
+    /// `all` or an interface name.
+    scope: String,
+    previous: u8,
+}
+
+impl RpFilterChange {
+    /// Whether `scope` names a switch under `net.ipv4.conf` and nothing
+    /// else: `all` or an interface name (at most 15 bytes, no `/`, not a
+    /// dot entry, no whitespace).
+    fn valid_scope(scope: &str) -> bool {
+        !scope.is_empty()
+            && scope.len() <= 15
+            && scope != "."
+            && scope != ".."
+            && !scope.contains(['/', ' ', '\n', '\0'])
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        let (scope, previous) = value.split_once(' ')?;
+        let previous: u8 = previous.parse().ok()?;
+        (Self::valid_scope(scope) && previous <= 2).then(|| Self {
+            scope: scope.to_owned(),
+            previous,
+        })
+    }
+}
+
+/// What a bypass journal records: its configuration and the `rp_filter`
+/// switches it loosened.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Record {
+    config: Option<SocketBypassConfig>,
+    rp_filter: Vec<RpFilterChange>,
+}
+
+impl Record {
+    #[cfg(any(target_os = "linux", test))]
+    fn render(config: &SocketBypassConfig, rp_filter: &[RpFilterChange]) -> String {
+        let mut text = format!("{JOURNAL_HEADER}\n");
+        let _ = writeln!(
+            text,
+            "config {} {} {}",
+            config.mark, config.table, config.priority
+        );
+        for change in rp_filter {
+            let _ = writeln!(text, "rp-filter {} {}", change.scope, change.previous);
+        }
+        text
+    }
+
+    /// An unknown journal yields nothing; damaged entries are skipped, so
+    /// whatever is still readable is undone.
+    fn parse(text: &str) -> Self {
+        let mut record = Self::default();
+        let Some(entries) = Entries::parse(text, JOURNAL_HEADER) else {
+            return record;
+        };
+        for (key, value) in entries {
+            match key {
+                "config" => record.config = SocketBypassConfig::parse(value),
+                "rp-filter" => record.rp_filter.extend(RpFilterChange::parse(value)),
+                _ => {}
+            }
+        }
+        record
     }
 }
 
@@ -259,7 +348,8 @@ impl Gateways {
 /// (`net.ipv4.conf.<interface>.rp_filter = 1`, the stricter of `all` and
 /// the interface applies) the kernel drops them; loose mode (`2`), the
 /// default of systemd-based distributions, accepts them. IPv6 has no such
-/// filter.
+/// filter. [`SocketBypassConfig::loosen_rp_filter`] switches a strict
+/// filter to loose for the bypass's lifetime, journaled and restored.
 #[derive(Debug)]
 pub struct SocketBypass {
     tunnel: Interface,
@@ -377,7 +467,8 @@ impl SocketBypass {
         Ok(change)
     }
 
-    /// Removes the rules and table routes (Linux) and the journal. Sockets
+    /// Removes the rules and table routes (Linux), puts back the
+    /// `rp_filter` values it loosened, and removes the journal. Sockets
     /// keep their mark or interface binding; on Linux their traffic then
     /// follows the main table again.
     ///
@@ -394,9 +485,9 @@ impl SocketBypass {
         Self::remove_journal(&self.journal)
     }
 
-    /// Undoes what the run that wrote `journal` left (Linux: its rules and
-    /// every route of its table), then removes the journal. Nothing to do
-    /// without a journal.
+    /// Undoes what the run that wrote `journal` left (Linux: its rules,
+    /// every route of its table and the `rp_filter` values it loosened),
+    /// then removes the journal. Nothing to do without a journal.
     ///
     /// # Errors
     ///
@@ -413,9 +504,8 @@ impl SocketBypass {
         else {
             return Ok(());
         };
-        if let Some(config) = SocketBypassConfig::parse(&text) {
-            imp::Bypass::recover(&config)?;
-        }
+        let record = Record::parse(&text);
+        imp::Bypass::recover(record.config.as_ref(), &record.rp_filter)?;
         Self::remove_journal(journal)
     }
 
@@ -470,12 +560,19 @@ mod tests {
             .table(1000)
             .priority(200);
         assert!(config.validate().is_ok());
-        let text = config.render();
+        assert!(!config.loosens_rp_filter());
+        let text = Record::render(&config, &[]);
         assert!(text.starts_with(JOURNAL_HEADER));
-        assert_eq!(SocketBypassConfig::parse(&text), Some(config));
-        assert_eq!(SocketBypassConfig::parse("other v9\nconfig 1 2 3\n"), None);
         assert_eq!(
-            SocketBypassConfig::parse(&format!("{JOURNAL_HEADER}\nconfig 0 1000 200\n")),
+            Record::parse(&text),
+            Record {
+                config: Some(config),
+                rp_filter: Vec::new()
+            }
+        );
+        assert_eq!(Record::parse("other v9\nconfig 1 2 3\n"), Record::default());
+        assert_eq!(
+            Record::parse(&format!("{JOURNAL_HEADER}\nconfig 0 1000 200\n")).config,
             None
         );
         for table in [0, 253, 254, 255] {
@@ -498,9 +595,52 @@ mod tests {
         );
         // A journal holding an invalid configuration is not acted on.
         assert_eq!(
-            SocketBypassConfig::parse(&format!("{JOURNAL_HEADER}\nconfig 7 254 100\n")),
+            Record::parse(&format!("{JOURNAL_HEADER}\nconfig 7 254 100\n")).config,
             None
         );
+    }
+
+    #[test]
+    fn loosened_rp_filter_switches_roundtrip_through_the_journal() {
+        let config = SocketBypassConfig::default().loosen_rp_filter(true);
+        assert!(config.loosens_rp_filter());
+        let changes = vec![
+            RpFilterChange {
+                scope: "all".to_owned(),
+                previous: 1,
+            },
+            RpFilterChange {
+                scope: "wlp2s0".to_owned(),
+                previous: 1,
+            },
+        ];
+        let record = Record::parse(&Record::render(&config, &changes));
+        assert_eq!(record.rp_filter, changes);
+        // The journal records what changed, not the request.
+        assert_eq!(record.config, Some(config.loosen_rp_filter(false)));
+    }
+
+    #[test]
+    fn damaged_rp_filter_entries_are_skipped() {
+        let text = format!(
+            "{JOURNAL_HEADER}\nconfig 0 1000 200\nrp-filter ../../kernel 1\nrp-filter eth0 7\n\
+             rp-filter eth0\nrp-filter a-very-long-interface 1\nrp-filter eth1 0\n"
+        );
+        let record = Record::parse(&text);
+        // The configuration is invalid, but the readable switch is still
+        // restored.
+        assert_eq!(record.config, None);
+        assert_eq!(
+            record.rp_filter,
+            vec![RpFilterChange {
+                scope: "eth1".to_owned(),
+                previous: 0,
+            }]
+        );
+        for bad in ["", ".", "..", "a/b", "a b"] {
+            assert!(!RpFilterChange::valid_scope(bad), "{bad:?}");
+        }
+        assert!(RpFilterChange::valid_scope("all"));
     }
 
     #[test]

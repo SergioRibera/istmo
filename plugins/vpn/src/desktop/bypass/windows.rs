@@ -13,7 +13,7 @@ use windows_sys::Win32::Networking::WinSock::{
     SOCKADDR_STORAGE, SOCKET, SOCKET_ERROR, getsockname, getsockopt, setsockopt,
 };
 
-use super::{Gateways, SocketBypassConfig, ipv4_unicast_if};
+use super::{Gateways, RpFilterChange, SocketBypassConfig, ipv4_unicast_if};
 use crate::desktop::Journal;
 use crate::desktop::link::LinkError;
 
@@ -103,7 +103,10 @@ impl Bypass {
     }
 
     #[expect(clippy::unnecessary_wraps, reason = "same signature on every platform")]
-    pub(super) const fn recover(_config: &SocketBypassConfig) -> Result<(), LinkError> {
+    pub(super) const fn recover(
+        _config: Option<&SocketBypassConfig>,
+        _rp_filter: &[RpFilterChange],
+    ) -> Result<(), LinkError> {
         Ok(())
     }
 }

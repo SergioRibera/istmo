@@ -11,12 +11,19 @@
 //!
 //! Routes of the tunnel more specific than `/1` (the mesh prefixes) still
 //! capture marked packets; those only loop back into the tunnel.
+//!
+//! Replies to marked sockets arrive on the physical interface from
+//! addresses the main table routes into the tunnel, which strict reverse
+//! path filtering drops. On request the bypass loosens it (journaled
+//! before every write, restored on cleanup and recovery).
 
+use std::fs;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::path::{Path, PathBuf};
 
-use super::{Gateways, SocketBypassConfig};
+use super::{Gateways, Record, RpFilterChange, SocketBypassConfig};
 use crate::desktop::link::{LinkError, MarkAction, MarkRule, Rtnetlink};
 use crate::desktop::{Interface, IpPrefix, Journal};
 
@@ -33,6 +40,18 @@ const SUPPRESS_PREFIX_LEN: u32 = 1;
 /// A removal of a rule that keeps succeeding stops after this many: the
 /// kernel keeps duplicate rules, and a crashed run may have left a few.
 const MAX_DUPLICATES: usize = 16;
+
+/// The IPv4 per-interface switches; `rp_filter` lives in each.
+const IPV4_CONF: &str = "/proc/sys/net/ipv4/conf";
+
+/// `rp_filter` values: strict drops packets whose source the receiving
+/// interface would not route back to; loose only asks for any route.
+const RP_FILTER_STRICT: u8 = 1;
+const RP_FILTER_LOOSE: u8 = 2;
+
+/// The switch that applies to every interface (the stricter of it and the
+/// interface's own wins).
+const RP_FILTER_ALL: &str = "all";
 
 /// A default route in the bypass's table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +114,14 @@ fn rules(config: &SocketBypassConfig) -> Vec<MarkRule> {
         .collect()
 }
 
-/// The rules and the table routes this process installed.
+/// The rules, the table routes and the loosened `rp_filter` switches
+/// this process installed.
 #[derive(Debug)]
 pub(super) struct Bypass {
     backend: Rtnetlink,
     routes: Vec<TableRoute>,
+    journal: Journal,
+    rp_filter: Vec<RpFilterChange>,
 }
 
 impl Bypass {
@@ -111,12 +133,14 @@ impl Bypass {
         gateways: &Gateways,
     ) -> Result<Self, LinkError> {
         journal
-            .write(&config.render())
+            .write(&Record::render(config, &[]))
             .map_err(|source| LinkError::journal(journal, source))?;
         let backend = Rtnetlink::open().map_err(|source| LinkError::os("open", "", source))?;
         let mut bypass = Self {
             backend,
             routes: Vec::new(),
+            journal: journal.clone(),
+            rp_filter: Vec::new(),
         };
         let installed = bypass.follow(config, gateways).and_then(|_| {
             rules(config)
@@ -142,8 +166,9 @@ impl Bypass {
             .map_err(|source| LinkError::os("add socket bypass rule", rule.priority, source))
     }
 
-    /// Moves the table's default routes to `gateways`. Returns whether a
-    /// route changed.
+    /// Moves the table's default routes to `gateways` and, when asked,
+    /// loosens strict reverse path filtering on the IPv4 gateway's
+    /// interface. Returns whether a route changed.
     pub(super) fn follow(
         &mut self,
         config: &SocketBypassConfig,
@@ -191,7 +216,70 @@ impl Bypass {
             self.routes.push(route);
             changed = true;
         }
+        if config.loosen_rp_filter {
+            self.loosen_rp_filter(config, gateways)?;
+        }
         Ok(changed)
+    }
+
+    /// Sets the switches that make the IPv4 gateway interface's filter
+    /// strict to loose. Interfaces loosened before stay loose until the
+    /// bypass is removed.
+    fn loosen_rp_filter(
+        &mut self,
+        config: &SocketBypassConfig,
+        gateways: &Gateways,
+    ) -> Result<(), LinkError> {
+        let Some(gateway) = &gateways.v4 else {
+            return Ok(());
+        };
+        let interface = gateway.interface().name();
+        if !RpFilterChange::valid_scope(interface) {
+            tracing::warn!(%interface, "reverse path filtering left alone: unexpected interface name");
+            return Ok(());
+        }
+        let all = read_rp_filter(RP_FILTER_ALL)?;
+        let own = read_rp_filter(interface)?;
+        if all.max(own) != RP_FILTER_STRICT {
+            return Ok(());
+        }
+        for (scope, previous) in [(RP_FILTER_ALL, all), (interface, own)] {
+            if previous == RP_FILTER_STRICT {
+                self.loosen_switch(config, scope, previous)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `scope`'s value in the journal, then sets it to loose.
+    fn loosen_switch(
+        &mut self,
+        config: &SocketBypassConfig,
+        scope: &str,
+        previous: u8,
+    ) -> Result<(), LinkError> {
+        self.rp_filter.push(RpFilterChange {
+            scope: scope.to_owned(),
+            previous,
+        });
+        self.save(config)?;
+        if let Err(source) = write_rp_filter(scope, RP_FILTER_LOOSE) {
+            self.rp_filter.pop();
+            self.save(config)?;
+            return Err(LinkError::os(
+                "loosen reverse path filtering",
+                rp_filter_path(scope).display(),
+                source,
+            ));
+        }
+        tracing::info!(%scope, previous, "reverse path filtering loosened for the socket bypass");
+        Ok(())
+    }
+
+    fn save(&self, config: &SocketBypassConfig) -> Result<(), LinkError> {
+        self.journal
+            .write(&Record::render(config, &self.rp_filter))
+            .map_err(|source| LinkError::journal(&self.journal, source))
     }
 
     /// Sets the mark on `socket`.
@@ -224,19 +312,93 @@ impl Bypass {
         }
     }
 
-    /// Removes the rules, then empties the table.
+    /// Removes the rules, empties the table and restores `rp_filter`.
     pub(super) fn uninstall(&mut self, config: &SocketBypassConfig) -> Result<(), LinkError> {
         let removed = remove_everything(&mut self.backend, config);
         self.routes.clear();
-        removed
+        let restored = restore_rp_filter(&self.rp_filter);
+        if restored.is_ok() {
+            self.rp_filter.clear();
+        }
+        removed.and(restored)
     }
 
-    /// Removes what a run with `config` left: its rules and every route of
-    /// its table.
-    pub(super) fn recover(config: &SocketBypassConfig) -> Result<(), LinkError> {
-        let mut backend = Rtnetlink::open().map_err(|source| LinkError::os("open", "", source))?;
-        remove_everything(&mut backend, config)
+    /// Removes what a run left: the rules and every route of the table of
+    /// its `config` (when the journal still names a valid one), and puts
+    /// back the `rp_filter` values it recorded.
+    pub(super) fn recover(
+        config: Option<&SocketBypassConfig>,
+        rp_filter: &[RpFilterChange],
+    ) -> Result<(), LinkError> {
+        let removed = config.map_or(Ok(()), |config| {
+            let mut backend =
+                Rtnetlink::open().map_err(|source| LinkError::os("open", "", source))?;
+            remove_everything(&mut backend, config)
+        });
+        let restored = restore_rp_filter(rp_filter);
+        removed.and(restored)
     }
+}
+
+fn rp_filter_path(scope: &str) -> PathBuf {
+    Path::new(IPV4_CONF).join(scope).join("rp_filter")
+}
+
+fn read_rp_filter(scope: &str) -> Result<u8, LinkError> {
+    let path = rp_filter_path(scope);
+    let text = fs::read_to_string(&path)
+        .map_err(|source| LinkError::os("read reverse path filtering", path.display(), source))?;
+    text.trim().parse().map_err(|_| {
+        LinkError::os(
+            "read reverse path filtering",
+            path.display(),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected value {text:?}"),
+            ),
+        )
+    })
+}
+
+fn write_rp_filter(scope: &str, value: u8) -> io::Result<()> {
+    fs::write(rp_filter_path(scope), format!("{value}\n"))
+}
+
+/// Puts the recorded values back, last change first. A switch that is no
+/// longer loose was changed by someone else since and is left alone; one
+/// whose interface is gone needs nothing. The first failure after trying
+/// them all.
+fn restore_rp_filter(changes: &[RpFilterChange]) -> Result<(), LinkError> {
+    let mut first = None;
+    for change in changes.iter().rev() {
+        let path = rp_filter_path(&change.scope);
+        let current = match fs::read_to_string(&path) {
+            Ok(text) => text.trim().parse::<u8>().ok(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                first.get_or_insert_with(|| {
+                    LinkError::os("read reverse path filtering", path.display(), source)
+                });
+                continue;
+            }
+        };
+        if current != Some(RP_FILTER_LOOSE) {
+            tracing::info!(scope = %change.scope, ?current, "reverse path filtering changed by someone else; left as is");
+            continue;
+        }
+        match write_rp_filter(&change.scope, change.previous) {
+            Ok(()) => {
+                tracing::info!(scope = %change.scope, value = change.previous, "reverse path filtering restored");
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                let error = LinkError::os("restore reverse path filtering", path.display(), source);
+                tracing::warn!(%error, "cannot restore reverse path filtering");
+                first.get_or_insert(error);
+            }
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// Every rule of `config` (with its duplicates) and every route of its
