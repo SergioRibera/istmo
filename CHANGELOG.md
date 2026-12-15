@@ -547,6 +547,17 @@
 
 ### Fixed
 
+- `istmo-build`: `istmo-plugins.yml` no longer depends on the machine.
+  Plugin `native/ios/` directories (and extension sources from them)
+  were named by a path from the app's iOS directory into the Cargo
+  registry, a git checkout or a sibling path dependency, which changed
+  with the Cargo home and the checkout's depth and broke Xcode builds
+  from another clone, worktree or CI runner. They are now copied to
+  `ios/.istmo/plugins/<group>/` (regenerated, already ignored by git,
+  rewritten only when a file changes, stale copies removed) and the
+  fragment names the copies. Regenerate with a cargo build and commit
+  the new fragment.
+
 - `istmo-build`: the Windows install script writes `env` as the service
   key's `Environment` `REG_MULTI_SZ` value, which the Service Control
   Manager reads, instead of an `Environment` subkey it ignores.
@@ -572,6 +583,10 @@
 
 - `istmo-build`: `DesktopServiceContract` is `#[non_exhaustive]`; build
   it with `DesktopServiceContract::new` and set fields.
+
+- `istmo-build`: `ios_project::FragmentInputs::plugin_dirs` takes the
+  `StagedNativeDir`s `IosProject::stage_native_dirs` returns instead of
+  `(name, dir)` pairs.
 
 - The `istmo:plugins` blocks of `Info.plist` and the entitlements are
   emptied once no plugin fragment or app key is left; they used to keep

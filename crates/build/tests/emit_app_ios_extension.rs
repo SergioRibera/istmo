@@ -47,6 +47,12 @@ struct Handover {
 }
 
 fn handover(features: &[&str]) -> Handover {
+    handover_from(&vpn_plugin(), features)
+}
+
+/// [`handover`] with the native directories read from `native_root`, a
+/// copy of the plugin's `native/` tree wherever Cargo would unpack it.
+fn handover_from(native_root: &Path, features: &[&str]) -> Handover {
     let vpn = vpn_plugin();
     let on = FeatureSet::only(features.iter().copied());
     let manifest = Manifest::from_path_with_features(vpn.join("istmo.toml"), &on).unwrap();
@@ -69,14 +75,17 @@ fn handover(features: &[&str]) -> Handover {
         .collect();
     Handover {
         contracts,
-        ios_dirs: native_dirs(&vpn, "ios", &on),
-        android_dirs: native_dirs(&vpn, "android", &on),
+        ios_dirs: native_dirs(native_root, "ios", &on),
+        android_dirs: native_dirs(native_root, "android", &on),
         manifest,
     }
 }
 
 fn emit(root: &Path, features: &[&str]) -> Handover {
-    let handover = handover(features);
+    emit_handover(root, handover(features))
+}
+
+fn emit_handover(root: &Path, handover: Handover) -> Handover {
     let id = handover.manifest.primary_id().to_owned();
     emit_app_with(AppOpts {
         root: Some(root.to_path_buf()),
@@ -144,6 +153,14 @@ fn packet_tunnel_target_is_generated_and_embedded() {
     }
     // The app's own backend is not part of the extension.
     assert!(!yaml.contains("VpnBackendImpl.swift"), "{yaml}");
+    // Plugin sources are named through their copies inside the project.
+    assert!(
+        yaml.contains(
+            "      - path: \"../.istmo/plugins/istmo.vpn-tunnel/IstmoPacketTunnelProvider.swift\"\n"
+        ),
+        "{yaml}"
+    );
+    assert!(!yaml.contains("native/"), "{yaml}");
     let plist = plist.unwrap();
     assert!(plist.contains("<string>com.apple.networkextension.packet-tunnel</string>"));
     assert!(plist.contains("<string>$(PRODUCT_MODULE_NAME).IstmoPacketTunnelProvider</string>"));
@@ -212,8 +229,14 @@ fn dns_settings_alone_brings_only_its_own_native_pieces() {
     ] {
         assert!(!entitlements.contains(other), "{other} in {entitlements}");
     }
-    assert!(yaml.contains("native/features/dns-settings/ios"), "{yaml}");
-    assert!(!yaml.contains("features/tunnel"), "{yaml}");
+    assert!(
+        yaml.contains(
+            "      - path: \"../.istmo/plugins/istmo.vpn.dns_settings-dns-settings\"\n        \
+             name: istmo.vpn.dns_settings-dns-settings\n"
+        ),
+        "{yaml}"
+    );
+    assert!(!yaml.contains("-tunnel\n"), "{yaml}");
 
     let android = android_manifests(&handover);
     assert!(!android.contains("VpnService"), "{android}");
@@ -266,8 +289,8 @@ fn dns_proxy_target_is_generated_from_the_feature_dirs() {
 
     for expected in [
         "  \"DemoDNSProxy\":\n    type: app-extension\n",
-        "features/flow-proxy/ios/IstmoProxyProviders.swift\"\n",
-        "features/flow-proxy/ios/IstmoFlowPump.swift\"\n",
+        "      - path: \"../.istmo/plugins/istmo.vpn.flow_proxy-flow-proxy/IstmoProxyProviders.swift\"\n",
+        "      - path: \"../.istmo/plugins/istmo.vpn.flow_proxy-flow-proxy/IstmoFlowPump.swift\"\n",
         "      - path: \"Plugins/ProxyProvider/Generated\"\n",
         "        PRODUCT_BUNDLE_IDENTIFIER: \"dev.istmo.demo.dns-proxy\"\n",
     ] {
@@ -287,4 +310,64 @@ fn dns_proxy_target_is_generated_from_the_feature_dirs() {
         !app_entitlements.contains("app-proxy-provider"),
         "{app_entitlements}"
     );
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The plugin unpacked by Cargo on two machines (registry and git
+/// checkout, different Cargo homes) and the app checked out at two
+/// depths: the committed fragment is the same, and names only paths
+/// inside the iOS project.
+#[test]
+fn fragment_does_not_depend_on_cargo_home_or_checkout_depth() {
+    let base = std::env::temp_dir().join(format!("istmo-ios-portable-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let plugin_homes = [
+        base.join("home-a/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/istmo-vpn-0.1.0"),
+        base.join("deep/er/home-b/.cargo/git/checkouts/istmo-825a331e2f073a26/3b28986/plugins/vpn"),
+    ];
+    let app_roots = [base.join("w1/app"), base.join("x/y/z/worktrees/w2/app")];
+    let mut fragments = Vec::new();
+    let mut copies = Vec::new();
+    for (plugin, app) in plugin_homes.iter().zip(&app_roots) {
+        copy_tree(&vpn_plugin().join("native"), &plugin.join("native"));
+        let scratch_root = scratch(&format!("portable-{}", fragments.len()));
+        copy_tree(&scratch_root, app);
+        let _ = fs::remove_dir_all(&scratch_root);
+        fs::write(
+            app.join("istmo.toml"),
+            "[app]\nid = \"dev.istmo.demo\"\n\n[[app.ios_extension]]\npoint = \"packet-tunnel\"\n\
+             crate = \"tunnel\"\n",
+        )
+        .unwrap();
+        emit_handover(app, handover_from(plugin, &["tunnel"]));
+        fragments.push(fs::read_to_string(app.join("ios/Demo/istmo-plugins.yml")).unwrap());
+        copies.push(
+            fs::read_to_string(
+                app.join("ios/.istmo/plugins/istmo.vpn-tunnel/IstmoPacketTunnelProvider.swift"),
+            )
+            .unwrap(),
+        );
+    }
+    let original = fs::read_to_string(
+        vpn_plugin().join("native/features/tunnel/ios/IstmoPacketTunnelProvider.swift"),
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&base);
+
+    assert_eq!(fragments[0], fragments[1]);
+    assert!(!fragments[0].contains(".cargo"), "{}", fragments[0]);
+    assert!(!fragments[0].contains("../.."), "{}", fragments[0]);
+    assert_eq!(copies, [original.clone(), original]);
 }

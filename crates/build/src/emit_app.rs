@@ -38,7 +38,7 @@ use crate::handover::{
     collect_dep_native_deps, collect_dep_native_dirs,
 };
 use crate::ios_extension::{PluginExtensionDir, ResolvedExtension};
-use crate::ios_project::{FragmentInputs, IosProject};
+use crate::ios_project::{FragmentInputs, IosProject, StagedNativeDir};
 use crate::launcher_actions::LauncherActions;
 use crate::manifest::{IstmoToml, Manifest, PluginEntry};
 use crate::native_deps::{NativeDeps, SwiftRepository};
@@ -642,7 +642,14 @@ impl<'a> AppPass<'a> {
                 .write_ios_resources(&project.notification_sounds_path()),
         )
         .flatten();
-        let extensions = self.resolve_ios_extensions(app_dir, &native_dirs);
+        // Extension sources resolve against the copies too, so no path in
+        // the fragment leads out of the project.
+        let staged_dirs = project.stage_native_dirs(&native_dirs);
+        let staged_pairs: Vec<(String, PathBuf)> = staged_dirs
+            .iter()
+            .map(|staged| (staged.links().to_owned(), staged.dir().to_path_buf()))
+            .collect();
+        let extensions = self.resolve_ios_extensions(app_dir, &staged_pairs);
         sync_ios_project(
             &project,
             &IosSync {
@@ -652,6 +659,7 @@ impl<'a> AppPass<'a> {
                 plugins_subdir: &self.ios_plugins_subdir,
                 registry,
                 native_dirs: &native_dirs,
+                staged_dirs: &staged_dirs,
                 dep_manifests,
                 asset_folder: asset_folder.as_deref(),
                 notification_sounds: notification_sounds.as_deref(),
@@ -975,7 +983,10 @@ struct IosSync<'a> {
     rust_entry: bool,
     plugins_subdir: &'a str,
     registry: &'a [RegistryEntry],
+    /// The linked `native/ios/` directories, where they are.
     native_dirs: &'a [(String, PathBuf)],
+    /// Their copies inside the project, named by the fragment.
+    staged_dirs: &'a [StagedNativeDir],
     dep_manifests: &'a [Manifest],
     asset_folder: Option<&'a Path>,
     /// `ios/.istmo/NotificationSounds`, when it holds a sound or the channel list.
@@ -1013,7 +1024,7 @@ fn sync_ios_project(project: &IosProject, sync: &IosSync<'_>) {
     project.write_xcodegen_fragment(
         sync.app,
         &FragmentInputs {
-            plugin_dirs: sync.native_dirs,
+            plugin_dirs: sync.staged_dirs,
             plugin_min_ios: plugin_min_ios.as_ref(),
             asset_folder: sync.asset_folder,
             notification_sounds: sync.notification_sounds,

@@ -14,6 +14,10 @@
 //!   folder, plus one target per `[[app.ios_extension]]`
 //!   ([`crate::ios_extension`]) with its `Info.plist` and entitlements
 //!   under `.istmo/extensions/<name>/`.
+//! - `.istmo/plugins/<group>/` holds copies of the linked plugins'
+//!   `native/ios/` directories ([`IosProject::stage_native_dirs`]), so
+//!   the fragment names paths inside the project rather than into the
+//!   Cargo home.
 //!
 //! Hand-made Xcode projects base their target configuration on
 //! `Istmo.xcconfig` and add `build-rust.sh` as a Run Script phase.
@@ -27,6 +31,10 @@ use crate::emit_app::{relativise, write_if_changed};
 use crate::ios_extension::ResolvedExtension;
 use crate::min_versions::OsVersion;
 use crate::native_deps::SwiftRepository;
+
+mod native_sources;
+
+pub use native_sources::{NATIVE_SOURCES_DIR, StagedNativeDir};
 
 /// Generated directory, relative to the iOS project root.
 pub const IOS_GENERATED_DIR: &str = ".istmo";
@@ -49,8 +57,9 @@ const RUNTIME_PACKAGE: &str = "IstmoRuntime";
 /// The iOS-specific inputs of [`IosProject::write_xcodegen_fragment`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FragmentInputs<'a> {
-    /// The linked plugins' `native/ios/` directories.
-    pub plugin_dirs: &'a [(String, PathBuf)],
+    /// The linked plugins' `native/ios/` directories, as copied into the
+    /// project by [`IosProject::stage_native_dirs`].
+    pub plugin_dirs: &'a [StagedNativeDir],
     /// The strictest plugin `[min_versions] ios` and the plugin requiring
     /// it, checked again from Xcode.
     pub plugin_min_ios: Option<&'a (OsVersion, String)>,
@@ -210,11 +219,16 @@ impl IosProject {
         if has_sources {
             yaml.push_str("    sources:\n");
         }
-        for (name, dir) in plugin_dirs {
+        for staged in plugin_dirs {
             // xcodegen resolves `path:` relative to the file declaring it;
-            // a relative path keeps the fragment portable across machines.
-            writeln!(yaml, "      - path: {}", yaml_string(&relative(dir))).ok();
-            writeln!(yaml, "        name: {}", native_group_name(name, dir)).ok();
+            // the copies sit at the same place relative to it everywhere.
+            writeln!(
+                yaml,
+                "      - path: {}",
+                yaml_string(&relative(staged.dir()))
+            )
+            .ok();
+            writeln!(yaml, "        name: {}", staged.group()).ok();
             yaml.push_str("        type: group\n");
             yaml.push_str("        createIntermediateGroups: true\n");
             yaml.push_str("        excludes:\n");

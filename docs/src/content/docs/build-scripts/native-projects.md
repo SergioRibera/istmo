@@ -193,7 +193,14 @@ under `ios/.istmo/`:
 - `Assets.xcassets/IstmoAppIcon.appiconset` when `[app.icon] image` is set;
 - `Assets/` — every app and plugin `[[assets]]` entry (plugin ones under
   `Assets/plugin-<id>/`), shipped as one folder reference so the files
-  land at `<bundle>/Assets/…`, where `istmo::assets` reads them.
+  land at `<bundle>/Assets/…`, where `istmo::assets` reads them;
+- `plugins/<group>/` — a copy of every linked plugin's `native/ios/`
+  (and enabled `native/features/<feature>/ios/`) directory. The
+  fragment names these copies instead of the crates in the Cargo
+  registry or a git checkout, so it holds only paths inside `ios/` and
+  is the same on every machine and checkout. Files are rewritten only
+  when they change, and copies of plugins no longer linked are removed.
+  Edit plugin sources in the plugin crate: the copies are overwritten.
 
 With xcodegen, include the fragment — it carries the plugin sources, the
 same build settings, the pre-build phase and the asset folder:
@@ -294,5 +301,8 @@ ios/*/Plugins/IstmoPluginRegistry.swift
 A directory you share with hand-written code (an explicit
 `android_package`, a seeded `<T>BackendImpl`) is never marked.
 
-Commit `istmo-plugins.yml` if your `project.yml` includes it and you
-want `xcodegen generate` to work before the first cargo build.
+Commit `istmo-plugins.yml` if your `project.yml` includes it: it names
+only paths inside `ios/`, so it does not change between machines,
+worktrees or CI. The plugin sources it names live in `ios/.istmo/plugins/`,
+which the build script fills, so on a fresh checkout run a cargo build
+(`cargo check` is enough) before `xcodegen generate`.
