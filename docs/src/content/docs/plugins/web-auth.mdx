@@ -57,6 +57,11 @@ this flow, `Timeout` after `SignInOptions::timeout`. When the provider
 refuses (`error=access_denied`), `code()` fails with `MissingCode` and
 `callback.provider_error()` gives its error, description and URI.
 
+The authorization URL must be `https`. On desktop, `http` is also taken
+when the host is a loopback address (`127.0.0.0/8`, `[::1]`,
+`localhost`), for a provider running on the same machine in development
+and tests.
+
 `SignInOptions::ephemeral` starts a browser session that does not share
 cookies with the user's browser: use it for "sign in with another
 account", leave it off for single sign-on.
