@@ -78,6 +78,7 @@ jobs:
         run: |
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh vpn
+          SKIP_KOTLIN=1 scripts/check-plugin-native.sh clipboard
 
   kotlin-goldens:
     runs-on: ubuntu-latest
@@ -108,6 +109,7 @@ jobs:
           scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
           scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel \
             dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
+          scripts/check-plugin-native.sh clipboard dev.istmo.plugins.clipboard clipboard
       - name: Notifications Android backend (vectors, coalescer, android.jar compile)
         # ANDROID_HOME is preinstalled on the GitHub Ubuntu runners.
         run: KOTLIN_CLASSPATH="$RUNNER_TEMP/coroutines.jar" plugins/notifications/tests/native/android/check.sh

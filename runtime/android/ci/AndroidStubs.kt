@@ -28,6 +28,7 @@ open class Context {
         const val NOTIFICATION_SERVICE: String = "notification"
         const val CONNECTIVITY_SERVICE: String = "connectivity"
         const val VPN_MANAGEMENT_SERVICE: String = "vpn_management"
+        const val CLIPBOARD_SERVICE: String = "clipboard"
     }
 }
 
