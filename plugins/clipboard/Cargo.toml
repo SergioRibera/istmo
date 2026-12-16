@@ -1,0 +1,46 @@
+[package]
+name = "istmo-clipboard"
+version = "0.1.1-alpha.11"
+description = "Clipboard text for the istmo framework, with sensitive copies kept out of clipboard history, sync and previews, and an optional clear after a timeout."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src", "/build.rs", "/istmo.toml", "/native", "/README.md", "/LICENSE*"]
+keywords = ["istmo", "clipboard", "pasteboard", "password", "mobile"]
+categories = ["os", "api-bindings"]
+links = "istmo_clipboard"
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+# Wayland through the data-control protocols (wl-clipboard-rs), falling
+# back to X11; Windows through clipboard-win. No image support: text only.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# `seq_num` (`GetClipboardSequenceNumber`), without unsafe: whether the
+# clipboard still holds our copy. Already in the tree through arboard.
+clipboard-win = { version = "5.4", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# NSPasteboard directly: arboard has no `currentHostOnly`, transient type
+# or change count.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+pollster = { workspace = true }
+
+[lints]
+workspace = true

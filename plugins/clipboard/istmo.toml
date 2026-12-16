@@ -1,0 +1,18 @@
+[plugin]
+id = "istmo.clipboard"
+client_type = "::istmo_clipboard::ClipboardClient"
+android_package = "dev.istmo.plugins.clipboard"
+default_deployment = "local"
+# `ClipboardManager` comes from a Context; the backend keeps the
+# application context.
+android_backend = "dev.istmo.plugins.clipboard.ClipboardBackendImpl"
+android_backend_arg = "context"
+
+[min_versions]
+# `ClipDescription.setExtras` (the sensitive flag) needs API 24 and is
+# skipped below it; `clearPrimaryClip` needs API 28 and is replaced by an
+# empty clip below it. Nothing newer than the runtime's own floor.
+android = 21
+# `UIPasteboard.setItems(_:options:)` with `localOnly` / `expirationDate`
+# is iOS 10; the Swift runtime package floor is iOS 14.
+ios = "14.0"

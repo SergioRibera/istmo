@@ -27,6 +27,7 @@ members = [
     "plugins/share",
     "plugins/barcode-scanner",
     "plugins/opener",
+    "plugins/clipboard",
     "plugins/camera",
     "plugins/dnd",
     "plugins/webview",
