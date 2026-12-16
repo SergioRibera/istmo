@@ -21,9 +21,9 @@ the app's `build.rs`.
 
 ```toml
 [dependencies]
-istmo-share = "0.1.1-alpha.11"
+istmo-share = "0.1.1-alpha.12"
 # `ShareFile::from_picked` for files from istmo-file-picker:
-# istmo-share = { version = "0.1.1-alpha.11", features = ["file-picker"] }
+# istmo-share = { version = "0.1.1-alpha.12", features = ["file-picker"] }
 ```
 
 ## Usage

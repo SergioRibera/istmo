@@ -34,7 +34,7 @@ agrega piezas nativas.
 ```toml
 [dependencies]
 # Solo las primitivas de escritorio: ninguna feature móvil.
-istmo-vpn = { version = "0.1.1-alpha.11", default-features = false }
+istmo-vpn = { version = "0.1.1-alpha.12", default-features = false }
 ```
 
 La E/S no depende de un executor, como el resto de istmo: las colas del
@@ -153,7 +153,7 @@ en el driver de E/S del runtime actual; sus mitades tienen los mismos
 métodos que `TunReader` / `TunWriter`:
 
 ```toml
-istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["tokio"] }
+istmo-vpn = { version = "0.1.1-alpha.12", default-features = false, features = ["tokio"] }
 ```
 
 ```rust

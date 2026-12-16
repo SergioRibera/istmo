@@ -32,7 +32,7 @@ no native pieces.
 ```toml
 [dependencies]
 # Only the desktop primitives: no mobile feature.
-istmo-vpn = { version = "0.1.1-alpha.11", default-features = false }
+istmo-vpn = { version = "0.1.1-alpha.12", default-features = false }
 ```
 
 The I/O is executor-agnostic, like the rest of istmo: tunnel queues wait
@@ -148,7 +148,7 @@ queue with the current runtime's I/O driver; its halves have the same
 methods as `TunReader` / `TunWriter`:
 
 ```toml
-istmo-vpn = { version = "0.1.1-alpha.11", default-features = false, features = ["tokio"] }
+istmo-vpn = { version = "0.1.1-alpha.12", default-features = false, features = ["tokio"] }
 ```
 
 ```rust

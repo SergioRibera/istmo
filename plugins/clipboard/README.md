@@ -20,7 +20,7 @@ Android API 21 and iOS 14.0 are the plugin's `[min_versions]`.
 
 ```toml
 [dependencies]
-istmo-clipboard = "0.1.1-alpha.11"
+istmo-clipboard = "0.1.1-alpha.12"
 ```
 
 ## Usage
