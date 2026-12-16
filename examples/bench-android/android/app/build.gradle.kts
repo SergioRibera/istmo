@@ -47,6 +47,6 @@ android {
 }
 
 dependencies {
-    implementation("io.github.sergioribera:istmo-runtime:0.1.1-alpha.12")
+    implementation("io.github.sergioribera:istmo-runtime:0.1.1-alpha.13")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }

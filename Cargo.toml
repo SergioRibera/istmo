@@ -95,34 +95,34 @@ syn = { version = "2", default-features = false, features = [
 jni = { version = "0.21", default-features = false }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
-istmo-core = { path = "crates/core", version = "0.1.1-alpha.12" }
-istmo-build = { path = "crates/build", version = "0.1.1-alpha.12" }
-istmo-macros = { path = "crates/macros", version = "0.1.1-alpha.12" }
-istmo-media = { path = "crates/media", version = "0.1.1-alpha.12" }
-istmo-menu = { path = "crates/menu", version = "0.1.1-alpha.12" }
+istmo-core = { path = "crates/core", version = "0.1.1-alpha.13" }
+istmo-build = { path = "crates/build", version = "0.1.1-alpha.13" }
+istmo-macros = { path = "crates/macros", version = "0.1.1-alpha.13" }
+istmo-media = { path = "crates/media", version = "0.1.1-alpha.13" }
+istmo-menu = { path = "crates/menu", version = "0.1.1-alpha.13" }
 # Default features off: the facade forwards exactly one activity flavor.
-istmo-android = { path = "crates/android", version = "0.1.1-alpha.12", default-features = false }
-istmo-ios = { path = "crates/ios", version = "0.1.1-alpha.12" }
-istmo-plugins = { path = "crates/plugins", version = "0.1.1-alpha.12" }
-istmo-plugins-schema = { path = "crates/plugins-schema", version = "0.1.1-alpha.12" }
-istmo-window = { path = "crates/window", version = "0.1.1-alpha.12" }
+istmo-android = { path = "crates/android", version = "0.1.1-alpha.13", default-features = false }
+istmo-ios = { path = "crates/ios", version = "0.1.1-alpha.13" }
+istmo-plugins = { path = "crates/plugins", version = "0.1.1-alpha.13" }
+istmo-plugins-schema = { path = "crates/plugins-schema", version = "0.1.1-alpha.13" }
+istmo-window = { path = "crates/window", version = "0.1.1-alpha.13" }
 
-istmo-google-sign-in = { path = "plugins/google-sign-in", version = "0.1.1-alpha.12" }
-istmo-data-store = { path = "plugins/data-store", version = "0.1.1-alpha.12" }
-istmo-live-activity = { path = "plugins/live-activity", version = "0.1.1-alpha.12" }
-istmo-pen = { path = "plugins/istmo-pen", version = "0.1.1-alpha.12" }
-istmo-file-picker = { path = "plugins/file-picker", version = "0.1.1-alpha.12" }
-istmo-share = { path = "plugins/share", version = "0.1.1-alpha.12" }
-istmo-dnd = { path = "plugins/dnd", version = "0.1.1-alpha.12" }
-istmo-webview = { path = "plugins/webview", version = "0.1.1-alpha.12" }
-istmo-biometric = { path = "plugins/biometric", version = "0.1.1-alpha.12" }
-istmo-camera = { path = "plugins/camera", version = "0.1.1-alpha.12" }
-istmo-tray = { path = "plugins/tray", version = "0.1.1-alpha.12" }
-istmo-notifications = { path = "plugins/notifications", version = "0.1.1-alpha.12" }
+istmo-google-sign-in = { path = "plugins/google-sign-in", version = "0.1.1-alpha.13" }
+istmo-data-store = { path = "plugins/data-store", version = "0.1.1-alpha.13" }
+istmo-live-activity = { path = "plugins/live-activity", version = "0.1.1-alpha.13" }
+istmo-pen = { path = "plugins/istmo-pen", version = "0.1.1-alpha.13" }
+istmo-file-picker = { path = "plugins/file-picker", version = "0.1.1-alpha.13" }
+istmo-share = { path = "plugins/share", version = "0.1.1-alpha.13" }
+istmo-dnd = { path = "plugins/dnd", version = "0.1.1-alpha.13" }
+istmo-webview = { path = "plugins/webview", version = "0.1.1-alpha.13" }
+istmo-biometric = { path = "plugins/biometric", version = "0.1.1-alpha.13" }
+istmo-camera = { path = "plugins/camera", version = "0.1.1-alpha.13" }
+istmo-tray = { path = "plugins/tray", version = "0.1.1-alpha.13" }
+istmo-notifications = { path = "plugins/notifications", version = "0.1.1-alpha.13" }
 
 [package]
 name = "istmo"
-version = "0.1.1-alpha.12"
+version = "0.1.1-alpha.13"
 description = "Rust ↔ mobile native interop framework — write shared Rust code, ship it to Android + iOS through a typed plugin contract."
 edition.workspace = true
 rust-version.workspace = true
