@@ -111,6 +111,11 @@ impl SignInFlow<'_> {
 
     /// Open `authorize_url` and wait for the verified callback.
     ///
+    /// `authorize_url` is `https`, or `http` on a loopback address
+    /// (`127.0.0.0/8`, `[::1]`, `localhost`): a provider running on this
+    /// machine during development or tests, where nothing crosses a
+    /// network. The Android backend still takes `https` only.
+    ///
     /// # Errors
     /// [`WebAuthError::Cancelled`] when the user closes the browser,
     /// [`WebAuthError::Timeout`], [`WebAuthError::StateMismatch`] /
@@ -121,9 +126,9 @@ impl SignInFlow<'_> {
         options: SignInOptions,
     ) -> Result<VerifiedCallback, WebAuthError> {
         let authorize_url = authorize_url.into();
-        if !authorize_url.starts_with("https://") {
+        if !authorize_url_allowed(&authorize_url) {
             return Err(WebAuthError::InvalidArgument(
-                "authorize_url must be https".into(),
+                "authorize_url must be https (http only on a loopback address)".into(),
             ));
         }
         let timeout_ms = options.timeout.map_or(0, |t| {
@@ -147,5 +152,41 @@ impl SignInFlow<'_> {
             &self.state,
             options.expected_issuer.as_deref(),
         )
+    }
+}
+
+/// `https`, or `http` to a loopback host.
+fn authorize_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::authorize_url_allowed;
+
+    #[test]
+    fn authorize_urls_are_https_or_loopback_http() {
+        assert!(authorize_url_allowed("https://id.example/authorize?x=1"));
+        assert!(authorize_url_allowed("http://127.0.0.1:8080/authorize"));
+        assert!(authorize_url_allowed("http://[::1]:8080/authorize"));
+        assert!(authorize_url_allowed("http://localhost/authorize"));
+        assert!(!authorize_url_allowed("http://id.example/authorize"));
+        assert!(!authorize_url_allowed(
+            "http://127.0.0.1.evil.example/authorize"
+        ));
+        assert!(!authorize_url_allowed("javascript:alert(1)"));
+        assert!(!authorize_url_allowed("not a url"));
     }
 }

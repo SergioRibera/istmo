@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- `istmo-web-auth`: `SignInFlow::complete` also takes `http` authorization
+  URLs on a loopback address (`127.0.0.0/8`, `[::1]`, `localhost`), for a
+  provider running on the same machine in development and tests; the
+  desktop host opens them. Anything else must still be `https`, and the
+  Android backend keeps refusing plain `http`.
+
 ### Added
 
 - Host activities and the iOS app entry publish opened links on the

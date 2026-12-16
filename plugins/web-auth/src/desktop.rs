@@ -73,8 +73,11 @@ impl DesktopWebAuth {
             runtime: Arc::downgrade(runtime),
             sessions: Mutex::default(),
             busy: AtomicBool::new(false),
-            // The authorization page is https; nothing else leaves.
-            launcher: Launcher::System(DesktopOpener::with_policy(SchemePolicy::only(["https"]))),
+            // The authorization page is https, or loopback http (checked
+            // by `SignInFlow::complete`); nothing else leaves.
+            launcher: Launcher::System(DesktopOpener::with_policy(SchemePolicy::only([
+                "https", "http",
+            ]))),
         }
     }
 
