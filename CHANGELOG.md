@@ -14,6 +14,36 @@
   added from the delegate setter before UIKit records the delegate's
   callbacks. `[[app.url_scheme]]` apps on istmo hosts need no native code
   to receive links.
+- `istmo-clipboard`: clipboard text on Android (`ClipboardManager`), iOS
+  (`UIPasteboard`) and desktop (`DesktopClipboard`: `NSPasteboard` on
+  macOS, arboard on Windows and on Linux, Wayland data-control with an
+  X11 fallback). `read_text`, `copy_text`, `clear`, plus
+  `copy_plain` / `copy_sensitive` on the client. A
+  `CopyText` marked `Sensitivity::Sensitive` is kept out of clipboard
+  history, cross-device sync and previews where the platform allows it:
+  `ClipDescription.EXTRA_IS_SENSITIVE` on Android, `localOnly` on iOS,
+  `currentHostOnly` + `org.nspasteboard.ConcealedType` on macOS,
+  `ExcludeClipboardContentFromMonitorProcessing` /
+  `CanIncludeInClipboardHistory = 0` / `CanUploadToCloudClipboard = 0`
+  on Windows, `x-kde-passwordManagerHint = secret` on Linux.
+  `clear_after_ms` clears the item after a timeout only if the clipboard
+  still holds it (Android: token in the clip's extras; iOS: the item's
+  `expirationDate`; macOS: change count; Windows: sequence number;
+  Linux: the text). Dropping `DesktopClipboard` clears a pending item at
+  once. `CopyText`'s `Debug` redacts sensitive text.
+- `DeviceInfo::name`: the user-visible device name. Linux:
+  systemd-hostnamed `PrettyHostname` / `Hostname`, else
+  `/etc/machine-info` `PRETTY_HOSTNAME`, else the kernel host name;
+  macOS: `SCDynamicStoreCopyComputerName` (Swift observer:
+  `Host.current().localizedName`); Windows:
+  `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`; Android:
+  `Settings.Global.DEVICE_NAME` (API 25+), else `Build.MODEL`; iOS:
+  `UIDevice.current.name` (the generic model name on iOS 16+ without the
+  user-assigned-device-name entitlement). Desktop
+  `istmo_plugins::device_name()` reads it without a runtime. The
+  `DeviceInfo` wire layout gains a trailing field: the Kotlin
+  `publishDeviceInfo` and Swift `publishDeviceInfo(…)` take `name`.
+
 - `istmo-vpn` `TunnelClient::protect_handle` returns a `ProtectHandle`
   (`Copy`, `Send`, `Sync`) whose `protect(&socket)` keeps a socket out of
   the tunnel synchronously, for transport socket hooks that cannot await

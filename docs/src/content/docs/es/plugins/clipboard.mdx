@@ -1,0 +1,147 @@
+---
+title: Portapapeles
+description: Lee, escribe y borra el texto del portapapeles, con copias sensibles fuera del historial, la sincronización y las vistas previas y un borrado temporizado opcional, en Android, iOS, macOS, Windows y Linux.
+sidebar:
+  order: 9
+---
+
+import PluginTypes from '../../../../generated/plugins/clipboard-types.mdx';
+
+`istmo-clipboard` lee, escribe y borra el texto del portapapeles del
+sistema. Una copia puede marcarse como **sensible** (una contraseña, un
+código de un solo uso, el secreto de una invitación): a cada plataforma
+se le pide que la deje fuera del historial del portapapeles, de la
+sincronización entre dispositivos y de las vistas previas. Una copia
+también puede llevar un **plazo**, tras el cual se borra, pero solo si
+el portapapeles todavía la contiene: lo que el usuario haya copiado
+después no se toca.
+
+| Plataforma | Backend | Mínimo |
+| ---------- | ------- | ------ |
+| Android | `ClipboardManager` | API 21 (marca sensible API 24+) |
+| iOS | `UIPasteboard.general` | 14.0 |
+| macOS | `DesktopClipboard` sobre `NSPasteboard` | — |
+| Windows | `DesktopClipboard`, portapapeles Win32 (arboard) | — |
+| Linux | `DesktopClipboard`, data-control de Wayland, si no X11 (arboard) | — |
+
+## Instalación
+
+```toml
+[dependencies]
+istmo-clipboard = "0.1.1-alpha.11"
+```
+
+## Copiar y leer
+
+```rust
+use std::time::Duration;
+use istmo_clipboard::{ClipboardClient, ClipboardError, CopyText};
+
+let clipboard = ClipboardClient::from_runtime(&runtime)?;
+
+clipboard.copy_plain("https://example.com").await?;
+
+// Secreto: fuera del historial y de la sincronización, borrado al
+// minuto si el portapapeles todavía lo contiene.
+clipboard
+    .copy_sensitive("aq-7K2M-…", Some(Duration::from_secs(60)))
+    .await?;
+
+// Lo mismo con el tipo de mensaje.
+clipboard
+    .copy_text(CopyText::sensitive("123456").clear_after(Duration::from_secs(30)))
+    .await
+    .map_err(ClipboardError::from)?;
+
+let text: Option<String> = clipboard.read_text().await.map_err(ClipboardError::from)?;
+clipboard.clear().await.map_err(ClipboardError::from)?;
+```
+
+`read_text` es `None` cuando el portapapeles no contiene texto, y
+también cuando la plataforma rechaza la lectura en silencio (ver
+abajo). `clear` vacía el portapapeles sin importar quién lo llenó y
+cancela un borrado temporizado pendiente; cualquier copia nueva también
+lo cancela. El `Debug` de `CopyText` imprime `<redacted>` en lugar del
+texto sensible.
+
+| Error | Cuándo |
+| ----- | ------ |
+| `Unavailable` | no hay portapapeles accesible: sin servidor gráfico (headless) o una plataforma sin él |
+| `Backend(message)` | cualquier otro fallo de la plataforma |
+
+## Qué garantiza cada plataforma
+
+Las marcas de contenido sensible son peticiones: la plataforma, y las
+herramientas de portapapeles que decidan leerlas, deciden qué hacer con
+ellas. Ninguna plataforma permite impedir que otra app lea el
+portapapeles mientras el elemento está en él.
+
+| Plataforma | Copia sensible | Borrado temporizado |
+| ---------- | -------------- | ------------------- |
+| Android 13+ | `ClipDescription.EXTRA_IS_SENSITIVE`: contenido oculto en la vista previa de copia del sistema; los teclados que lo respetan (Gboard) no lo sugieren | temporizador en el hilo principal del proceso de la app; se comprueba con un token aleatorio en los extras del clip |
+| Android 7–12 | el mismo extra por nombre (`android.content.extra.IS_SENSITIVE`), solo lo leen los teclados que lo buscan | igual que arriba |
+| Android 5–6 | nada (los clips no tienen extras) | igual que arriba, comparando el texto |
+| iOS | `localOnly`: Universal Clipboard nunca lo envía a otros dispositivos; iOS no guarda historial del portapapeles | el `expirationDate` del elemento: el sistema elimina ese elemento, y solo ese, aunque la app no esté en ejecución |
+| macOS | `prepareForNewContents(.currentHostOnly)`: sin Universal Clipboard; `org.nspasteboard.ConcealedType`: los gestores que siguen [nspasteboard.org](http://nspasteboard.org) no lo guardan ni lo muestran | hilo en segundo plano; se comprueba con el contador de cambios del pasteboard; las copias temporizadas llevan además `org.nspasteboard.TransientType` |
+| Windows | `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`: fuera del historial (Win+V), de la sincronización del portapapeles en la nube y de los monitores que los respetan | hilo en segundo plano; se comprueba con el número de secuencia del portapapeles |
+| Linux | `x-kde-passwordManagerHint = secret`: los gestores que lo respetan (Klipper, CopyQ) no lo registran; otros pueden hacerlo | hilo en segundo plano; se comprueba comparando el texto |
+
+Otros límites:
+
+- **Android 10+** solo deja leer el portapapeles a la app con el foco
+  (o al teclado predeterminado): `read_text` da `None` en segundo plano,
+  y un borrado temporizado cuyo plazo vence en segundo plano no puede
+  comprobar el portapapeles. La comprobación se repite entonces cada 2
+  segundos durante hasta 10 minutos, de modo que el elemento se borra
+  cuando la app vuelve al frente. Si el proceso muere antes, nada lo
+  borra.
+- **iOS 16+** pregunta al usuario antes de que una app lea contenido
+  que copió otra app, salvo que la lectura siga a una acción de pegar
+  (`UIPasteControl`) o el usuario haya permitido pegar a la app en
+  Ajustes; un rechazo se lee como `None`.
+- **Los borrados temporizados en escritorio** viven en el proceso de la
+  app. Al soltar el `DesktopClipboard`, un elemento pendiente que el
+  portapapeles todavía contiene se borra en el acto; un proceso que se
+  mata lo deja en macOS y Windows.
+- **Linux**: la app sirve lo que copia, así que el contenido desaparece
+  cuando se suelta el backend o la app termina, salvo que un gestor de
+  portapapeles haya guardado una copia. Wayland necesita un compositor
+  con `ext-data-control-v1` o `wlr-data-control` (compositores wlroots
+  como sway o Hyprland, KDE Plasma); sin él (GNOME en el momento de
+  escribir esto) el backend usa X11 a través de Xwayland, así que
+  `DISPLAY` debe estar definido. Al comparar el texto, volver a copiar
+  exactamente el mismo texto (desde cualquier sitio) sigue contando como
+  "nuestro".
+
+## Conectar el backend
+
+En móvil el `IstmoPluginRegistry` generado registra el backend.
+
+:::note[Paquete Android]
+El plugin declara `android_package = "dev.istmo.plugins.clipboard"`,
+así que `istmo-build` genera `ClipboardBackend`, `CopyText`,
+`ClipboardCodecsImpl`, … en ese paquete, junto a las fuentes Kotlin del
+plugin, sea cual sea el `[app] android_package` de tu app.
+:::
+
+**Android** — nada que conectar. `ClipboardBackendImpl` recibe un
+`Context` (`android_backend_arg = "context"`) y guarda el contexto de
+la aplicación; cada llamada a `ClipboardManager` se ejecuta en el hilo
+principal.
+
+**iOS** — nada que conectar: `IstmoApp.run()` (o
+`IstmoPluginRegistry.registerAll()`) registra `ClipboardBackendImpl()`.
+`UIPasteboard` también está disponible en las extensiones de app.
+
+**Escritorio** — registra `DesktopClipboard`. Se conecta al
+portapapeles en el primer uso y se reconecta tras un fallo.
+
+```rust
+use istmo_clipboard::{ClipboardHost, DesktopClipboard};
+
+runtime.register_host(ClipboardHost::new(DesktopClipboard::default()));
+```
+
+## Tipos de wire
+
+<PluginTypes />
