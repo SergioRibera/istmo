@@ -68,7 +68,9 @@ object IstmoHost {
         synchronized(this) {
             if (!started) {
                 val lib = libraryName ?: libraryName(activity)
-                IstmoRuntime.start(lib)
+                // With the context, so `istmo::path` serves the app's own
+                // directories (state in no_backup, not the defaults).
+                IstmoRuntime.start(activity.applicationContext, lib)
                 started = true
             }
             liveActivities.add(WeakReference(activity))
@@ -98,7 +100,10 @@ object IstmoHost {
         val registerAll: Boolean
         synchronized(this) {
             if (!started) {
-                IstmoRuntime.start(libraryName ?: launcherLibraryName(context))
+                IstmoRuntime.start(
+                    context.applicationContext,
+                    libraryName ?: launcherLibraryName(context),
+                )
                 started = true
             }
             registerAll = !pluginsRegistered
