@@ -1,5 +1,5 @@
-//! Static device metadata: model, manufacturer, OS, arch, form factor,
-//! CPU, RAM, screen, optional vendor id.
+//! Static device metadata: user-visible name, model, manufacturer, OS,
+//! arch, form factor, CPU, RAM, screen, optional vendor id.
 //!
 //! One `LatestValueSlot` carries a [`DeviceInfo`] snapshot the native
 //! side publishes once at startup. Rust-known fields (`arch`,
@@ -20,7 +20,7 @@ use crate::early::{EarlyStream, LatestClient, LatestValue};
 pub mod publisher;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use publisher::DeviceInfoPublisher;
+pub use publisher::{DeviceInfoPublisher, device_name};
 
 /// Plugin id of the device info snapshot.
 pub const DEVICE_INFO_PLUGIN_ID: &str = "istmo.device_info";
@@ -63,6 +63,25 @@ pub struct DeviceInfo {
     /// publisher is expected to omit this field unless the app wires
     /// a dedicated capability flow. `None` outside those cases.
     pub vendor_id: Option<String>,
+
+    /// The name the user knows this device by, as the OS shows it
+    /// (`Ana's MacBook Pro`, `Pixel 9`, `DESKTOP-4F2K`). `None` when the
+    /// platform exposes none.
+    ///
+    /// - Linux: systemd-hostnamed's `PrettyHostname`, then its
+    ///   `Hostname`; without hostnamed, `PRETTY_HOSTNAME` from
+    ///   `/etc/machine-info`, then the kernel host name.
+    /// - macOS: the computer name (`SCDynamicStoreCopyComputerName`,
+    ///   System Settings > General > Sharing).
+    /// - Windows: `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`,
+    ///   the name Settings > System > About shows.
+    /// - Android: `Settings.Global.DEVICE_NAME` (API 25+, Settings >
+    ///   About phone > Device name), else `Build.MODEL`.
+    /// - iOS: `UIDevice.current.name`. Since iOS 16 that is the generic
+    ///   model name (`iPhone`) unless the app holds the
+    ///   `com.apple.developer.device-information.user-assigned-device-name`
+    ///   entitlement, which Apple grants on request.
+    pub name: Option<String>,
 }
 
 #[message(wincode = "::wincode")]
@@ -129,6 +148,7 @@ pub fn rust_fallback() -> DeviceInfo {
         ram_total_bytes: None,
         screen: None,
         vendor_id: None,
+        name: None,
     }
 }
 

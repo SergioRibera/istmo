@@ -215,9 +215,32 @@ desktop `SystemInfoPublisher` does. The two clocks need no publisher.
 
 `DeviceInfoClient` reads `DeviceInfo { model, manufacturer, os_name,
 os_version, arch, form_factor, cpu_cores, ram_total_bytes, screen,
-vendor_id }`. `current_or_fallback()` returns the published snapshot or
+vendor_id, name }`. `current_or_fallback()` returns the published snapshot or
 `device_info_rust_fallback()` — OS name, architecture, form factor and
 core count from the standard library, everything else `None`.
+
+### Device name
+
+`name` is the name the user knows the device by, as the OS shows it.
+On desktop `device_name()` reads it directly, without a runtime (a
+service or CLI can call it); `DeviceInfoPublisher` publishes the same
+value. It is read when called, so a rename shows up on the next call.
+
+| Platform | Source | Fallback |
+| -------- | ------ | -------- |
+| Linux | systemd-hostnamed `PrettyHostname`, then `Hostname` (system bus) | `PRETTY_HOSTNAME` in `/etc/machine-info`, then `/proc/sys/kernel/hostname` |
+| macOS | `SCDynamicStoreCopyComputerName` (System Settings > General > Sharing); the Swift observer uses `Host.current().localizedName` | — |
+| Windows | `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`, the "Device name" of Settings > System > About | — |
+| Android | `Settings.Global.DEVICE_NAME` (API 25+, Settings > About phone > Device name) | `Build.MODEL` |
+| iOS | `UIDevice.current.name` | — |
+
+:::caution[iOS 16+]
+Since iOS 16 `UIDevice.current.name` returns the generic model name
+(`iPhone`, `iPad`) unless the app holds the
+`com.apple.developer.device-information.user-assigned-device-name`
+entitlement, which Apple grants on request for specific uses. Without
+it, ask the user for a name if the generic one is not enough.
+:::
 
 ## Theme preference
 

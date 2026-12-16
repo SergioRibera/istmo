@@ -21,6 +21,7 @@ fn sample() -> DeviceInfo {
             refresh_hz: Some(120.0),
         }),
         vendor_id: None,
+        name: Some("Ana's Pixel".into()),
     }
 }
 
@@ -72,4 +73,24 @@ fn rust_fallback_populates_known_fields() {
     assert!(!info.os_name.is_empty(), "os_name is empty");
     assert!(!info.arch.is_empty(), "arch is empty");
     assert!(info.cpu_cores >= 1);
+}
+
+/// A Linux host always has at least a kernel host name, and the
+/// published snapshot carries the same name `device_name` reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_device_name_is_resolved_and_published() {
+    use istmo_plugins::{DeviceInfoPublisher, device_name};
+
+    let name = device_name().expect("a Linux host has a name");
+    assert_ne!(name, "");
+    assert_eq!(name, name.trim());
+
+    let init = Runtime::mock();
+    let rt = init.runtime;
+    let mut publisher = DeviceInfoPublisher::install(&rt).expect("install");
+    publisher.publish();
+    let plugin = DeviceInfoClient::from_runtime(&rt).expect("declared");
+    let info = plugin.current().unwrap().expect("published");
+    assert_eq!(info.name.as_deref(), Some(name.as_str()));
 }

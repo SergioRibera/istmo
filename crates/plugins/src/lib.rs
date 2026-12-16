@@ -35,7 +35,7 @@
 //! - [`safe_area`] — safe-area insets published by the host UI layer.
 //! - [`system_info`] — locale, time zone, formatting preferences, uptime
 //!   and the device wall clock.
-//! - [`device_info`] — model, OS, CPU, RAM and screen.
+//! - [`device_info`] — device name, model, OS, CPU, RAM and screen.
 //! - [`capabilities`] — hardware feature flags.
 //! - [`battery_state`] — charge level, charging and thermal state.
 //! - [`network_state`] — reachability and link kind.
@@ -121,12 +121,12 @@ pub use crate::deeplinks::{
     DEEPLINKS_CHANNEL, DEEPLINKS_PLUGIN_ID, DEFAULT_DEEPLINKS_CAPACITY, DeepLink, DeepLinkStream,
     DeepLinks,
 };
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use crate::device_info::DeviceInfoPublisher;
 pub use crate::device_info::{
     DEVICE_INFO_CHANNEL, DEVICE_INFO_PLUGIN_ID, DeviceInfo, DeviceInfoClient, DeviceInfoStream,
     FormFactor, ScreenInfo, rust_fallback as device_info_rust_fallback,
 };
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub use crate::device_info::{DeviceInfoPublisher, device_name};
 pub use crate::documents::{
     ActivationStream, DEFAULT_DOCUMENTS_CAPACITY, DOCUMENTS_ACTIVATION_CHANNEL, DOCUMENTS_CHANNEL,
     DOCUMENTS_PLUGIN_ID, DocumentLocation, DocumentOrigin, DocumentStream, Documents,

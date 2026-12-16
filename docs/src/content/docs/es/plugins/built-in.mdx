@@ -217,9 +217,33 @@ necesitan publicador.
 
 `DeviceInfoClient` lee `DeviceInfo { model, manufacturer, os_name,
 os_version, arch, form_factor, cpu_cores, ram_total_bytes, screen,
-vendor_id }`. `current_or_fallback()` devuelve la instantánea publicada
+vendor_id, name }`. `current_or_fallback()` devuelve la instantánea publicada
 o `device_info_rust_fallback()` — nombre del SO, arquitectura, form
 factor y núcleos según la biblioteca estándar, todo lo demás `None`.
+
+### Nombre del dispositivo
+
+`name` es el nombre con el que el usuario conoce el dispositivo, tal
+como lo muestra el SO. En escritorio `device_name()` lo lee directamente,
+sin runtime (un servicio o una CLI pueden llamarla);
+`DeviceInfoPublisher` publica el mismo valor. Se lee en cada llamada,
+así que un cambio de nombre aparece en la siguiente.
+
+| Plataforma | Fuente | Alternativa |
+| ---------- | ------ | ----------- |
+| Linux | `PrettyHostname` de systemd-hostnamed, luego `Hostname` (bus del sistema) | `PRETTY_HOSTNAME` en `/etc/machine-info`, luego `/proc/sys/kernel/hostname` |
+| macOS | `SCDynamicStoreCopyComputerName` (Ajustes del Sistema > General > Compartir); el observador Swift usa `Host.current().localizedName` | — |
+| Windows | `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`, el "Nombre del dispositivo" de Configuración > Sistema > Información | — |
+| Android | `Settings.Global.DEVICE_NAME` (API 25+, Ajustes > Información del teléfono > Nombre del dispositivo) | `Build.MODEL` |
+| iOS | `UIDevice.current.name` | — |
+
+:::caution[iOS 16+]
+Desde iOS 16 `UIDevice.current.name` devuelve el nombre genérico del
+modelo (`iPhone`, `iPad`) salvo que la app tenga el entitlement
+`com.apple.developer.device-information.user-assigned-device-name`, que
+Apple concede bajo solicitud para usos concretos. Sin él, pide un nombre
+al usuario si el genérico no basta.
+:::
 
 ## Preferencias de tema
 

@@ -280,7 +280,8 @@ extension IstmoRuntime {
         cpuCores: UInt32,
         ramTotalBytes: UInt64?,
         screen: ScreenMetrics?,
-        vendorId: String?
+        vendorId: String?,
+        name: String?
     ) {
         var out = Data()
         writeOptionString(&out, model)
@@ -298,6 +299,7 @@ extension IstmoRuntime {
             writeOptionF32(&s, v.refreshHz)
         }
         writeOptionString(&out, vendorId)
+        writeOptionString(&out, name)
         publishEarlyLatest(channel: DEVICE_INFO_CHANNEL, payload: out)
     }
 

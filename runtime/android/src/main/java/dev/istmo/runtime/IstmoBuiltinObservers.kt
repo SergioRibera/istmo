@@ -38,7 +38,11 @@ import java.util.TimeZone as JvmTimeZone
  * at once; opt-out by instantiating individual observers directly.
  */
 
-/** One-shot `publishDeviceInfo` from `Build.*` + `ActivityManager`. */
+/**
+ * One-shot `publishDeviceInfo` from `Build.*` + `ActivityManager`; the
+ * device name from `Settings.Global.DEVICE_NAME` (API 25+), else
+ * `Build.MODEL`.
+ */
 object IstmoDeviceInfoObserver {
     fun publishOnce(context: Context) {
         val activityManager =
@@ -71,6 +75,15 @@ object IstmoDeviceInfoObserver {
         } catch (_: SecurityException) {
             null
         }
+        val deviceName: String? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+            try {
+                Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            } catch (_: SecurityException) {
+                null
+            }
+        } else {
+            null
+        }
         IstmoRuntime.publishDeviceInfo(
             model = Build.MODEL,
             manufacturer = Build.MANUFACTURER,
@@ -82,6 +95,7 @@ object IstmoDeviceInfoObserver {
             ramTotalBytes = ramTotal,
             screen = screen,
             vendorId = vendorId,
+            name = deviceName?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL,
         )
     }
 }

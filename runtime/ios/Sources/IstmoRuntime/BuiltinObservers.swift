@@ -35,7 +35,10 @@ import CoreTelephony
 /// observer at once; opt out by instantiating individual observers.
 
 /// One-shot `publishDeviceInfo` from `UIDevice` / `ProcessInfo` /
-/// `sysctl`.
+/// `sysctl`. The device name is `UIDevice.current.name`, which iOS 16+
+/// reports as the generic model name (`iPhone`) unless the app holds the
+/// `com.apple.developer.device-information.user-assigned-device-name`
+/// entitlement; on macOS it is `Host.current().localizedName`.
 // `UIApplication.shared` is unavailable in app extensions; marking the
 // users keeps this module linkable into one (a packet tunnel provider).
 @available(iOSApplicationExtension, unavailable)
@@ -53,9 +56,11 @@ public enum IstmoDeviceInfoObserver {
         var formFactor: FormFactor = .desktop
         var vendorId: String? = nil
         var screen: ScreenMetrics? = nil
+        var name: String? = nil
 
         #if canImport(UIKit)
         let device = UIDevice.current
+        name = device.name
         model = sysctlString("hw.machine") ?? device.model
         switch device.userInterfaceIdiom {
         case .phone: formFactor = .phone
@@ -104,6 +109,9 @@ public enum IstmoDeviceInfoObserver {
         #endif
         #else
         model = sysctlString("hw.model")
+        #if os(macOS)
+        name = Host.current().localizedName
+        #endif
         #endif
 
         let ram = proc.physicalMemory
@@ -117,7 +125,11 @@ public enum IstmoDeviceInfoObserver {
             cpuCores: UInt32(proc.processorCount),
             ramTotalBytes: ram > 0 ? ram : nil,
             screen: screen,
-            vendorId: vendorId
+            vendorId: vendorId,
+            name: name.flatMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         )
     }
 

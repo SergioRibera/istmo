@@ -242,6 +242,7 @@ fun IstmoRuntime.publishDeviceInfo(
     ramTotalBytes: Long?,
     screen: ScreenMetrics?,
     vendorId: String?,
+    name: String?,
 ) {
     val out = ByteArrayOutputStream()
     writeOptionString(out, model)
@@ -259,6 +260,7 @@ fun IstmoRuntime.publishDeviceInfo(
         writeOptionF32(s, v.refreshHz)
     }
     writeOptionString(out, vendorId)
+    writeOptionString(out, name)
     nativeSubmitEarlyLatest(DEVICE_INFO_CHANNEL, out.toByteArray())
 }
 
