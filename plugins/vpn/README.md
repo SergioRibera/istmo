@@ -19,9 +19,9 @@ Swift sources and generated iOS extension targets.
 ```toml
 [dependencies]
 # The packet tunnel only (the default).
-istmo-vpn = "0.1.1-alpha.13"
+istmo-vpn = "0.1.1-alpha.14"
 # Only system-wide encrypted DNS: no VpnService, no packet tunnel entitlement.
-istmo-vpn = { version = "0.1.1-alpha.13", default-features = false, features = ["dns-settings"] }
+istmo-vpn = { version = "0.1.1-alpha.14", default-features = false, features = ["dns-settings"] }
 ```
 
 `app-proxy` and `dns-proxy` both turn on `flow-proxy`, the contracts and
