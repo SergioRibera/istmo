@@ -1,5 +1,6 @@
 //! Linux: an XDG autostart entry, or the Background portal in Flatpak;
-//! login starts recognised by their systemd unit.
+//! keep-alive through a systemd user unit; login starts recognised by
+//! their systemd unit.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,20 +10,23 @@ use istmo_core::Runtime;
 use super::{
     LaunchCommand, Signal, decide, ensure_marker, io_error, remove_if_exists, write_atomic,
 };
-use crate::{AutostartConfig, AutostartError, AutostartState};
+use crate::{AutostartConfig, AutostartError, AutostartState, KeepAlive};
 
 mod cgroup;
 mod entry;
 #[cfg(feature = "linux-portal")]
 mod portal;
+mod unit;
 
 use entry::Entry;
+use unit::{Systemctl, UserUnit};
 
 /// How this install registers.
 #[derive(Debug, Clone)]
 pub(crate) enum Backend {
-    /// `<config home>/autostart/<app id>.desktop`.
-    Xdg { entry: PathBuf },
+    /// `<config home>/autostart/<app id>.desktop`, or for keep-alive the
+    /// user unit `<config home>/systemd/user/<app id>.istmo-autostart.service`.
+    Xdg { entry: PathBuf, unit: UserUnit },
     /// Flatpak: `org.freedesktop.portal.Background`, last answer cached
     /// in `cache` (the portal has no read-back).
     #[cfg(feature = "linux-portal")]
@@ -42,14 +46,41 @@ impl Backend {
             }
             return Self::Unsupported;
         }
-        base_dir("XDG_CONFIG_HOME", ".config")
-            .map_or(Self::Unsupported, |home| Self::xdg(&home, config))
+        base_dir("XDG_CONFIG_HOME", ".config").map_or(Self::Unsupported, |home| {
+            Self::xdg_with(&home, config, Systemctl::detect())
+        })
     }
 
+    /// The XDG entry under `config_home`, without a user manager: a
+    /// custom config home is not in the manager's unit search path.
     pub(crate) fn xdg(config_home: &Path, config: &AutostartConfig) -> Self {
+        Self::xdg_with(config_home, config, None)
+    }
+
+    fn xdg_with(
+        config_home: &Path,
+        config: &AutostartConfig,
+        systemctl: Option<Systemctl>,
+    ) -> Self {
         let mut entry = config_home.join("autostart");
         entry.push(format!("{}.desktop", config.app_id()));
-        Self::Xdg { entry }
+        let unit = UserUnit::new(
+            &config_home.join("systemd/user"),
+            config.app_id(),
+            systemctl,
+        );
+        Self::Xdg { entry, unit }
+    }
+
+    /// Reach the user manager through `program`.
+    pub(crate) fn with_systemctl(self, program: PathBuf) -> Self {
+        match self {
+            Self::Xdg { entry, unit } => Self::Xdg {
+                entry,
+                unit: unit.with_systemctl(Systemctl::new(program)),
+            },
+            other => other,
+        }
     }
 
     pub(crate) fn status(
@@ -57,7 +88,15 @@ impl Backend {
         _config: &AutostartConfig,
     ) -> Result<AutostartState, AutostartError> {
         match self {
-            Self::Xdg { entry } => Ok(match read_entry(entry)? {
+            Self::Xdg { entry, unit } => Ok(match read_entry(entry)? {
+                None if unit.read()?.is_some() => {
+                    if unit.is_wanted() {
+                        AutostartState::Enabled
+                    } else {
+                        // `systemctl --user disable` by the user.
+                        AutostartState::DisabledByUser
+                    }
+                }
                 None => AutostartState::Disabled,
                 Some(found) if found.disabled_by_user() => AutostartState::DisabledByUser,
                 Some(_) => AutostartState::Enabled,
@@ -75,17 +114,48 @@ impl Backend {
         &self,
         config: &AutostartConfig,
         command: &LaunchCommand,
+        keep_alive: KeepAlive,
     ) -> Result<AutostartState, AutostartError> {
         match self {
-            Self::Xdg { entry } => {
+            Self::Xdg { entry, unit } => {
+                if keep_alive != KeepAlive::Off {
+                    if unit.manager().is_some() {
+                        unit.install(config.display_name(), command, keep_alive)?;
+                        // The unit is the one start at login.
+                        remove_if_exists(entry).map_err(|e| io_error("remove", entry, &e))?;
+                        return Ok(AutostartState::Enabled);
+                    }
+                    tracing::warn!(target: "istmo.autostart", "no systemd user manager: starting at login without keep-alive");
+                }
+                unit.remove()?;
                 let text = entry::render(config.display_name(), command)
                     .ok_or_else(|| non_utf8(&command.program))?;
                 write_atomic(entry, text.as_bytes()).map_err(|e| io_error("write", entry, &e))?;
                 Ok(AutostartState::Enabled)
             }
             #[cfg(feature = "linux-portal")]
-            Self::Portal { cache } => portal::request(cache, Some(command)),
+            Self::Portal { cache } => {
+                if keep_alive != KeepAlive::Off {
+                    tracing::warn!(target: "istmo.autostart", "no keep-alive in Flatpak: starting at login only");
+                }
+                portal::request(cache, Some(command))
+            }
             Self::Unsupported => Err(AutostartError::Unsupported),
+        }
+    }
+
+    pub(crate) fn keep_alive(
+        &self,
+        _config: &AutostartConfig,
+    ) -> Result<KeepAlive, AutostartError> {
+        match self {
+            Self::Xdg { unit, .. } => Ok(match unit.read()? {
+                Some(text) if unit.is_wanted() => unit::keep_alive(&text),
+                _ => KeepAlive::Off,
+            }),
+            #[cfg(feature = "linux-portal")]
+            Self::Portal { .. } => Ok(KeepAlive::Off),
+            Self::Unsupported => Ok(KeepAlive::Off),
         }
     }
 
@@ -94,7 +164,8 @@ impl Backend {
         _config: &AutostartConfig,
     ) -> Result<AutostartState, AutostartError> {
         match self {
-            Self::Xdg { entry } => {
+            Self::Xdg { entry, unit } => {
+                unit.remove()?;
                 remove_if_exists(entry).map_err(|e| io_error("remove", entry, &e))?;
                 Ok(AutostartState::Disabled)
             }
@@ -119,9 +190,12 @@ impl Backend {
         program: &Path,
         marker: Option<&str>,
     ) -> Result<bool, AutostartError> {
-        let Self::Xdg { entry: path } = self else {
+        let Self::Xdg { entry: path, unit } = self else {
             return Ok(false);
         };
+        if let Some(text) = unit.read()? {
+            return refresh_unit(unit, &text, program, marker);
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -147,6 +221,30 @@ impl Backend {
         write_atomic(path, text.as_bytes()).map_err(|e| io_error("write", path, &e))?;
         Ok(true)
     }
+}
+
+/// Point the keep-alive unit at `program` and make sure it carries
+/// `marker`.
+fn refresh_unit(
+    unit: &UserUnit,
+    text: &str,
+    program: &Path,
+    marker: Option<&str>,
+) -> Result<bool, AutostartError> {
+    let mut exec = unit::exec_start(text).unwrap_or_default().into_iter();
+    let old_program = exec.next();
+    let mut args: Vec<String> = exec.collect();
+    let before = args.len();
+    ensure_marker(&mut args, marker);
+    if old_program.as_deref().map(Path::new) == Some(program) && args.len() == before {
+        return Ok(false);
+    }
+    let command = LaunchCommand {
+        program: program.to_path_buf(),
+        args,
+    };
+    unit.rewrite(text, &command)?;
+    Ok(true)
 }
 
 /// Publish the launch reason: systemd's unit name first, the marker
@@ -209,7 +307,7 @@ mod tests {
             std::env::temp_dir().join(format!("istmo-autostart-refresh-{}", std::process::id()));
         let config = AutostartConfig::new("com.example.notes").with_marker("--autostart");
         let backend = Backend::xdg(&home, &config);
-        let Backend::Xdg { entry } = &backend else {
+        let Backend::Xdg { entry, .. } = &backend else {
             unreachable!("xdg() builds an XDG backend");
         };
         let old = LaunchCommand::new(
@@ -225,7 +323,7 @@ mod tests {
         );
         assert!(!entry.exists());
 
-        backend.enable(&config, &old).unwrap();
+        backend.enable(&config, &old, KeepAlive::Off).unwrap();
         let program = Path::new("/home/ana/.nix-profile/bin/notes");
         assert_eq!(backend.refresh(&config, program, config.marker()), Ok(true));
         let found = Entry::parse(&std::fs::read_to_string(entry).unwrap());

@@ -5,6 +5,10 @@
 //! units of the user manager. A process started that way sits in a
 //! cgroup ending in `@autostart.service`.
 //!
+//! The keep-alive unit (`<id>.istmo-autostart.service`) counts as a
+//! login start too: it starts with the session, and again after the app
+//! exits.
+//!
 //! The signal only exists where the user manager runs the session's
 //! apps: their cgroups are below `user@<uid>.service`. Elsewhere (a
 //! session scope of `logind` without a systemd-managed desktop, no
@@ -24,11 +28,9 @@ pub(crate) fn signal(text: &str) -> Signal {
         let Some(path) = line.splitn(3, ':').nth(2) else {
             continue;
         };
-        if path
-            .rsplit('/')
-            .next()
-            .is_some_and(|unit| unit.ends_with(AUTOSTART_UNIT_SUFFIX))
-        {
+        if path.rsplit('/').next().is_some_and(|unit| {
+            unit.ends_with(AUTOSTART_UNIT_SUFFIX) || unit.ends_with(super::unit::UNIT_SUFFIX)
+        }) {
             return Signal::Login;
         }
         user_manager |= path
@@ -49,6 +51,12 @@ mod tests {
     #[test]
     fn autostart_unit_is_a_login_start() {
         let text = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.example.notes@autostart.service\n";
+        assert_eq!(signal(text), Signal::Login);
+    }
+
+    #[test]
+    fn keep_alive_unit_is_a_login_start() {
+        let text = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/com.example.notes.istmo-autostart.service\n";
         assert_eq!(signal(text), Signal::Login);
     }
 

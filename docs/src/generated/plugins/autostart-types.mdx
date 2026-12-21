@@ -22,6 +22,39 @@ What [`Autostart::enable`] registers.
 | Field | Wire | Type | Description |
 | ----- | ---- | ---- | ----------- |
 | `args` | `args` | `Vec<String>` | Extra arguments after the executable. The `[app.autostart] marker` is added by the plugin. Ignored by `SMAppService` and `StartupTask`, which start the app without arguments. |
+| `keep_alive` | `keepAlive` | `KeepAlive` | Whether a supervisor starts the app again after it exits. Not [`KeepAlive::Off`]: the app also starts under the supervisor right away (see [`KeepAlive`]). |
+
+### `KeepAlive`
+
+Whether a supervisor of the user's session starts the app again after
+it exits, besides starting it at login.
+
+| Platform | Supervisor |
+|---|---|
+| Linux | systemd user unit `<id>.istmo-autostart.service` (`Restart=`), wanted by `graphical-session.target` |
+| macOS | `LaunchAgent` `<id>.istmo-keepalive` (`KeepAlive`) |
+| Windows, unpackaged | the app's own executable as a watchdog, started from the `Run` value (see [`supervise_if_requested`]) |
+
+Where no supervisor exists (Linux without a systemd user manager,
+Flatpak, MSIX) [`Autostart::enable`] registers a plain login start
+and [`Autostart::keep_alive`] reports [`KeepAlive::Off`].
+
+Enabling starts a supervised instance at once. While another instance
+of the app runs, that one is the primary: the supervised process
+([`is_supervised`]) should wait for it to quit instead of forwarding
+to it and exiting, which the supervisor would undo every few seconds
+(`istmo_plugins::DocumentsPublisher::take_over`). Starts by the
+supervisor (at login, after a crash) are reported as login starts.
+
+Keep-alive is not a security boundary: the user can still stop the
+supervisor (`systemctl --user stop`, `launchctl bootout`, ending the
+watchdog), which only lasts until the next login.
+
+| Variant | Payload | Description |
+| ------- | ------- | ----------- |
+| `Off` | — | No supervisor: the app starts at login and nothing more. |
+| `OnFailure` | — | Start again after a crash or a kill, not after a clean exit (exit status 0). |
+| `Always` | — | Start again after every exit. |
 
 ### `AutostartError`
 

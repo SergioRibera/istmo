@@ -7,7 +7,7 @@ use std::sync::Arc;
 use istmo_core::Runtime;
 
 use super::{LaunchCommand, Signal, decide};
-use crate::{AutostartConfig, AutostartError, AutostartState};
+use crate::{AutostartConfig, AutostartError, AutostartState, KeepAlive};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Backend;
@@ -29,8 +29,16 @@ impl Backend {
         &self,
         _config: &AutostartConfig,
         _command: &LaunchCommand,
+        _keep_alive: KeepAlive,
     ) -> Result<AutostartState, AutostartError> {
         Err(AutostartError::Unsupported)
+    }
+
+    pub(crate) const fn keep_alive(
+        &self,
+        _config: &AutostartConfig,
+    ) -> Result<KeepAlive, AutostartError> {
+        Ok(KeepAlive::Off)
     }
 
     pub(crate) const fn disable(

@@ -48,3 +48,23 @@ Autostart is never enabled without a call to `enable`, and an entry the
 user turned off in the system settings stays off: `enable` opens the
 settings page instead.
 
+## Keep-alive
+
+`AutostartOptions { keep_alive: KeepAlive::Always, .. }` (or `OnFailure`)
+has a supervisor of the user's session start the app at login and again
+after it exits, and starts it under that supervisor right away:
+
+| Platform | Supervisor |
+| --- | --- |
+| Linux | systemd user unit `<id>.istmo-autostart.service` (`Restart=`, wanted by `graphical-session.target`); a plain XDG entry without a user manager |
+| macOS | `LaunchAgent` `<id>.istmo-keepalive` (`KeepAlive`) |
+| Windows, unpackaged | the app's executable as a watchdog from the `Run` value |
+| Flatpak, MSIX | none: a plain login start |
+
+Windows apps call `supervise_if_requested` first thing in `main`. A
+supervised process (`is_supervised()`) should wait for a running
+instance with `DocumentsPublisher::take_over` rather than forward to it.
+Turning keep-alive off (`enable` without it, or `disable`) never stops
+the running app. It is not a security boundary: the user can stop the
+supervisor until the next login.
+

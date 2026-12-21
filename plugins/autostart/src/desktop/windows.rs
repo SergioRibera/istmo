@@ -1,4 +1,6 @@
-//! Windows: `StartupTask` for MSIX packages, the `Run` key otherwise.
+//! Windows: `StartupTask` for MSIX packages, the `Run` key otherwise;
+//! keep-alive through the app's own watchdog started from the `Run`
+//! value (unpackaged only).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,8 +13,13 @@ use ::windows::core::{HRESULT, HSTRING};
 use istmo_core::Runtime;
 use windows_registry::{CURRENT_USER, Key};
 
+use super::watchdog;
 use super::{LaunchCommand, Signal, cmdline, decide, ensure_marker};
-use crate::{AutostartConfig, AutostartError, AutostartState};
+use crate::{AutostartConfig, AutostartError, AutostartState, KeepAlive};
+
+/// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`: the watchdog outlives
+/// the app that started it and gets none of its console signals.
+const DETACHED: u32 = 0x0000_0008 | 0x0000_0200;
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's "Startup apps" switch: 12 bytes, the first one odd
@@ -54,9 +61,13 @@ impl Backend {
         self,
         config: &AutostartConfig,
         command: &LaunchCommand,
+        keep_alive: KeepAlive,
     ) -> Result<AutostartState, AutostartError> {
         match self {
             Self::Packaged => {
+                if keep_alive != KeepAlive::Off {
+                    tracing::warn!(target: "istmo.autostart", "no keep-alive for MSIX packages: starting at login only");
+                }
                 let task = startup_task(config)?;
                 let state = map_task_state(task.State().map_err(winrt)?);
                 if state != AutostartState::Disabled {
@@ -77,10 +88,19 @@ impl Backend {
                 }
             }
             Self::RunKey => {
-                let line = cmdline::render(command).ok_or_else(|| non_utf8(&command.program))?;
+                let mut command = command.clone();
+                command
+                    .args
+                    .retain(|arg| !watchdog::is_flag(std::ffi::OsStr::new(arg)));
+                let flag = watchdog::flag(keep_alive);
+                command.args.extend(flag.clone());
+                let line = cmdline::render(&command).ok_or_else(|| non_utf8(&command.program))?;
                 run_key(true)?
                     .set_string(config.app_id(), &line)
                     .map_err(registry)?;
+                if flag.is_some() {
+                    start_watchdog(&command)?;
+                }
                 // Never touch the approval value: only the user flips it.
                 let state = run_key_state(config)?;
                 if state == AutostartState::DisabledByUser {
@@ -108,6 +128,13 @@ impl Backend {
                 }
                 Ok(AutostartState::Disabled)
             }
+        }
+    }
+
+    pub(crate) fn keep_alive(self, config: &AutostartConfig) -> Result<KeepAlive, AutostartError> {
+        match self {
+            Self::Packaged => Ok(KeepAlive::Off),
+            Self::RunKey => Ok(run_value(config)?.map_or(KeepAlive::Off, |line| policy_of(&line))),
         }
     }
 
@@ -182,10 +209,44 @@ pub(crate) fn publish_launch(
                 }
             }
         }
+        // The keep-alive watchdog's child: at login or after an exit.
+        Backend::RunKey if crate::is_supervised() => Signal::Login,
         Backend::RunKey => Signal::Unavailable,
     };
     let reason = decide(signal, config.marker().is_some(), marker_found);
     crate::launch::publish(runtime, reason);
+}
+
+/// The policy the `Run` value of `app_id` asks the watchdog for now.
+pub(crate) fn registered_keep_alive(app_id: &str) -> KeepAlive {
+    match run_value(&AutostartConfig::new(app_id)) {
+        Ok(Some(line)) => policy_of(&line),
+        Ok(None) => KeepAlive::Off,
+        Err(err) => {
+            // Unreadable for a moment: keep supervising.
+            tracing::warn!(target: "istmo.autostart", %err, "Run value unreadable");
+            KeepAlive::Always
+        }
+    }
+}
+
+fn policy_of(line: &str) -> KeepAlive {
+    let (_, rest) = cmdline::split_program(line);
+    watchdog::policy_in(cmdline::parse_args(rest).iter().map(String::as_str))
+}
+
+/// Start the watchdog of `command` now (it exits at once when one runs).
+fn start_watchdog(command: &LaunchCommand) -> Result<(), AutostartError> {
+    use std::os::windows::process::CommandExt as _;
+    Command::new(&command.program)
+        .args(&command.args)
+        .creation_flags(DETACHED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| AutostartError::Backend(format!("start the keep-alive watchdog: {e}")))
 }
 
 /// `WinRT` calls need the MTA. Joining it with `RoInitialize` would make

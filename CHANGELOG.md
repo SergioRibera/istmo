@@ -56,6 +56,24 @@
 
 ### Added
 
+- `istmo-autostart`: keep-alive. `AutostartOptions::keep_alive`
+  (`KeepAlive::{Off, OnFailure, Always}`) makes a supervisor of the
+  user's session start the app at login and again after it exits, and
+  starts it under that supervisor at once: on Linux a systemd user unit
+  `<id>.istmo-autostart.service` (`Restart=`, `RestartSec=2`, wanted by
+  `graphical-session.target`, enabled and started with `systemctl
+  --user`; without a user manager a plain XDG entry), on macOS a
+  `LaunchAgent` `<id>.istmo-keepalive` (`KeepAlive` with `PathState` on a
+  flag file for `Always`, `SuccessfulExit=false` for `OnFailure`), on
+  unpackaged Windows the app's own executable as a watchdog started from
+  the `Run` value (`supervise_if_requested`, one per app and user, which
+  stops once the value no longer asks for it). Turning it off never
+  stops the running app. `Autostart::keep_alive` reads what is
+  registered; supervised processes see `ISTMO_AUTOSTART_SUPERVISED=1`
+  (`is_supervised`) and their starts are login starts.
+- `DocumentsPublisher::take_over`: a supervised launch waits for the
+  running instance to quit and becomes the primary instead of forwarding
+  to it (which the supervisor would undo every few seconds).
 - `istmo.system_info` publishes the person's interface languages,
   most preferred first (`PreferredLanguages`, channel
   `istmo.system_info.languages`; `SystemInfoClient::current_languages`

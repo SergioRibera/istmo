@@ -8,10 +8,13 @@ use istmo_core::{IstmoError, Runtime};
 
 use crate::{
     AUTOSTART_PLUGIN_ID, Autostart, AutostartConfig, AutostartError, AutostartOptions,
-    AutostartState, Detection, LaunchReason,
+    AutostartState, Detection, KeepAlive, LaunchReason,
 };
 
 mod exe;
+mod watchdog;
+
+pub use watchdog::supervise_if_requested;
 
 // Formats of other platforms are compiled everywhere so their unit
 // tests run on any host.
@@ -224,6 +227,16 @@ impl DesktopAutostart {
         self
     }
 
+    /// Run `systemctl` from `path` for the keep-alive unit (a test
+    /// double, a wrapper). Call it after [`Self::with_xdg_config_home`],
+    /// which turns the unit backend off.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_systemctl(mut self, path: impl Into<PathBuf>) -> Self {
+        self.backend = self.backend.with_systemctl(path.into());
+        self
+    }
+
     /// The config this host was built with.
     #[must_use]
     pub const fn config(&self) -> &AutostartConfig {
@@ -264,11 +277,16 @@ impl Autostart for DesktopAutostart {
 
     async fn enable(&self, options: AutostartOptions) -> Result<AutostartState, AutostartError> {
         let command = self.command(&options)?;
-        self.backend.enable(&self.config, &command)
+        self.backend
+            .enable(&self.config, &command, options.keep_alive)
     }
 
     async fn disable(&self) -> Result<AutostartState, AutostartError> {
         self.backend.disable(&self.config)
+    }
+
+    async fn keep_alive(&self) -> Result<KeepAlive, AutostartError> {
+        self.backend.keep_alive(&self.config)
     }
 
     async fn open_settings(&self) -> Result<(), AutostartError> {

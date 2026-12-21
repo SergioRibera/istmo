@@ -19,6 +19,9 @@
 //! user turned off in the system settings stays off — `enable` then opens
 //! the settings page instead of flipping it back.
 //!
+//! With [`AutostartOptions::keep_alive`] a supervisor of the user's
+//! session also starts the app again after it exits (see [`KeepAlive`]).
+//!
 //! # Was this a login start?
 //!
 //! [`AutostartPublisher::install`] publishes a [`LaunchReason`] on the
@@ -56,7 +59,7 @@ pub use config::AutostartConfig;
     target_os = "ios",
     all(target_arch = "wasm32", target_os = "unknown")
 )))]
-pub use desktop::{AutostartPublisher, DesktopAutostart, StrippedArgs};
+pub use desktop::{AutostartPublisher, DesktopAutostart, StrippedArgs, supervise_if_requested};
 pub use launch::{LaunchReasonClient, LaunchReasonStream};
 
 /// Wire identifier for the autostart plugin.
@@ -111,6 +114,58 @@ pub struct AutostartOptions {
     /// marker` is added by the plugin. Ignored by `SMAppService` and
     /// `StartupTask`, which start the app without arguments.
     pub args: Vec<String>,
+    /// Whether a supervisor starts the app again after it exits. Not
+    /// [`KeepAlive::Off`]: the app also starts under the supervisor right
+    /// away (see [`KeepAlive`]).
+    pub keep_alive: KeepAlive,
+}
+
+/// Whether a supervisor of the user's session starts the app again after
+/// it exits, besides starting it at login.
+///
+/// | Platform | Supervisor |
+/// |---|---|
+/// | Linux | systemd user unit `<id>.istmo-autostart.service` (`Restart=`), wanted by `graphical-session.target` |
+/// | macOS | `LaunchAgent` `<id>.istmo-keepalive` (`KeepAlive`) |
+/// | Windows, unpackaged | the app's own executable as a watchdog, started from the `Run` value (see [`supervise_if_requested`]) |
+///
+/// Where no supervisor exists (Linux without a systemd user manager,
+/// Flatpak, MSIX) [`Autostart::enable`] registers a plain login start
+/// and [`Autostart::keep_alive`] reports [`KeepAlive::Off`].
+///
+/// Enabling starts a supervised instance at once. While another instance
+/// of the app runs, that one is the primary: the supervised process
+/// ([`is_supervised`]) should wait for it to quit instead of forwarding
+/// to it and exiting, which the supervisor would undo every few seconds
+/// (`istmo_plugins::DocumentsPublisher::take_over`). Starts by the
+/// supervisor (at login, after a crash) are reported as login starts.
+///
+/// Keep-alive is not a security boundary: the user can still stop the
+/// supervisor (`systemctl --user stop`, `launchctl bootout`, ending the
+/// watchdog), which only lasts until the next login.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeepAlive {
+    /// No supervisor: the app starts at login and nothing more.
+    #[default]
+    Off,
+    /// Start again after a crash or a kill, not after a clean exit
+    /// (exit status 0).
+    OnFailure,
+    /// Start again after every exit.
+    Always,
+}
+
+/// Environment variable every supervisor sets (to `1`) for the app it
+/// starts.
+pub const SUPERVISED_ENV: &str = "ISTMO_AUTOSTART_SUPERVISED";
+
+/// Whether a keep-alive supervisor started this process
+/// ([`SUPERVISED_ENV`] is `1`).
+#[must_use]
+pub fn is_supervised() -> bool {
+    std::env::var_os(SUPERVISED_ENV).is_some_and(|value| value == "1")
 }
 
 /// Why an autostart call failed.
@@ -200,9 +255,16 @@ pub trait Autostart {
     #[istmo_macros::blocking]
     async fn enable(&self, options: AutostartOptions) -> Result<AutostartState, AutostartError>;
 
-    /// Stop starting the app at login.
+    /// Stop starting the app at login, and stop supervising it. A
+    /// supervised process that is running keeps running; it is just not
+    /// started again.
     #[istmo_macros::blocking]
     async fn disable(&self) -> Result<AutostartState, AutostartError>;
+
+    /// The supervision registered with the login start, which is
+    /// [`KeepAlive::Off`] when there is none (or no login start).
+    #[istmo_macros::blocking]
+    async fn keep_alive(&self) -> Result<KeepAlive, AutostartError>;
 
     /// Open the system page listing login items: macOS
     /// `SMAppService.openSystemSettingsLoginItems`, Windows
@@ -233,6 +295,10 @@ impl Autostart for UnavailableAutostart {
 
     async fn disable(&self) -> Result<AutostartState, AutostartError> {
         Err(AutostartError::Unsupported)
+    }
+
+    async fn keep_alive(&self) -> Result<KeepAlive, AutostartError> {
+        Ok(KeepAlive::Off)
     }
 
     async fn open_settings(&self) -> Result<(), AutostartError> {

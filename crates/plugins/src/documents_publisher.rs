@@ -282,6 +282,77 @@ impl DocumentsPublisher {
         primary(None)
     }
 
+    /// Become the primary once the running instance quits, instead of
+    /// forwarding this launch to it.
+    ///
+    /// For a process a supervisor keeps alive (an autostart keep-alive
+    /// unit, `LaunchAgent` or watchdog): forwarding and exiting would only
+    /// get it started again a moment later. It waits instead, checking
+    /// every `poll` (on the calling thread, before any window exists),
+    /// and takes over when the running instance quits or dies. Returns at
+    /// once when no instance runs, or when single instance is off or
+    /// unavailable. The command line is published once this process is
+    /// the primary.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn take_over(
+        runtime: &Arc<Runtime>,
+        args: impl IntoIterator<Item = OsString>,
+        key: Option<&EndpointName>,
+        poll: Duration,
+    ) -> Result<Self, DocumentsError> {
+        runtime
+            .check_declared(crate::documents::DOCUMENTS_PLUGIN_ID)
+            .map_err(DocumentsError::Runtime)?;
+        #[cfg(target_os = "macos")]
+        macos::install(runtime);
+        let LaunchArgs { paths, urls } = match std::env::current_dir() {
+            Ok(cwd) => LaunchArgs::parse(args, Some(&cwd)),
+            Err(_) => LaunchArgs::parse(args, None),
+        };
+        let token = activation_token();
+        let primary = |server| {
+            publish_paths(runtime, &paths, DocumentOrigin::Launch, token.as_deref());
+            publish_urls(runtime, &urls, "launch");
+            Ok(Self { server })
+        };
+        let Some(key) = key else {
+            return primary(None);
+        };
+        let endpoint = LocalEndpoint::from(EndpointName::reserved("documents", key))
+            .with_max_message_len(MAX_REQUEST_LEN);
+        let mut waited = false;
+        loop {
+            match endpoint.claim() {
+                Ok(EndpointClaim::Owner(owned)) => {
+                    if waited {
+                        tracing::info!(target: "istmo.documents", "the running instance quit; taking over");
+                    }
+                    let server = owned
+                        .serve(forwarded_launch_handler(Arc::downgrade(runtime)))
+                        .map_err(|err| {
+                            tracing::warn!(target: "istmo.documents", %err, "not accepting forwarded launches");
+                        })
+                        .ok();
+                    return primary(server);
+                }
+                Ok(EndpointClaim::Taken) => {
+                    if !waited {
+                        tracing::info!(target: "istmo.documents", "another instance runs; waiting for it to quit");
+                        waited = true;
+                    }
+                    std::thread::sleep(poll);
+                }
+                Err(err) => {
+                    tracing::warn!(target: "istmo.documents", %err, "single instance unavailable");
+                    return primary(None);
+                }
+            }
+        }
+    }
+
     /// Whether later launches are forwarded to this process right now.
     /// Turns `false` when the endpoint is lost (removed from disk).
     #[must_use]
@@ -665,6 +736,46 @@ mod tests {
             panic!("launch after the primary quit must be primary");
         };
         assert!(next.is_serving());
+    }
+
+    /// A supervised launch waits for the primary to quit, never forwards
+    /// (no activation reaches the primary), then serves.
+    #[test]
+    fn take_over_waits_for_the_primary_to_quit() {
+        let rt = Runtime::mock().runtime;
+        let documents = Documents::from_runtime(&rt).unwrap();
+        let activations = documents.activations();
+        let key =
+            EndpointName::try_from(format!("istmo-test-take-over-{}", std::process::id()).as_str())
+                .unwrap();
+        let Startup::Primary(primary) = DocumentsPublisher::start(&rt, [], Some(&key)).unwrap()
+        else {
+            panic!("first launch must be primary");
+        };
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiting_rt = Arc::clone(&rt);
+        let waiting_key = key;
+        let waiter = std::thread::spawn(move || {
+            let publisher = DocumentsPublisher::take_over(
+                &waiting_rt,
+                [],
+                Some(&waiting_key),
+                Duration::from_millis(10),
+            )
+            .unwrap();
+            done.send(()).unwrap();
+            publisher
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_millis(200)).is_err(),
+            "took over while the primary runs"
+        );
+        assert!(activations.try_recv().is_none());
+
+        drop(primary);
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(waiter.join().unwrap().is_serving());
     }
 
     #[test]
