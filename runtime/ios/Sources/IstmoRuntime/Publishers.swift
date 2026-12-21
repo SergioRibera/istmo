@@ -12,6 +12,7 @@ import Foundation
 private let SYSTEM_INFO_LOCALE_CHANNEL = "istmo.system_info.locale"
 private let SYSTEM_INFO_TIMEZONE_CHANNEL = "istmo.system_info.timezone"
 private let SYSTEM_INFO_FORMATS_CHANNEL = "istmo.system_info.formats"
+private let SYSTEM_INFO_LANGUAGES_CHANNEL = "istmo.system_info.languages"
 private let DEVICE_INFO_CHANNEL = "istmo.device_info"
 private let THEME_PREFERENCE_CHANNEL = "istmo.theme_preference"
 private let NETWORK_STATE_CHANNEL = "istmo.network_state"
@@ -232,6 +233,17 @@ extension IstmoRuntime {
         writeOptionString(&out, script)
         Bincode.writeVarintU64(&out, direction.rawValue)
         publishEarlyLatest(channel: SYSTEM_INFO_LOCALE_CHANNEL, payload: out)
+    }
+
+    /// The languages the person wants interfaces in, most preferred
+    /// first, as BCP-47 tags; mirrors `istmo_plugins::PreferredLanguages`.
+    public func publishPreferredLanguages(_ tags: [String]) {
+        var out = Data()
+        Bincode.writeVarintU64(&out, UInt64(tags.count))
+        for tag in tags {
+            Bincode.writeString(&out, tag)
+        }
+        publishEarlyLatest(channel: SYSTEM_INFO_LANGUAGES_CHANNEL, payload: out)
     }
 
     public func publishTimezone(

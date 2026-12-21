@@ -33,7 +33,8 @@
 //! - [`documents`] — files the OS asks the app to open, plus the desktop
 //!   single-instance forwarding in `documents_publisher`.
 //! - [`safe_area`] — safe-area insets published by the host UI layer.
-//! - [`system_info`] — locale, time zone, formatting preferences, uptime
+//! - [`system_info`] — locale, preferred languages, time zone, formatting
+//!   preferences, uptime
 //!   and the device wall clock.
 //! - [`device_info`] — device name, model, OS, CPU, RAM and screen.
 //! - [`capabilities`] — hardware feature flags.
@@ -186,10 +187,10 @@ pub use crate::storage_info_publisher::StorageInfoPublisher;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use crate::system_info::SystemInfoPublisher;
 pub use crate::system_info::{
-    CalendarSystem, Formats, FormatsStream, LayoutDirection, Locale, LocaleStream,
-    MeasurementSystem, SYSTEM_INFO_FORMATS_CHANNEL, SYSTEM_INFO_LOCALE_CHANNEL,
-    SYSTEM_INFO_PLUGIN_ID, SYSTEM_INFO_TIMEZONE_CHANNEL, SystemInfoClient, TemperatureUnit,
-    TimeZone, TimeZoneStream,
+    CalendarSystem, Formats, FormatsStream, LanguagesStream, LayoutDirection, Locale, LocaleStream,
+    MeasurementSystem, PreferredLanguages, SYSTEM_INFO_FORMATS_CHANNEL,
+    SYSTEM_INFO_LANGUAGES_CHANNEL, SYSTEM_INFO_LOCALE_CHANNEL, SYSTEM_INFO_PLUGIN_ID,
+    SYSTEM_INFO_TIMEZONE_CHANNEL, SystemInfoClient, TemperatureUnit, TimeZone, TimeZoneStream,
 };
 pub use crate::task_scheduler::{
     ExistingWorkPolicy, TASK_SCHEDULER_PLUGIN_ID, TaskHandle, TaskRequest, TaskScheduler,

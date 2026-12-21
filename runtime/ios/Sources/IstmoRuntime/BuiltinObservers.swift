@@ -257,7 +257,8 @@ public enum IstmoCapabilitiesObserver {
     }
 }
 
-/// `publishLocale` / `publishTimezone` / `publishFormats` on
+/// `publishLocale` / `publishPreferredLanguages` / `publishTimezone` /
+/// `publishFormats` on
 /// `NSLocale.currentLocaleDidChangeNotification` and
 /// `NSSystemTimeZoneDidChangeNotification`.
 public final class IstmoSystemInfoObserver {
@@ -326,6 +327,10 @@ public final class IstmoSystemInfoObserver {
             script: script,
             direction: direction
         )
+        // The interface languages of Settings (per app when the person
+        // chose one for this app), most preferred first.
+        let preferred = Locale.preferredLanguages
+        runtime.publishPreferredLanguages(preferred.isEmpty ? [bcp47] : preferred)
 
         let tz = TimeZone.current
         runtime.publishTimezone(

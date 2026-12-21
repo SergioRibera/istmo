@@ -10,6 +10,15 @@
 //!   + DST).
 //! - [`SYSTEM_INFO_FORMATS_CHANNEL`] — [`Formats`] (24h, first day of
 //!   week, measurement, currency, separators, calendar).
+//! - [`SYSTEM_INFO_LANGUAGES_CHANNEL`] — [`PreferredLanguages`], the
+//!   languages the person wants interfaces in, most preferred first. It
+//!   is not [`Locale`]: on macOS, iOS and Windows the formatting region
+//!   and the interface languages are separate settings, and every
+//!   platform keeps a list to fall back through. Android publishes the
+//!   app's `Configuration.locales` (the per-app language of Android 13+
+//!   when one is set), Apple `Locale.preferredLanguages`, Windows
+//!   `GetUserPreferredUILanguages`, Linux `LANGUAGE` then `LC_ALL`,
+//!   `LC_MESSAGES` and `LANG`.
 //!
 //! The runtime observers push updates when the user changes OS settings
 //! (`ACTION_LOCALE_CHANGED` / `ACTION_TIMEZONE_CHANGED` /
@@ -48,6 +57,8 @@ pub const SYSTEM_INFO_LOCALE_CHANNEL: &str = "istmo.system_info.locale";
 pub const SYSTEM_INFO_TIMEZONE_CHANNEL: &str = "istmo.system_info.timezone";
 /// Early-event channel of [`Formats`].
 pub const SYSTEM_INFO_FORMATS_CHANNEL: &str = "istmo.system_info.formats";
+/// Early-event channel of [`PreferredLanguages`].
+pub const SYSTEM_INFO_LANGUAGES_CHANNEL: &str = "istmo.system_info.languages";
 
 /// The user's language and region.
 #[message(wincode = "::wincode")]
@@ -62,6 +73,33 @@ pub struct Locale {
     /// ISO 15924 script, Title-cased: `Latn`, `Hans`.
     pub script: Option<String>,
     pub direction: LayoutDirection,
+}
+
+/// The languages the person wants interfaces in, most preferred first.
+#[message(wincode = "::wincode")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct PreferredLanguages {
+    /// BCP-47 tags as the platform reports them (`es-AR`, `en`,
+    /// `zh-Hans-CN`); never empty once published.
+    pub tags: Vec<String>,
+}
+
+impl PreferredLanguages {
+    /// The first tag whose primary language subtag `accept` takes, and
+    /// that subtag: what an app with a fixed set of translations shows.
+    ///
+    /// ```
+    /// # use istmo_plugins::PreferredLanguages;
+    /// let langs = PreferredLanguages { tags: vec!["fr-CA".into(), "es-AR".into()] };
+    /// assert_eq!(langs.first_of(|lang| matches!(lang, "en" | "es")), Some("es"));
+    /// ```
+    #[must_use]
+    pub fn first_of(&self, mut accept: impl FnMut(&str) -> bool) -> Option<&str> {
+        self.tags.iter().find_map(|tag| {
+            let primary = tag.split(['-', '_']).next().unwrap_or_default();
+            accept(primary).then_some(primary)
+        })
+    }
 }
 
 #[message(wincode = "::wincode")]
@@ -149,6 +187,11 @@ impl LatestValue for Formats {
     const CHANNEL: &'static str = SYSTEM_INFO_FORMATS_CHANNEL;
 }
 
+impl LatestValue for PreferredLanguages {
+    const PLUGIN_ID: &'static str = SYSTEM_INFO_PLUGIN_ID;
+    const CHANNEL: &'static str = SYSTEM_INFO_LANGUAGES_CHANNEL;
+}
+
 /// Locales as they are published.
 pub type LocaleStream = EarlyStream<Locale>;
 
@@ -158,6 +201,9 @@ pub type TimeZoneStream = EarlyStream<TimeZone>;
 /// Formatting preferences as they are published.
 pub type FormatsStream = EarlyStream<Formats>;
 
+/// Preferred languages as they are published.
+pub type LanguagesStream = EarlyStream<PreferredLanguages>;
+
 /// Reader for the locale, time zone and formats the platform publishes,
 /// plus the wall clock and uptime.
 #[derive(Debug, Clone)]
@@ -165,6 +211,7 @@ pub struct SystemInfoClient {
     locale: LatestClient<Locale>,
     timezone: LatestClient<TimeZone>,
     formats: LatestClient<Formats>,
+    languages: LatestClient<PreferredLanguages>,
 }
 
 impl Plugin for SystemInfoClient {
@@ -193,6 +240,7 @@ impl SystemInfoClient {
             locale: LatestClient::from_runtime(rt)?,
             timezone: LatestClient::from_runtime(rt)?,
             formats: LatestClient::from_runtime(rt)?,
+            languages: LatestClient::from_runtime(rt)?,
         })
     }
 
@@ -239,6 +287,24 @@ impl SystemInfoClient {
     #[must_use]
     pub fn formats_stream(&self) -> FormatsStream {
         self.formats.stream()
+    }
+
+    /// The retained preferred languages, `None` before the first publish
+    /// (and on runtimes whose native side predates the stream: fall back
+    /// to [`current_locale`](Self::current_locale) there).
+    ///
+    /// # Errors
+    ///
+    /// [`IstmoError::Codec`] when the retained payload does not decode.
+    pub fn current_languages(&self) -> Result<Option<PreferredLanguages>, IstmoError> {
+        self.languages.current()
+    }
+
+    /// Subscribe to changes of the preferred languages, starting with the
+    /// retained value.
+    #[must_use]
+    pub fn languages_stream(&self) -> LanguagesStream {
+        self.languages.stream()
     }
 
     /// Unix-epoch milliseconds. Pure Rust, no FFI.

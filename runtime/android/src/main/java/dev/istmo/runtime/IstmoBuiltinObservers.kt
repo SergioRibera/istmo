@@ -166,8 +166,23 @@ class IstmoSystemInfoObserver(private val context: Context) {
 
     private fun publishAll() {
         publishLocale()
+        publishLanguages()
         publishTimezone()
         publishFormats()
+    }
+
+    /**
+     * The app's whole locale list: the per-app language of Android 13+
+     * (`LocaleManager`) when one is set, the system's list otherwise.
+     */
+    private fun publishLanguages() {
+        val tags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val locales = context.resources.configuration.locales
+            (0 until locales.size()).map { locales.get(it).toLanguageTag() }
+        } else {
+            listOf(currentLocale().toLanguageTag())
+        }
+        IstmoRuntime.publishPreferredLanguages(tags.ifEmpty { listOf(currentLocale().toLanguageTag()) })
     }
 
     private fun publishLocale() {

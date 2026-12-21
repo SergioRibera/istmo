@@ -2,9 +2,10 @@
 //!
 //! Call [`SystemInfoPublisher::install`] once at startup and tick from
 //! an event loop (or on OS change notifications). Linux reads env +
-//! `/etc/localtime`; macOS calls Foundation via `objc2`; Windows uses
-//! `GetUserDefaultLocaleName` + `GetDynamicTimeZoneInformation` +
-//! `GetLocaleInfoEx` via `windows-sys`.
+//! `/etc/localtime`; macOS calls Foundation via `objc2`
+//! (`NSLocale.preferredLanguages` for the interface languages); Windows
+//! uses `GetUserDefaultLocaleName` + `GetDynamicTimeZoneInformation` +
+//! `GetLocaleInfoEx` + `GetUserPreferredUILanguages` via `windows-sys`.
 //!
 //! Values are coarse by design — accurate wall-clock offset / DST on
 //! Linux requires a tz database crate (`chrono-tz`, `time-tz`); this
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use istmo_core::{IstmoError, Runtime};
 
-use super::{Formats, Locale, TimeZone};
+use super::{Formats, Locale, PreferredLanguages, TimeZone};
 use crate::early::LatestPublisher;
 
 /// Publishes the host's locale, time zone and formats.
@@ -27,6 +28,7 @@ pub struct SystemInfoPublisher {
     locale: LatestPublisher<Locale>,
     timezone: LatestPublisher<TimeZone>,
     formats: LatestPublisher<Formats>,
+    languages: LatestPublisher<PreferredLanguages>,
 }
 
 impl SystemInfoPublisher {
@@ -41,6 +43,7 @@ impl SystemInfoPublisher {
             locale: LatestPublisher::install(runtime)?,
             timezone: LatestPublisher::install(runtime)?,
             formats: LatestPublisher::install(runtime)?,
+            languages: LatestPublisher::install(runtime)?,
         })
     }
 
@@ -51,6 +54,7 @@ impl SystemInfoPublisher {
             self.locale.publish_if_changed(sample.locale);
             self.timezone.publish_if_changed(sample.timezone);
             self.formats.publish_if_changed(sample.formats);
+            self.languages.publish_if_changed(sample.languages);
         }
     }
 }
@@ -60,6 +64,22 @@ struct Sample {
     locale: Locale,
     timezone: TimeZone,
     formats: Formats,
+    languages: PreferredLanguages,
+}
+
+/// `tags` with duplicates dropped (first kept), or the sampled locale's
+/// tag when the platform listed none.
+fn languages(tags: impl IntoIterator<Item = String>, locale: &Locale) -> PreferredLanguages {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        if !tag.is_empty() && !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    if out.is_empty() {
+        out.push(locale.bcp47.clone());
+    }
+    PreferredLanguages { tags: out }
 }
 
 #[allow(
@@ -139,11 +159,37 @@ mod linux {
             calendar: CalendarSystem::Gregorian,
         };
 
+        let languages = super::languages(read_env_languages(), &locale);
         Sample {
             locale,
             timezone,
             formats,
+            languages,
         }
+    }
+
+    /// gettext's order: `LANGUAGE` (a colon list) unless the locale is
+    /// `C`/`POSIX`, then the locale of messages itself.
+    fn read_env_languages() -> Vec<String> {
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()));
+        let posix = locale
+            .as_deref()
+            .is_some_and(|l| l == "C" || l == "POSIX" || l.starts_with("C."));
+        let mut tags = Vec::new();
+        if !posix && let Ok(list) = std::env::var("LANGUAGE") {
+            tags.extend(list.split(':').filter(|t| !t.is_empty()).map(to_tag));
+        }
+        if let Some(locale) = locale.filter(|_| !posix) {
+            tags.push(to_tag(&locale));
+        }
+        tags
+    }
+
+    fn to_tag(posix: &str) -> String {
+        let (language, script, region) = parse_bcp47(posix);
+        canonicalize_tag(&language, script.as_deref(), region.as_deref())
     }
 
     fn read_env_locale() -> String {
@@ -294,11 +340,33 @@ mod apple {
             calendar: calendar_system,
         };
 
+        let preferred = unsafe { preferred_languages() };
+        let languages = super::languages(preferred, &locale);
         Some(Sample {
             locale,
             timezone,
             formats,
+            languages,
         })
+    }
+
+    /// `NSLocale.preferredLanguages`: the interface languages of System
+    /// Settings, most preferred first.
+    unsafe fn preferred_languages() -> Vec<String> {
+        let Some(cls) = AnyClass::get(c"NSLocale") else {
+            return Vec::new();
+        };
+        let array: *mut AnyObject = unsafe { msg_send![cls, preferredLanguages] };
+        if array.is_null() {
+            return Vec::new();
+        }
+        let count: usize = unsafe { msg_send![array, count] };
+        (0..count)
+            .filter_map(|i| {
+                let item: *mut AnyObject = unsafe { msg_send![array, objectAtIndex: i] };
+                unsafe { ns_string_to_rust(item) }
+            })
+            .collect()
     }
 
     unsafe fn autoupdating_locale() -> Option<*mut AnyObject> {
@@ -402,8 +470,9 @@ mod apple {
 #[allow(unsafe_code)]
 mod windows {
     use windows_sys::Win32::Globalization::{
-        GetLocaleInfoEx, GetUserDefaultLocaleName, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SDECIMAL,
-        LOCALE_SINTLSYMBOL, LOCALE_STHOUSAND, LOCALE_STIMEFORMAT,
+        GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserPreferredUILanguages,
+        LOCALE_IFIRSTDAYOFWEEK, LOCALE_SDECIMAL, LOCALE_SINTLSYMBOL, LOCALE_STHOUSAND,
+        LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
     };
     use windows_sys::Win32::System::SystemServices::LOCALE_NAME_MAX_LENGTH;
     use windows_sys::Win32::System::Time::{
@@ -469,11 +538,50 @@ mod windows {
             direction,
         };
 
+        let languages = super::languages(preferred_ui_languages(), &locale);
         Sample {
             locale,
             timezone,
             formats,
+            languages,
         }
+    }
+
+    /// `GetUserPreferredUILanguages`: the display languages of Settings,
+    /// most preferred first, as a double-NUL-terminated list of names.
+    fn preferred_ui_languages() -> Vec<String> {
+        let mut count = 0u32;
+        let mut len = 0u32;
+        // SAFETY: a null buffer with a zero length asks for the length in
+        // UTF-16 units, written to `len`.
+        let sized = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &raw mut count,
+                std::ptr::null_mut(),
+                &raw mut len,
+            )
+        };
+        if sized == 0 || len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; usize::try_from(len).unwrap_or(0)];
+        // SAFETY: `buf` holds the `len` units the first call asked for.
+        let filled = unsafe {
+            GetUserPreferredUILanguages(
+                MUI_LANGUAGE_NAME,
+                &raw mut count,
+                buf.as_mut_ptr(),
+                &raw mut len,
+            )
+        };
+        if filled == 0 {
+            return Vec::new();
+        }
+        buf.split(|&unit| unit == 0)
+            .filter(|name| !name.is_empty())
+            .filter_map(wide_to_string)
+            .collect()
     }
 
     /// Length the Win32 call returned, minus the NUL terminator; `None`

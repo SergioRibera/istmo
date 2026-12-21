@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream
 private const val SYSTEM_INFO_LOCALE_CHANNEL = "istmo.system_info.locale"
 private const val SYSTEM_INFO_TIMEZONE_CHANNEL = "istmo.system_info.timezone"
 private const val SYSTEM_INFO_FORMATS_CHANNEL = "istmo.system_info.formats"
+private const val SYSTEM_INFO_LANGUAGES_CHANNEL = "istmo.system_info.languages"
 private const val DEVICE_INFO_CHANNEL = "istmo.device_info"
 private const val THEME_PREFERENCE_CHANNEL = "istmo.theme_preference"
 private const val NETWORK_STATE_CHANNEL = "istmo.network_state"
@@ -193,6 +194,19 @@ fun IstmoRuntime.publishLocale(
     writeOptionString(out, script)
     writeEnum(out, direction.discriminant)
     nativeSubmitEarlyLatest(SYSTEM_INFO_LOCALE_CHANNEL, out.toByteArray())
+}
+
+/**
+ * The languages the person wants interfaces in, most preferred first, as
+ * BCP-47 tags; mirrors `istmo_plugins::PreferredLanguages`.
+ */
+fun IstmoRuntime.publishPreferredLanguages(tags: List<String>) {
+    val out = ByteArrayOutputStream()
+    Bincode.writeVarintU64(out, tags.size.toLong())
+    for (tag in tags) {
+        Bincode.writeString(out, tag)
+    }
+    nativeSubmitEarlyLatest(SYSTEM_INFO_LANGUAGES_CHANNEL, out.toByteArray())
 }
 
 fun IstmoRuntime.publishTimezone(

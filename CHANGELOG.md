@@ -56,6 +56,18 @@
 
 ### Added
 
+- `istmo.system_info` publishes the person's interface languages,
+  most preferred first (`PreferredLanguages`, channel
+  `istmo.system_info.languages`; `SystemInfoClient::current_languages`
+  and `languages_stream`, `PreferredLanguages::first_of` to pick the
+  first one an app translates). Android: the app's
+  `Configuration.locales` (the per-app language of Android 13+ when set),
+  on every locale change; Apple: `Locale.preferredLanguages`; desktop
+  (`SystemInfoPublisher`): `LANGUAGE` then `LC_ALL`/`LC_MESSAGES`/`LANG`
+  on Linux, `NSLocale.preferredLanguages` on macOS,
+  `GetUserPreferredUILanguages` on Windows. Unlike `Locale` (the
+  formatting region) it follows the language setting where the two
+  differ.
 - `istmo.safe_area` is published for Rust-driven apps without code of
   their own. Android: `IstmoGameActivity` and `IstmoNativeActivity`
   publish every window insets change in dp (`systemBars`, `ime`,

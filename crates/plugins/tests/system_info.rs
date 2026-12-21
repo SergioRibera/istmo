@@ -1,8 +1,8 @@
 use istmo_core::{Runtime, codec};
 use istmo_plugins::{
-    CalendarSystem, Formats, LayoutDirection, Locale, MeasurementSystem,
-    SYSTEM_INFO_FORMATS_CHANNEL, SYSTEM_INFO_LOCALE_CHANNEL, SYSTEM_INFO_TIMEZONE_CHANNEL,
-    SystemInfoClient, TemperatureUnit, TimeZone,
+    CalendarSystem, Formats, LayoutDirection, Locale, MeasurementSystem, PreferredLanguages,
+    SYSTEM_INFO_FORMATS_CHANNEL, SYSTEM_INFO_LANGUAGES_CHANNEL, SYSTEM_INFO_LOCALE_CHANNEL,
+    SYSTEM_INFO_TIMEZONE_CHANNEL, SystemInfoClient, TemperatureUnit, TimeZone,
 };
 
 fn sample_locale() -> Locale {
@@ -66,6 +66,30 @@ fn late_subscriber_receives_retained_locale_first() {
 
     let stream = plugin.locale_stream();
     assert_eq!(stream.recv().unwrap(), sample_locale());
+}
+
+#[test]
+fn preferred_languages_are_retained_and_follow_changes() {
+    let init = Runtime::mock();
+    let rt = init.runtime;
+    let plugin = SystemInfoClient::from_runtime(&rt).expect("declared");
+    assert!(plugin.current_languages().unwrap().is_none());
+
+    let first = PreferredLanguages {
+        tags: vec!["fr-CA".into(), "es-AR".into(), "en".into()],
+    };
+    publish(&rt, SYSTEM_INFO_LANGUAGES_CHANNEL, &first);
+    assert_eq!(plugin.current_languages().unwrap(), Some(first.clone()));
+    assert_eq!(first.first_of(|l| matches!(l, "en" | "es")), Some("es"));
+
+    let stream = plugin.languages_stream();
+    assert_eq!(stream.recv().unwrap(), first);
+    let next = PreferredLanguages {
+        tags: vec!["en-GB".into()],
+    };
+    publish(&rt, SYSTEM_INFO_LANGUAGES_CHANNEL, &next);
+    assert_eq!(stream.recv().unwrap(), next);
+    assert_eq!(next.first_of(|l| l == "es"), None);
 }
 
 #[test]
