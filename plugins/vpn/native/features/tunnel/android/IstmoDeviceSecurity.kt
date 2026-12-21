@@ -22,7 +22,7 @@ internal object IstmoDeviceSecurity {
     /** A PIN, pattern or password protects the device (API 23+). */
     private fun secureLock(context: Context): Boolean? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
-        val keyguard = context.getSystemService(KeyguardManager::class.java) ?: return null
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return null
         return keyguard.isDeviceSecure
     }
 
@@ -33,7 +33,8 @@ internal object IstmoDeviceSecurity {
      * and counts as not encrypted.
      */
     private fun storageEncrypted(context: Context): Boolean? {
-        val policy = context.getSystemService(DevicePolicyManager::class.java) ?: return null
+        // By name: `getSystemService(Class)` needs API 23.
+        val policy = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager ?: return null
         return when (policy.storageEncryptionStatus) {
             DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE,
             DevicePolicyManager.ENCRYPTION_STATUS_ACTIVE_PER_USER -> true

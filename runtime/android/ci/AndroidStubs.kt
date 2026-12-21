@@ -31,6 +31,8 @@ open class Context {
         const val CLIPBOARD_SERVICE: String = "clipboard"
         const val ACTIVITY_SERVICE: String = "activity"
         const val POWER_SERVICE: String = "power"
+        const val KEYGUARD_SERVICE: String = "keyguard"
+        const val DEVICE_POLICY_SERVICE: String = "device_policy"
     }
 }
 

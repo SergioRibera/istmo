@@ -629,6 +629,10 @@
 
 ### Fixed
 
+- `istmo-vpn` (Android): `device_security` reads the keyguard and device
+  policy services by name, so it no longer fails on Android 5 (API 21 /
+  22), where `getSystemService(Class)` does not exist.
+
 - `istmo-vpn` rustdoc without the `tokio` feature: the `TunDevice` docs
   linked `TokioTunDevice`, which only exists with it.
 
