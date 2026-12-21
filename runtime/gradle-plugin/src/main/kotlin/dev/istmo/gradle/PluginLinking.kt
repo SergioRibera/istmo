@@ -82,7 +82,12 @@ internal object PluginLinking {
                     val appChildren = child.childNodes
                     for (j in 0 until appChildren.length) {
                         val appChild = appChildren.item(j) as? Element ?: continue
-                        application.appendChild(out.importNode(appChild, true))
+                        val same = sameComponent(application, appChild)
+                        if (same == null) {
+                            application.appendChild(out.importNode(appChild, true))
+                        } else {
+                            mergeInto(same, appChild)
+                        }
                     }
                 } else {
                     root.appendChild(out.importNode(child, true))
@@ -95,6 +100,52 @@ internal object PluginLinking {
             setOutputProperty(OutputKeys.INDENT, "yes")
         }
         dest.outputStream().use { transformer.transform(DOMSource(out), StreamResult(it)) }
+    }
+
+    /**
+     * The component of [application] declaring the same `android:name` as
+     * [element] with the same tag: two plugin directories (a crate's
+     * `native/features/<f>/android/`) may each declare part of one
+     * component, which the manifest merger accepts from separate files but
+     * refuses twice in one.
+     */
+    private fun sameComponent(application: Element, element: Element): Element? {
+        val name = element.getAttributeNS(ANDROID_NS, "name").ifEmpty { return null }
+        val children = application.childNodes
+        for (i in 0 until children.length) {
+            val child = children.item(i) as? Element ?: continue
+            if (child.tagName == element.tagName && child.getAttributeNS(ANDROID_NS, "name") == name) return child
+        }
+        return null
+    }
+
+    /** Add [source]'s attributes and children to [target], as the merger does across files. */
+    private fun mergeInto(target: Element, source: Element) {
+        val attributes = source.attributes
+        for (i in 0 until attributes.length) {
+            val attribute = attributes.item(i)
+            val namespace = attribute.namespaceURI
+            if (namespace == XMLNS_NS) continue
+            val present = if (namespace == null) target.hasAttribute(attribute.nodeName)
+            else target.hasAttributeNS(namespace, attribute.localName)
+            if (present) {
+                val existing = if (namespace == null) target.getAttribute(attribute.nodeName)
+                else target.getAttributeNS(namespace, attribute.localName)
+                if (existing != attribute.nodeValue) {
+                    throw GradleException(
+                        "${target.tagName} ${target.getAttributeNS(ANDROID_NS, "name")}: " +
+                            "${attribute.nodeName} is both \"$existing\" and \"${attribute.nodeValue}\" in plugin manifests",
+                    )
+                }
+                continue
+            }
+            target.setAttributeNodeNS(target.ownerDocument.importNode(attribute, true) as org.w3c.dom.Attr)
+        }
+        val children = source.childNodes
+        for (i in 0 until children.length) {
+            val child = children.item(i) as? Element ?: continue
+            target.appendChild(target.ownerDocument.importNode(child, true))
+        }
     }
 
     private fun checkMinSdk(variant: Variant, plugins: List<LinkedPlugin>, tag: String) {

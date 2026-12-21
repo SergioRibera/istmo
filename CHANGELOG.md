@@ -37,6 +37,17 @@
   earlier versions are not carried over (`prepare` and `set_notification`
   again).
 
+- `istmo-vpn` (Android): `VpnClient` reaches `IstmoVpnService` through a
+  binder link (a `Messenger` bound with its own intent action, without
+  creating the service, bound again when the service stops or its process
+  restarts) instead of in-process objects: state, `send_message`
+  (chunked, 60 s for the answer), `tunnel_messages` (64 queued), `stop`,
+  `always_on` and notification changes. The provider configuration and
+  the notification are kept in files under `no_backup/istmo-vpn/` instead
+  of `SharedPreferences`, read anew by every process; values kept by
+  earlier versions are not carried over (`prepare` and `set_notification`
+  again).
+
 - `istmo-web-auth`: `SignInFlow::complete` also takes `http` authorization
   URLs on a loopback address (`127.0.0.0/8`, `[::1]`, `localhost`), for a
   provider running on the same machine in development and tests; the
@@ -44,6 +55,19 @@
   Android backend keeps refusing plain `http`.
 
 ### Added
+
+- `istmo-vpn`: `tunnel-process` feature (Android): `IstmoVpnService`, the
+  Rust `TunnelHandler` and `istmo.vpn.tunnel` run in a process of their
+  own (`android:process=":tunnel"`, the runtime started headless there),
+  as the packet tunnel extension does on iOS, so the app's process can
+  end while the tunnel runs.
+
+- Android runtime: `IstmoGameActivity` and `IstmoNativeActivity` end their
+  process before the platform teardown when destroyed for good and no
+  service of the app was started in it (`ExitOnDestroy`, overridable;
+  `Never` keeps the old behaviour). winit never returns from its event
+  loop, so `onDestroy` used to block the main thread for good in a process
+  something else kept alive (an ANR).
 
 - `istmo-vpn`: `tunnel-process` feature (Android): `IstmoVpnService`, the
   Rust `TunnelHandler` and `istmo.vpn.tunnel` run in a process of their
@@ -680,6 +704,14 @@
   `FilePicker` impls must implement the new methods.
 
 ### Fixed
+
+- Gradle plugin, AGP before 8.3: the combined plugin manifest merges
+  components two plugin directories declare under one name (as the
+  manifest merger does across files) instead of declaring them twice.
+
+- `istmo-vpn` (Android): `device_security` reads the keyguard and device
+  policy services by name, so it no longer fails on Android 5 (API 21 /
+  22), where `getSystemService(Class)` does not exist.
 
 - `istmo-vpn` (Android): `device_security` reads the keyguard and device
   policy services by name, so it no longer fails on Android 5 (API 21 /
