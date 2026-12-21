@@ -56,6 +56,16 @@
 
 ### Added
 
+- `istmo.safe_area` is published for Rust-driven apps without code of
+  their own. Android: `IstmoGameActivity` and `IstmoNativeActivity`
+  publish every window insets change in dp (`systemBars`, `ime`,
+  `displayCutout`; with gesture navigation `systemBars.bottom` is the
+  handle's strip, never the system-gesture area) and every frame of the
+  keyboard's show and hide animation (`IstmoSafeArea`). iOS:
+  `IstmoApp.run()` publishes the key window's safe area and the
+  keyboard's height above the window's bottom edge from the keyboard
+  frame notifications (`IstmoSafeArea`). Before, nothing published on
+  either unless the app did, and readers fell back to guesses.
 - `istmo-vpn`: `tunnel-process` feature (Android): `IstmoVpnService`, the
   Rust `TunnelHandler` and `istmo.vpn.tunnel` run in a process of their
   own (`android:process=":tunnel"`, the runtime started headless there),

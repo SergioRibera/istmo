@@ -3,6 +3,12 @@
 //! Delivered as an early-event stream so subscribers attaching after
 //! the first insets update see the current value immediately.
 //!
+//! Rust-driven apps get them without code of their own: on Android
+//! `IstmoGameActivity` and `IstmoNativeActivity` publish every window
+//! insets change and every frame of the keyboard's animation, in dp
+//! (`IstmoSafeArea.kt`); on iOS `IstmoApp.run()` publishes the key
+//! window's safe area and the keyboard's height (`IstmoSafeArea.swift`).
+//!
 //! `SafeAreaPublisher` (behind the `winit-publisher` feature) lets a
 //! Rust-driven UI publish the insets itself: on iOS it reads the key
 //! window of the active scene, elsewhere it publishes nothing. Hosts

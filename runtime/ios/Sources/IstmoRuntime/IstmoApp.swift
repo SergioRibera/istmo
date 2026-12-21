@@ -33,6 +33,9 @@ public enum IstmoApp {
         // Before `entry` reaches `UIApplicationMain` and sets the delegate.
         IstmoDeepLinks.install()
         #endif
+        #if os(iOS)
+        IstmoSafeArea.install()
+        #endif
         exit(entry())
     }
 }

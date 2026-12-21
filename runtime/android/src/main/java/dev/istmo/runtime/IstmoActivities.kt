@@ -3,6 +3,10 @@ package dev.istmo.runtime
 import android.app.NativeActivity
 import android.content.Intent
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.androidgamesdk.GameActivity
 
 /**
@@ -56,9 +60,18 @@ open class IstmoGameActivity : GameActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         IstmoHost.onCreate(this)
         super.onCreate(savedInstanceState)
+        // The surface view's insets listener is GameActivity's own; the
+        // keyboard animation is followed on its parent.
+        (mSurfaceView?.parent as? View)?.let { IstmoSafeArea.follow(this, it) }
         // A recreated activity (rotation, process restore) already
         // published the intent it was started with.
         if (savedInstanceState == null) IstmoDeepLinks.publish(intent)
+    }
+
+    /** Publishes every inset change to `istmo.safe_area` (see [IstmoSafeArea]). */
+    override fun onApplyWindowInsets(v: View, insets: WindowInsetsCompat): WindowInsetsCompat {
+        IstmoSafeArea.publish(this, insets)
+        return super.onApplyWindowInsets(v, insets)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -88,6 +101,12 @@ open class IstmoNativeActivity : NativeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         IstmoHost.onCreate(this)
         super.onCreate(savedInstanceState)
+        val decor = window.decorView
+        ViewCompat.setOnApplyWindowInsetsListener(decor) { v, insets ->
+            IstmoSafeArea.publish(this, insets)
+            ViewCompat.onApplyWindowInsets(v, insets)
+        }
+        (decor as? ViewGroup)?.getChildAt(0)?.let { IstmoSafeArea.follow(this, it) }
         if (savedInstanceState == null) IstmoDeepLinks.publish(intent)
     }
 
