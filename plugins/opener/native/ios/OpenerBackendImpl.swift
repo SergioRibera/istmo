@@ -48,4 +48,52 @@ public final class OpenerBackendImpl: OpenerBackend {
         throw Opener.OpenError.noHandler
         #endif
     }
+
+    /// The app's page in Settings, and (iOS 16+) its notification page;
+    /// iOS has no public link to any other settings page.
+    public func open_settings(page: Opener.SettingsPage) async throws -> Opener.SettingsPage {
+        #if canImport(UIKit)
+        let target: (Opener.SettingsPage, String)
+        switch page {
+        case .app:
+            target = (.app, UIApplication.openSettingsURLString)
+        case .appNotifications:
+            if #available(iOS 16.0, *) {
+                target = (.appNotifications, UIApplication.openNotificationSettingsURLString)
+            } else {
+                target = (.app, UIApplication.openSettingsURLString)
+            }
+        case .vpn, .batteryOptimization, .vendorAutostart:
+            throw Opener.OpenError.unsupported
+        }
+        guard let url = URL(string: target.1) else { throw Opener.OpenError.invalid }
+        let opened = await withCheckedContinuation { cont in
+            DispatchQueue.main.async {
+                UIApplication.shared.open(url, options: [:]) { ok in cont.resume(returning: ok) }
+            }
+        }
+        if !opened {
+            throw Opener.OpenError.noHandler
+        }
+        return target.0
+        #else
+        throw Opener.OpenError.unsupported
+        #endif
+    }
+
+    public func has_settings(page: Opener.SettingsPage) async throws -> Bool {
+        #if canImport(UIKit)
+        switch page {
+        case .app:
+            return true
+        case .appNotifications:
+            if #available(iOS 16.0, *) { return true }
+            return false
+        case .vpn, .batteryOptimization, .vendorAutostart:
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
 }

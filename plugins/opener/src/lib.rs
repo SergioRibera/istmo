@@ -22,6 +22,26 @@
 //! as a constructor argument, and [`DesktopOpener::with_policy`] does
 //! the same on desktop.
 //!
+//! # System settings pages
+//!
+//! [`Opener::open_settings`] opens a named page of the system settings,
+//! such as the app's notification settings or the VPN settings, which
+//! have no URL an app may open. Each page falls back to the closest one
+//! the device has, and the call answers the page it opened:
+//!
+//! | [`SettingsPage`] | Android | iOS |
+//! |---|---|---|
+//! | `App` | `ACTION_APPLICATION_DETAILS_SETTINGS` (battery, permissions, notifications) | `openSettingsURLString` |
+//! | `AppNotifications` | 8+ `ACTION_APP_NOTIFICATION_SETTINGS`, else `App` | 16+ `openNotificationSettingsURLString`, else `App` |
+//! | `Vpn` | `ACTION_VPN_SETTINGS` (always-on and lockdown) | [`OpenError::Unsupported`] |
+//! | `BatteryOptimization` | 6+ `ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS`, else `App` | [`OpenError::Unsupported`] |
+//! | `VendorAutostart` | Xiaomi / Redmi / POCO "Autostart" (Security app), else `App` | [`OpenError::Unsupported`] |
+//!
+//! [`Opener::has_settings`] tells whether the page itself (not a
+//! fallback) exists, so an app shows a Xiaomi autostart step only on
+//! Xiaomi. Desktop has no such pages: [`DesktopOpener`] answers
+//! [`OpenError::Unsupported`] and `false`.
+//!
 //! The generated `IstmoPluginRegistry` registers both mobile backends;
 //! desktop apps register [`DesktopOpener`] themselves.
 
@@ -50,6 +70,8 @@ pub enum OpenError {
     Backend(String),
     /// The URL's scheme (carried, lowercased) is not on the allow-list.
     SchemeNotAllowed(String),
+    /// This platform has no such settings page.
+    Unsupported,
 }
 
 impl std::fmt::Display for OpenError {
@@ -59,6 +81,7 @@ impl std::fmt::Display for OpenError {
             Self::Invalid => f.write_str("invalid url"),
             Self::Backend(msg) => write!(f, "opener backend error: {msg}"),
             Self::SchemeNotAllowed(scheme) => write!(f, "url scheme {scheme:?} is not allowed"),
+            Self::Unsupported => f.write_str("no such settings page on this platform"),
         }
     }
 }
@@ -80,6 +103,25 @@ impl From<istmo_core::IstmoError> for OpenError {
     }
 }
 
+/// A page of the system settings; see the [crate docs](crate#system-settings-pages).
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    /// The app's own page: its permissions, notifications and (Android)
+    /// battery usage, where "Restricted" background use is lifted.
+    App,
+    /// The app's notification settings.
+    AppNotifications,
+    /// The system VPN settings, where Android users turn on always-on and
+    /// lockdown.
+    Vpn,
+    /// The system's list of apps and their battery optimization.
+    BatteryOptimization,
+    /// The vendor screen that lets the app start and run by itself
+    /// (Xiaomi, Redmi and POCO "Autostart").
+    VendorAutostart,
+}
+
 /// The plugin trait.
 #[plugin(name = "istmo.opener", crate = "::istmo_core")]
 pub trait Opener {
@@ -87,6 +129,15 @@ pub trait Opener {
     // The desktop opener spawns the platform handler process synchronously.
     #[istmo_macros::blocking]
     async fn open(&self, url: String) -> Result<(), OpenError>;
+
+    /// Open the settings page `page`, or the closest one the device has,
+    /// and answer the page opened. [`OpenError::Unsupported`] when the
+    /// platform has neither.
+    async fn open_settings(&self, page: SettingsPage) -> Result<SettingsPage, OpenError>;
+
+    /// Whether `page` itself exists on this device (a fallback does not
+    /// count). Never shows UI.
+    async fn has_settings(&self, page: SettingsPage) -> bool;
 }
 
 /// Which URL schemes may be opened.
@@ -347,6 +398,21 @@ impl Opener for DesktopOpener {
                 .await
                 .unwrap_or_else(|_| Err(OpenError::Backend("opener wait thread vanished".into())))
         }
+    }
+
+    /// Desktop systems have none of these pages.
+    fn open_settings(
+        &self,
+        _page: SettingsPage,
+    ) -> impl std::future::Future<Output = Result<SettingsPage, OpenError>> + Send + '_ {
+        std::future::ready(Err(OpenError::Unsupported))
+    }
+
+    fn has_settings(
+        &self,
+        _page: SettingsPage,
+    ) -> impl std::future::Future<Output = bool> + Send + '_ {
+        std::future::ready(false)
     }
 }
 

@@ -1,11 +1,13 @@
 package dev.istmo.plugins.opener
 
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.FileUriExposedException
+import android.provider.Settings
 import dev.istmo.runtime.BackendException
 
 /**
@@ -17,6 +19,11 @@ import dev.istmo.runtime.BackendException
  * `CATEGORY_BROWSABLE` activities — the ones that declared they are
  * safe to launch from an untrusted link — so a URL cannot reach
  * exported screens that were never meant to be opened from one.
+ *
+ * Settings pages ([open_settings]) are system intents the backend builds
+ * itself, never from a URL. The vendor pages are found through the
+ * `<queries>` of the plugin's `AndroidManifest.xml` (Android 11+ package
+ * visibility).
  */
 class OpenerBackendImpl(
     private val context: Context,
@@ -59,10 +66,67 @@ class OpenerBackendImpl(
         }
     }
 
+    override suspend fun open_settings(page: SettingsPage): SettingsPage {
+        for ((opened, intent) in candidates(page)) {
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return opened
+            } catch (e: ActivityNotFoundException) {
+                // The next candidate.
+            } catch (e: SecurityException) {
+                // A vendor activity that is not exported to other apps.
+            }
+        }
+        throw BackendException(OpenError.NoHandler)
+    }
+
+    override suspend fun has_settings(page: SettingsPage): Boolean {
+        // The page itself is the first candidate; the rest are fallbacks.
+        val (opened, intent) = candidates(page).firstOrNull() ?: return false
+        return opened == page && intent.resolveActivity(context.packageManager) != null
+    }
+
+    /** The intents that open [page], best first, each with the page it shows. */
+    private fun candidates(page: SettingsPage): List<Pair<SettingsPage, Intent>> {
+        val app = SettingsPage.App to Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}"),
+        )
+        val own: Pair<SettingsPage, Intent>? = when (page) {
+            SettingsPage.App -> null
+            SettingsPage.AppNotifications ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    page to Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                } else {
+                    null
+                }
+            SettingsPage.Vpn -> page to Intent(Settings.ACTION_VPN_SETTINGS)
+            SettingsPage.BatteryOptimization ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    page to Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                } else {
+                    null
+                }
+            SettingsPage.VendorAutostart -> page to Intent().setComponent(XIAOMI_AUTOSTART)
+        }
+        // The VPN settings have no app-specific fallback.
+        return when (page) {
+            SettingsPage.Vpn -> listOfNotNull(own)
+            else -> listOfNotNull(own, app)
+        }
+    }
+
     companion object {
         /** Same list as the Rust `DEFAULT_ALLOWED_SCHEMES`. */
         val DEFAULT_ALLOWED_SCHEMES: Set<String> =
             setOf("http", "https", "mailto", "tel", "sms", "geo")
+
+        /** MIUI / HyperOS "Autostart" in the Security app (Xiaomi, Redmi, POCO). */
+        private val XIAOMI_AUTOSTART = ComponentName(
+            "com.miui.securitycenter",
+            "com.miui.permcenter.autostart.AutoStartManagementActivity",
+        )
 
         /**
          * Control characters (Cc) or invisible format characters (Cf:

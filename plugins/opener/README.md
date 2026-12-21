@@ -48,4 +48,28 @@ The mobile backends are registered by the generated
 `IstmoPluginRegistry`; desktop apps register
 `OpenerHost::new(DesktopOpener::default())` themselves.
 
+## System settings pages
+
+`open_settings(SettingsPage)` opens a page of the system settings that
+has no URL an app may open, falling back to the closest page the device
+has, and answers the page it opened; `has_settings` tells whether the
+page itself exists (Xiaomi autostart only on Xiaomi, Redmi and POCO).
+
+| `SettingsPage` | Android | iOS |
+| --- | --- | --- |
+| `App` | app details (battery, permissions) | the app's page in Settings |
+| `AppNotifications` | 8+ app notification settings, else `App` | 16+ notification settings, else `App` |
+| `Vpn` | VPN settings (always-on, lockdown) | `Unsupported` |
+| `BatteryOptimization` | 6+ battery optimization list, else `App` | `Unsupported` |
+| `VendorAutostart` | Xiaomi Security app's "Autostart", else `App` | `Unsupported` |
+
+Desktop answers `OpenError::Unsupported`. The plugin's Android manifest
+declares the `<queries>` `has_settings` needs on Android 11+.
+
+```rust,ignore
+if opener.has_settings(SettingsPage::VendorAutostart).await? {
+    opener.open_settings(SettingsPage::VendorAutostart).await?;
+}
+```
+
 Full guide: <https://sergioribera.rs/istmo/plugins/opener/>

@@ -11,3 +11,16 @@ Why a URL did not open.
 | `Invalid` | — | The URL could not be parsed. |
 | `Backend` | `String` | Any other platform failure, with its message. |
 | `SchemeNotAllowed` | `String` | The URL's scheme (carried, lowercased) is not on the allow-list. |
+| `Unsupported` | — | This platform has no such settings page. |
+
+### `SettingsPage`
+
+A page of the system settings; see the [crate docs](crate#system-settings-pages).
+
+| Variant | Payload | Description |
+| ------- | ------- | ----------- |
+| `App` | — | The app's own page: its permissions, notifications and (Android) battery usage, where "Restricted" background use is lifted. |
+| `AppNotifications` | — | The app's notification settings. |
+| `Vpn` | — | The system VPN settings, where Android users turn on always-on and lockdown. |
+| `BatteryOptimization` | — | The system's list of apps and their battery optimization. |
+| `VendorAutostart` | — | The vendor screen that lets the app start and run by itself (Xiaomi, Redmi and POCO "Autostart"). |

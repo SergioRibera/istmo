@@ -12,6 +12,21 @@
 
 ### Added
 
+- `istmo-vpn`: `ForegroundNotification` and `set_notification` on
+  `VpnClient` and `TunnelClient`. On Android `IstmoVpnService` then runs
+  as a foreground service (`systemExempted`) with an ongoing notification
+  while the tunnel is up (low-importance channel, lock-screen public
+  version, tap target URI, a stop button), kept across always-on starts;
+  service starts are sticky. iOS accepts it and does nothing.
+- `istmo-vpn`: `battery_optimization` and `request_battery_exemption` on
+  `VpnClient` (`Unrestricted`, `Optimized`, `Restricted`,
+  `NotApplicable`); the `tunnel` feature declares
+  `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+- `istmo-opener`: `open_settings(SettingsPage)` and `has_settings` for the
+  app's settings, its notification settings, the VPN settings, the
+  battery optimization list and Xiaomi's autostart screen, with
+  fallbacks; `OpenError::Unsupported`.
+
 - Host activities and the iOS app entry publish opened links on the
   `istmo.deeplinks` queue: `IstmoGameActivity` and `IstmoNativeActivity`
   publish the `ACTION_VIEW` intent that created them and every one

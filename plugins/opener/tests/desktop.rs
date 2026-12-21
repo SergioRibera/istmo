@@ -1,4 +1,4 @@
-use istmo_opener::{DesktopOpener, OpenError, Opener, SchemePolicy};
+use istmo_opener::{DesktopOpener, OpenError, Opener, SchemePolicy, SettingsPage};
 
 #[test]
 fn empty_url_is_invalid() {
@@ -77,4 +77,23 @@ fn plugin_error_payload_decodes_to_typed_error() {
     let bytes = istmo_core::codec::encode(&OpenError::NoHandler).expect("encode");
     let err = OpenError::from(istmo_core::IstmoError::PluginError { bytes });
     assert_eq!(err, OpenError::NoHandler);
+}
+
+#[test]
+fn desktop_has_no_settings_pages() {
+    let opener = DesktopOpener::default();
+    for page in [
+        SettingsPage::App,
+        SettingsPage::AppNotifications,
+        SettingsPage::Vpn,
+        SettingsPage::BatteryOptimization,
+        SettingsPage::VendorAutostart,
+    ] {
+        assert!(!pollster::block_on(opener.has_settings(page)), "{page:?}");
+        assert_eq!(
+            pollster::block_on(opener.open_settings(page)),
+            Err(OpenError::Unsupported),
+            "{page:?}"
+        );
+    }
 }
