@@ -1,8 +1,10 @@
 package dev.istmo.runtime
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Process
 import android.util.Log
 import java.lang.ref.WeakReference
 
@@ -149,6 +151,49 @@ object IstmoHost {
         rebindTo?.let(::bindActivityPlugins)
         if (dropActivityPlugins) {
             registrant()?.releaseActivityPlugins()
+        }
+    }
+
+    /**
+     * End the process from [activity]'s `onDestroy`, before the platform
+     * activity's own teardown, when [policy] says so (see
+     * [ExitOnDestroy]). Returns only when the process stays: on a
+     * configuration change, with [ExitOnDestroy.Never], or when
+     * [ExitOnDestroy.WhenNoServiceRuns] finds a started service or another
+     * live istmo activity in this process.
+     */
+    @JvmStatic
+    fun exitBeforeTeardown(activity: Activity, policy: ExitOnDestroy) {
+        if (activity.isChangingConfigurations) return
+        when (policy) {
+            ExitOnDestroy.Never -> return
+            ExitOnDestroy.WhenNoServiceRuns -> {
+                val others = synchronized(this) {
+                    liveActivities.any { ref -> ref.get().let { it != null && it !== activity && !it.isFinishing } }
+                }
+                if (others || serviceStartedInThisProcess(activity)) return
+            }
+            ExitOnDestroy.Always -> Unit
+        }
+        Log.i(TAG, "${activity.javaClass.simpleName} destroyed for good; ending the process")
+        Process.killProcess(Process.myPid())
+    }
+
+    /**
+     * A service of this app runs started (or in the foreground) in this
+     * process. `getRunningServices` still lists the caller's own services
+     * on Android 8+; when it cannot answer, the process is assumed busy.
+     */
+    private fun serviceStartedInThisProcess(context: Context): Boolean {
+        val activities = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+        val pid = Process.myPid()
+        return try {
+            @Suppress("DEPRECATION")
+            activities.getRunningServices(Int.MAX_VALUE).any { info ->
+                info.pid == pid && info.service.packageName == context.packageName && (info.started || info.foreground)
+            }
+        } catch (e: SecurityException) {
+            true
         }
     }
 
