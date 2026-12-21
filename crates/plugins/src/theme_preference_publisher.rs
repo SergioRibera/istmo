@@ -1,11 +1,15 @@
 //! Pure-Rust desktop sampler for
 //! [`ThemePreferenceClient`](super::theme_preference::ThemePreferenceClient).
 //!
-//! Covers the single most-asked signal — the user's light/dark
-//! preference — on Linux (XDG desktop portal, then `gsettings`), macOS (`defaults read`) and
-//! Windows (Registry `AppsUseLightTheme`). Font scale, accessibility
-//! flags and accent-colour pickers vary wildly across desktop DEs;
-//! leave those to the per-app observer until a real consumer surfaces.
+//! Covers the user's light/dark preference on Linux (XDG desktop portal,
+//! then `gsettings`), macOS (`defaults read`) and Windows (Registry
+//! `AppsUseLightTheme`), and the text size on Linux (the portal's or
+//! `gsettings`' `org.gnome.desktop.interface text-scaling-factor`, which
+//! GNOME's Large Text and most portal backends set) and Windows (the
+//! Accessibility `TextScaleFactor`, 100 to 225 percent). macOS has no
+//! system text size for `AppKit` applications, so its scale stays `1.0`.
+//! Accessibility flags and accent-colour pickers vary wildly across
+//! desktop DEs; they stay at their defaults.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,13 +69,47 @@ fn sample() -> ThemePreference {
         color_scheme: color_scheme(),
         accent_color: None,
         high_contrast: false,
-        font_scale: 1.0,
+        font_scale: font_scale(),
         reduce_motion: false,
         reduce_transparency: false,
         bold_text: false,
         invert_colors: false,
         screen_reader_active: false,
     }
+}
+
+/// Text scales outside this range are refused as misreadings.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const FONT_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
+
+/// A text scale as read from the host, `1.0` when it is not a usable
+/// number.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn clamp_font_scale(scale: f64) -> f32 {
+    #[allow(clippy::cast_possible_truncation, reason = "scales are small")]
+    let scale = scale as f32;
+    if scale.is_finite() && FONT_SCALE_RANGE.contains(&scale) {
+        scale
+    } else {
+        1.0
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn font_scale() -> f32 {
+    #[cfg(target_os = "linux")]
+    {
+        linux::font_scale()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::font_scale()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+const fn font_scale() -> f32 {
+    1.0
 }
 
 fn color_scheme() -> ColorScheme {
@@ -111,6 +149,8 @@ mod linux {
     const SETTINGS: &str = "org.freedesktop.portal.Settings";
     const APPEARANCE: &str = "org.freedesktop.appearance";
     const COLOR_SCHEME: &str = "color-scheme";
+    const INTERFACE: &str = "org.gnome.desktop.interface";
+    const TEXT_SCALING: &str = "text-scaling-factor";
     const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 
     /// A hung portal must not stall the sampler past its next tick.
@@ -135,7 +175,46 @@ mod linux {
         gsettings_color_scheme()
     }
 
+    /// GNOME's text scaling factor, through the portal (sandboxes,
+    /// non-GNOME desktops whose portal backend reads the same key) and
+    /// then `gsettings`; `1.0` when neither knows it.
+    pub(super) fn font_scale() -> f32 {
+        match portal_read(INTERFACE, TEXT_SCALING) {
+            Ok(value) => {
+                if let Some(scale) = scale_from_portal_value(&value) {
+                    return super::clamp_font_scale(scale);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(target: "istmo.theme_preference", %err, "portal has no text scale, reading gsettings");
+            }
+        }
+        read_gsettings(INTERFACE, TEXT_SCALING)
+            .and_then(|value| scale_from_gsettings(&value))
+            .map_or(1.0, super::clamp_font_scale)
+    }
+
+    /// `text-scaling-factor` as the portal returns it, through any number
+    /// of variant wrappers.
+    pub(super) fn scale_from_portal_value(value: &Value<'_>) -> Option<f64> {
+        match value {
+            Value::F64(scale) => Some(*scale),
+            Value::Value(inner) => scale_from_portal_value(inner),
+            _ => None,
+        }
+    }
+
+    /// `gsettings get` prints a double (`1.25`).
+    pub(super) fn scale_from_gsettings(value: &str) -> Option<f64> {
+        value.trim().parse().ok()
+    }
+
     fn portal_color_scheme() -> zbus::Result<Option<ColorScheme>> {
+        let value = portal_read(APPEARANCE, COLOR_SCHEME)?;
+        Ok(scheme_from_portal_value(&value))
+    }
+
+    fn portal_read(namespace: &str, key: &str) -> zbus::Result<OwnedValue> {
         let bus = {
             let mut bus = lock(&BUS);
             if let Some(bus) = bus.as_ref() {
@@ -152,7 +231,7 @@ mod linux {
                 PORTAL_PATH,
                 Some(SETTINGS),
                 method,
-                &(APPEARANCE, COLOR_SCHEME),
+                &(namespace, key),
             )?
             .body()
             .deserialize()
@@ -166,7 +245,7 @@ mod linux {
             }
             other => other?,
         };
-        Ok(scheme_from_portal_value(&value))
+        Ok(value)
     }
 
     /// `color-scheme` as the portal returns it, through any number of
@@ -269,11 +348,32 @@ mod windows {
 
     use super::ColorScheme;
 
+    /// Settings > Accessibility > Text size, stored in percent.
+    pub(super) fn font_scale() -> f32 {
+        read_dword("Software\\Microsoft\\Accessibility", "TextScaleFactor").map_or(1.0, |percent| {
+            super::clamp_font_scale(f64::from(percent) / 100.)
+        })
+    }
+
     pub(super) fn color_scheme() -> ColorScheme {
-        const PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-        const VALUE: &str = "AppsUseLightTheme";
-        let path_w: Vec<u16> = PATH.encode_utf16().chain(Some(0)).collect();
-        let value_w: Vec<u16> = VALUE.encode_utf16().chain(Some(0)).collect();
+        let Some(dword) = read_dword(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            "AppsUseLightTheme",
+        ) else {
+            return ColorScheme::Auto;
+        };
+        // AppsUseLightTheme: 1 = light, 0 = dark.
+        if dword == 0 {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }
+    }
+
+    /// A `DWORD` under `HKEY_CURRENT_USER`.
+    fn read_dword(path: &str, value: &str) -> Option<u32> {
+        let path_w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let value_w: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
         let mut hkey: HKEY = ptr::null_mut();
         // SAFETY: NUL-terminated UTF-16 paths; `hkey` is out-param.
         let rc = unsafe {
@@ -286,7 +386,7 @@ mod windows {
             )
         };
         if rc != ERROR_SUCCESS {
-            return ColorScheme::Auto;
+            return None;
         }
         let mut dword: u32 = 0;
         let mut size = u32::try_from(mem::size_of::<u32>()).unwrap_or(4);
@@ -305,15 +405,7 @@ mod windows {
         };
         // SAFETY: `hkey` was opened successfully above.
         unsafe { RegCloseKey(hkey) };
-        if rc != ERROR_SUCCESS {
-            return ColorScheme::Auto;
-        }
-        // AppsUseLightTheme: 1 = light, 0 = dark.
-        if dword == 0 {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        }
+        (rc == ERROR_SUCCESS).then_some(dword)
     }
 }
 
@@ -323,9 +415,27 @@ mod linux_tests {
 
     use super::ColorScheme;
     use super::linux::{
-        scheme_from_gsettings_color_scheme, scheme_from_gtk_theme, scheme_from_portal_code,
-        scheme_from_portal_value,
+        scale_from_gsettings, scale_from_portal_value, scheme_from_gsettings_color_scheme,
+        scheme_from_gtk_theme, scheme_from_portal_code, scheme_from_portal_value,
     };
+
+    #[test]
+    fn text_scale_from_portal_and_gsettings() {
+        assert_eq!(scale_from_portal_value(&Value::F64(1.25)), Some(1.25));
+        let read = Value::Value(Box::new(Value::F64(2.0)));
+        assert_eq!(scale_from_portal_value(&read), Some(2.0));
+        assert_eq!(scale_from_portal_value(&Value::U32(1)), None);
+        assert_eq!(scale_from_gsettings("1.5\n"), Some(1.5));
+        assert_eq!(scale_from_gsettings("'x'"), None);
+    }
+
+    #[test]
+    fn text_scales_out_of_range_are_ignored() {
+        assert!((super::clamp_font_scale(1.3) - 1.3).abs() < 1e-6);
+        assert!((super::clamp_font_scale(0.0) - 1.0).abs() < f32::EPSILON);
+        assert!((super::clamp_font_scale(f64::NAN) - 1.0).abs() < f32::EPSILON);
+        assert!((super::clamp_font_scale(9.0) - 1.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn portal_codes_map_to_schemes() {

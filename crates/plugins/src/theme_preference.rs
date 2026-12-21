@@ -11,9 +11,11 @@
 //! - Apple (Swift runtime): `IstmoThemePreferenceObserver` — the key
 //!   window scene's `UITraitCollection.userInterfaceStyle` and the
 //!   `UIAccessibility` flags; `font_scale` stays `1.0`.
-//! - Desktop: `ThemePreferencePublisher` — only `color_scheme`, from
-//!   `gsettings` on Linux, `defaults read` on macOS and the
-//!   `AppsUseLightTheme` registry value on Windows.
+//! - Desktop: `ThemePreferencePublisher` — `color_scheme`, from the
+//!   portal or `gsettings` on Linux, `defaults read` on macOS and the
+//!   `AppsUseLightTheme` registry value on Windows, and `font_scale` from
+//!   GNOME's `text-scaling-factor` on Linux and the Accessibility
+//!   `TextScaleFactor` registry value on Windows.
 //!
 //! No bundled publisher reports an accent colour yet.
 
@@ -41,7 +43,8 @@ pub struct ThemePreference {
 
     /// User text-size scaling. `1.0` is the system default; Android
     /// reports `Configuration.fontScale` (`0.85`, `1.3`, `2.0`, …), the
-    /// iOS and desktop publishers always `1.0`.
+    /// desktop publisher GNOME's `text-scaling-factor` on Linux and the
+    /// `TextScaleFactor` of Windows; iOS and macOS always `1.0`.
     pub font_scale: f32,
 
     pub reduce_motion: bool,
