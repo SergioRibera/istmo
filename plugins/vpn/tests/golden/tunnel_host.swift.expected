@@ -27,6 +27,8 @@ public protocol TunnelBackend: AnyObject {
     func send_to_app(message: Data) async throws -> Void
     /// Throw `Tunnel.TunnelError` to surface a typed domain error.
     func attach_packet_flow(fd: Int32) async throws -> Void
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func set_notification(notification: Tunnel.ForegroundNotification?) async throws -> Void
 }
 
 /// Reader / writer per `Named` type referenced by the `Tunnel` contract.
@@ -37,6 +39,8 @@ public protocol TunnelCodecs {
     func writeAlwaysOn(_ out: inout Data, _ value: Tunnel.AlwaysOn)
     func readAppFilter(_ c: inout Bincode.Cursor) throws -> Tunnel.AppFilter
     func writeAppFilter(_ out: inout Data, _ value: Tunnel.AppFilter)
+    func readBatteryOptimization(_ c: inout Bincode.Cursor) throws -> Tunnel.BatteryOptimization
+    func writeBatteryOptimization(_ out: inout Data, _ value: Tunnel.BatteryOptimization)
     func readConsent(_ c: inout Bincode.Cursor) throws -> Tunnel.Consent
     func writeConsent(_ out: inout Data, _ value: Tunnel.Consent)
     func readDisconnectCause(_ c: inout Bincode.Cursor) throws -> Tunnel.DisconnectCause
@@ -51,6 +55,8 @@ public protocol TunnelCodecs {
     func writeEvaluateAction(_ out: inout Data, _ value: Tunnel.EvaluateAction)
     func readEvaluateConnectionRule(_ c: inout Bincode.Cursor) throws -> Tunnel.EvaluateConnectionRule
     func writeEvaluateConnectionRule(_ out: inout Data, _ value: Tunnel.EvaluateConnectionRule)
+    func readForegroundNotification(_ c: inout Bincode.Cursor) throws -> Tunnel.ForegroundNotification
+    func writeForegroundNotification(_ out: inout Data, _ value: Tunnel.ForegroundNotification)
     func readInterfaceMatch(_ c: inout Bincode.Cursor) throws -> Tunnel.InterfaceMatch
     func writeInterfaceMatch(_ out: inout Data, _ value: Tunnel.InterfaceMatch)
     func readIpAddress(_ c: inout Bincode.Cursor) throws -> Tunnel.IpAddress
@@ -220,6 +226,17 @@ public final class TunnelDispatcher: PluginHandler {
                 var c = Bincode.Cursor(payload)
                 let fd = try Bincode.readVarintI32(&c)
                 try await backend.attach_packet_flow(fd: fd)
+                return .unary(Data())
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "set_notification":
+            do {
+                var c = Bincode.Cursor(payload)
+                let notification = try Bincode.readOption(&c) { c1 in try codecs.readForegroundNotification(&c1) }
+                try await backend.set_notification(notification: notification)
                 return .unary(Data())
             } catch let err as Tunnel.TunnelError {
                 var errOut = Data()

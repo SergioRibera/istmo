@@ -53,6 +53,23 @@ class TunnelBackendImpl(context: Context) : TunnelBackend {
         throw BackendException(TunnelError.Unsupported("packetFlow is iOS only"))
     }
 
+    override suspend fun set_notification(notification: ForegroundNotification?) {
+        IstmoVpnService.setNotification(context, notification?.let(::spec))
+    }
+
     private fun service(): IstmoVpnService =
         IstmoVpnService.current ?: throw BackendException(TunnelError.NotRunning)
 }
+
+private fun spec(n: ForegroundNotification) = IstmoVpnNotification(
+    channelName = n.channelName,
+    title = n.title,
+    text = n.text,
+    bigText = n.bigText,
+    subText = n.subText,
+    publicText = n.publicText,
+    sinceMs = n.sinceMs?.toLong(),
+    smallIcon = n.smallIcon,
+    openUri = n.openUri,
+    stopAction = n.stopAction,
+)

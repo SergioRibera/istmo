@@ -206,6 +206,39 @@ extension Tunnel {
         case platform(String)
     }
 
+    public struct ForegroundNotification: Sendable {
+        public let channelName: String
+        public let title: String
+        public let text: String
+        public let bigText: String?
+        public let subText: String?
+        public let publicText: String?
+        public let sinceMs: UInt64?
+        public let smallIcon: String?
+        public let openUri: String?
+        public let stopAction: String?
+
+        public init(channelName: String, title: String, text: String, bigText: String?, subText: String?, publicText: String?, sinceMs: UInt64?, smallIcon: String?, openUri: String?, stopAction: String?) {
+            self.channelName = channelName
+            self.title = title
+            self.text = text
+            self.bigText = bigText
+            self.subText = subText
+            self.publicText = publicText
+            self.sinceMs = sinceMs
+            self.smallIcon = smallIcon
+            self.openUri = openUri
+            self.stopAction = stopAction
+        }
+    }
+
+    public enum BatteryOptimization: UInt32, Sendable {
+        case unrestricted = 0
+        case optimized = 1
+        case restricted = 2
+        case notApplicable = 3
+    }
+
     public struct ProxyServer: Sendable {
         public let host: String
         public let port: UInt16

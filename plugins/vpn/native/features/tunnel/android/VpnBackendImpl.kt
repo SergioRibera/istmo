@@ -1,6 +1,7 @@
 package dev.istmo.plugins.vpn
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
@@ -9,6 +10,7 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import dev.istmo.plugins.vpn.tunnel.IstmoVpnNotification
 import dev.istmo.plugins.vpn.tunnel.IstmoVpnService
 import dev.istmo.plugins.vpn.tunnel.TunnelHandlerException
 import dev.istmo.plugins.vpn.tunnel.describe
@@ -27,10 +29,11 @@ import kotlinx.coroutines.withContext
 /**
  * Reference Android backend for `istmo.vpn`: consent through
  * `VpnService.prepare`, start / stop of [IstmoVpnService], status from
- * [IstmoVpnStatus].
+ * [IstmoVpnStatus], the service's notification, and the app's battery
+ * optimization.
  *
- * The consent dialog runs through the host activity's
- * `ActivityResultRegistry` under a fixed key, so a dialog still open
+ * The consent and battery dialogs run through the host activity's
+ * `ActivityResultRegistry` under fixed keys, so a dialog still open
  * across a recreation reports to the new activity ([IstmoActivityBound]).
  * Registering it by hand:
  *
@@ -46,19 +49,20 @@ class VpnBackendImpl(
 
     private val context: Context = activity.applicationContext
 
-    /** One consent dialog at a time. */
-    private val consentMutex = Mutex()
+    /** One system dialog (consent or battery) at a time. */
+    private val dialogMutex = Mutex()
 
+    /** The dialog showing; its launcher's result resumes it. */
     @Volatile
     private var pending: CancellableContinuation<Boolean>? = null
 
-    /** Activity whose registry holds [launcher]; weak, never kept alive. */
+    /** Activity whose registry holds [launchers]; weak, never kept alive. */
     @Volatile
     private var hostRef = WeakReference<ComponentActivity>(null)
 
     // Declared after [hostRef], which [register] sets.
     @Volatile
-    private var launcher: ActivityResultLauncher<Intent> = register(activity)
+    private var launchers: Launchers = register(activity)
 
     override fun attachActivity(activity: Activity) {
         // The registry only hands over activities of the declared class.
@@ -67,20 +71,62 @@ class VpnBackendImpl(
         // unregistering the old launcher would then drop the new one.
         if (host === hostRef.get()) return
         val next = register(host)
-        val previous = launcher
-        launcher = next
-        previous.unregister()
+        val previous = launchers
+        launchers = next
+        previous.consent.unregister()
+        previous.battery.unregister()
     }
 
-    private fun register(activity: ComponentActivity): ActivityResultLauncher<Intent> {
+    private class Launchers(
+        val consent: ActivityResultLauncher<Intent>,
+        val battery: ActivityResultLauncher<Intent>,
+    )
+
+    private fun register(activity: ComponentActivity): Launchers {
         hostRef = WeakReference(activity)
-        return activity.activityResultRegistry.register(
-            CONSENT_KEY,
+        fun launcher(key: String) = activity.activityResultRegistry.register(
+            key,
             ActivityResultContracts.StartActivityForResult(),
-        ) consent@{ result ->
-            val cont = pending ?: return@consent
+        ) result@{ result ->
+            val cont = pending ?: return@result
             pending = null
             cont.resume(result.resultCode == Activity.RESULT_OK)
+        }
+        return Launchers(consent = launcher(CONSENT_KEY), battery = launcher(BATTERY_KEY))
+    }
+
+    /**
+     * Show [intent] through the launcher [pick] chooses and return whether
+     * it answered `RESULT_OK`. Throws `VpnError.NoActivity` without a live
+     * host, and lets `ActivityNotFoundException` through.
+     */
+    private suspend fun showDialog(intent: Intent, pick: (Launchers) -> ActivityResultLauncher<Intent>): Boolean {
+        if (!dialogMutex.tryLock()) {
+            throw BackendException(VpnError.Platform("a system dialog is already showing"))
+        }
+        try {
+            return withContext(Dispatchers.Main) {
+                val host = hostRef.get()
+                if (host == null || host.isFinishing || host.isDestroyed) {
+                    throw BackendException(VpnError.NoActivity)
+                }
+                suspendCancellableCoroutine { cont ->
+                    pending = cont
+                    cont.invokeOnCancellation { pending = null }
+                    try {
+                        pick(launchers).launch(intent)
+                    } catch (e: ActivityNotFoundException) {
+                        pending = null
+                        cont.resumeWith(Result.failure(e))
+                    } catch (e: RuntimeException) {
+                        pending = null
+                        val error = VpnError.Platform(e.message ?: "the system dialog failed to open")
+                        cont.resumeWith(Result.failure(BackendException(error)))
+                    }
+                }
+            }
+        } finally {
+            dialogMutex.unlock()
         }
     }
 
@@ -113,31 +159,12 @@ class VpnBackendImpl(
         // start reads through `Tunnel::provider_configuration`.
         IstmoVpnProfileStore.save(context, profile.providerConfiguration)
         val intent = VpnService.prepare(context) ?: return Consent.Granted
-        if (!consentMutex.tryLock()) {
-            throw BackendException(VpnError.Platform("a VPN consent dialog is already showing"))
+        val granted = try {
+            showDialog(intent) { it.consent }
+        } catch (e: ActivityNotFoundException) {
+            throw BackendException(VpnError.Platform(e.message ?: "no VPN consent dialog"))
         }
-        try {
-            val granted = withContext(Dispatchers.Main) {
-                val host = hostRef.get()
-                if (host == null || host.isFinishing || host.isDestroyed) {
-                    throw BackendException(VpnError.NoActivity)
-                }
-                suspendCancellableCoroutine { cont ->
-                    pending = cont
-                    cont.invokeOnCancellation { pending = null }
-                    try {
-                        launcher.launch(intent)
-                    } catch (e: RuntimeException) {
-                        pending = null
-                        val error = VpnError.Platform(e.message ?: "consent dialog failed to open")
-                        cont.resumeWith(Result.failure(BackendException(error)))
-                    }
-                }
-            }
-            return if (granted) Consent.Granted else Consent.Denied
-        } finally {
-            consentMutex.unlock()
-        }
+        return if (granted) Consent.Granted else Consent.Denied
     }
 
     override suspend fun start(options: ByteArray) {
@@ -198,7 +225,57 @@ class VpnBackendImpl(
 
     override fun tunnel_messages(): Flow<ByteArray> = IstmoVpnService.appMessages
 
+    override suspend fun set_notification(notification: ForegroundNotification?) {
+        IstmoVpnService.setNotification(context, notification?.let(::spec))
+    }
+
+    override suspend fun battery_optimization(): BatteryOptimization = IstmoBattery.state(context)
+
+    override suspend fun request_battery_exemption(): BatteryOptimization {
+        when (IstmoBattery.state(context)) {
+            BatteryOptimization.Unrestricted, BatteryOptimization.NotApplicable -> Unit
+            // Only the app's own page lifts a background restriction.
+            BatteryOptimization.Restricted -> openSettings(IstmoBattery.appDetails(context))
+            BatteryOptimization.Optimized -> try {
+                showDialog(IstmoBattery.exemptionRequest(context)) { it.battery }
+            } catch (missing: ActivityNotFoundException) {
+                // A vendor removed the dialog: the system list, else the app's page.
+                try {
+                    openSettings(IstmoBattery.optimizationList())
+                } catch (noList: BackendException) {
+                    openSettings(IstmoBattery.appDetails(context))
+                }
+            }
+        }
+        return IstmoBattery.state(context)
+    }
+
+    /** Start a settings activity from the application context. */
+    private suspend fun openSettings(intent: Intent) {
+        withContext(Dispatchers.Main) {
+            try {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: RuntimeException) {
+                throw BackendException(VpnError.Platform(e.message ?: "no settings screen"))
+            }
+        }
+    }
+
     private companion object {
         const val CONSENT_KEY = "istmo.vpn.consent"
+        const val BATTERY_KEY = "istmo.vpn.battery"
     }
 }
+
+private fun spec(n: ForegroundNotification) = IstmoVpnNotification(
+    channelName = n.channelName,
+    title = n.title,
+    text = n.text,
+    bigText = n.bigText,
+    subText = n.subText,
+    publicText = n.publicText,
+    sinceMs = n.sinceMs?.toLong(),
+    smallIcon = n.smallIcon,
+    openUri = n.openUri,
+    stopAction = n.stopAction,
+)

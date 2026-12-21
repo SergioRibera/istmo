@@ -31,6 +31,12 @@ public protocol VpnBackend: AnyObject {
     /// Throw `Vpn.VpnError` to surface a typed domain error.
     func send_message(message: Data) async throws -> Data
     func tunnel_messages() -> AsyncThrowingStream<Data, Error>
+    /// Throw `Vpn.VpnError` to surface a typed domain error.
+    func set_notification(notification: Vpn.ForegroundNotification?) async throws -> Void
+    /// Throw `Vpn.VpnError` to surface a typed domain error.
+    func battery_optimization() async throws -> Vpn.BatteryOptimization
+    /// Throw `Vpn.VpnError` to surface a typed domain error.
+    func request_battery_exemption() async throws -> Vpn.BatteryOptimization
 }
 
 /// Reader / writer per `Named` type referenced by the `Vpn` contract.
@@ -41,6 +47,8 @@ public protocol VpnCodecs {
     func writeAlwaysOn(_ out: inout Data, _ value: Vpn.AlwaysOn)
     func readAppFilter(_ c: inout Bincode.Cursor) throws -> Vpn.AppFilter
     func writeAppFilter(_ out: inout Data, _ value: Vpn.AppFilter)
+    func readBatteryOptimization(_ c: inout Bincode.Cursor) throws -> Vpn.BatteryOptimization
+    func writeBatteryOptimization(_ out: inout Data, _ value: Vpn.BatteryOptimization)
     func readConsent(_ c: inout Bincode.Cursor) throws -> Vpn.Consent
     func writeConsent(_ out: inout Data, _ value: Vpn.Consent)
     func readDisconnectCause(_ c: inout Bincode.Cursor) throws -> Vpn.DisconnectCause
@@ -55,6 +63,8 @@ public protocol VpnCodecs {
     func writeEvaluateAction(_ out: inout Data, _ value: Vpn.EvaluateAction)
     func readEvaluateConnectionRule(_ c: inout Bincode.Cursor) throws -> Vpn.EvaluateConnectionRule
     func writeEvaluateConnectionRule(_ out: inout Data, _ value: Vpn.EvaluateConnectionRule)
+    func readForegroundNotification(_ c: inout Bincode.Cursor) throws -> Vpn.ForegroundNotification
+    func writeForegroundNotification(_ out: inout Data, _ value: Vpn.ForegroundNotification)
     func readInterfaceMatch(_ c: inout Bincode.Cursor) throws -> Vpn.InterfaceMatch
     func writeInterfaceMatch(_ out: inout Data, _ value: Vpn.InterfaceMatch)
     func readIpAddress(_ c: inout Bincode.Cursor) throws -> Vpn.IpAddress
@@ -248,6 +258,39 @@ public final class VpnDispatcher: PluginHandler {
                 Bincode.writeData(&out, item)
                 return out
             })
+        case "set_notification":
+            do {
+                var c = Bincode.Cursor(payload)
+                let notification = try Bincode.readOption(&c) { c1 in try codecs.readForegroundNotification(&c1) }
+                try await backend.set_notification(notification: notification)
+                return .unary(Data())
+            } catch let err as Vpn.VpnError {
+                var errOut = Data()
+                codecs.writeVpnError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "battery_optimization":
+            do {
+                let result = try await backend.battery_optimization()
+                var out = Data()
+                codecs.writeBatteryOptimization(&out, result)
+                return .unary(out)
+            } catch let err as Vpn.VpnError {
+                var errOut = Data()
+                codecs.writeVpnError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "request_battery_exemption":
+            do {
+                let result = try await backend.request_battery_exemption()
+                var out = Data()
+                codecs.writeBatteryOptimization(&out, result)
+                return .unary(out)
+            } catch let err as Vpn.VpnError {
+                var errOut = Data()
+                codecs.writeVpnError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
         default:
             throw PluginRuntimeError.unknownMethod(plugin: "Vpn", method: method)
         }

@@ -131,6 +131,26 @@ sealed class VpnError {
     data class Platform(val value: String) : VpnError()
 }
 
+data class ForegroundNotification(
+    val channelName: String,
+    val title: String,
+    val text: String,
+    val bigText: String?,
+    val subText: String?,
+    val publicText: String?,
+    val sinceMs: ULong?,
+    val smallIcon: String?,
+    val openUri: String?,
+    val stopAction: String?
+)
+
+enum class BatteryOptimization {
+    Unrestricted,
+    Optimized,
+    Restricted,
+    NotApplicable
+}
+
 data class ProxyServer(
     val host: String,
     val port: UShort,

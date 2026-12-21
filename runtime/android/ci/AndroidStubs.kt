@@ -29,8 +29,12 @@ open class Context {
         const val CONNECTIVITY_SERVICE: String = "connectivity"
         const val VPN_MANAGEMENT_SERVICE: String = "vpn_management"
         const val CLIPBOARD_SERVICE: String = "clipboard"
+        const val ACTIVITY_SERVICE: String = "activity"
+        const val POWER_SERVICE: String = "power"
     }
 }
+
+class ActivityNotFoundException(message: String? = null) : RuntimeException(message)
 
 data class ComponentName(val packageName: String, val className: String)
 
@@ -43,8 +47,14 @@ open class Intent() {
         intentAction = action
     }
 
+    constructor(action: String?, uri: android.net.Uri?) : this() {
+        intentAction = action
+    }
+
     fun addFlags(flags: Int): Intent = this
+    fun addCategory(category: String): Intent = this
     fun putExtra(name: String, value: ByteArray?): Intent = this
+    fun putExtra(name: String, value: String?): Intent = this
     fun getByteArrayExtra(name: String): ByteArray? = null
     fun getIntExtra(name: String, defaultValue: Int): Int = defaultValue
 
@@ -58,9 +68,14 @@ open class Intent() {
     }
 
     fun setComponent(component: ComponentName?): Intent = this
+    fun setPackage(packageName: String?): Intent = this
+    fun resolveActivity(pm: android.content.pm.PackageManager): ComponentName? = null
 
     companion object {
         const val FLAG_ACTIVITY_NEW_TASK: Int = 268435456
+        const val FLAG_ACTIVITY_SINGLE_TOP: Int = 536870912
+        const val ACTION_VIEW: String = "android.intent.action.VIEW"
+        const val CATEGORY_BROWSABLE: String = "android.intent.category.BROWSABLE"
     }
 }
 
@@ -72,6 +87,7 @@ open class SharedPreferences {
     open class Editor {
         open fun putBoolean(key: String, value: Boolean): Editor = this
         open fun putString(key: String, value: String?): Editor = this
+        open fun clear(): Editor = this
         open fun apply() {}
     }
 }

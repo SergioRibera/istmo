@@ -1,6 +1,7 @@
 package dev.istmo.plugins.vpn.tunnel
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -12,6 +13,8 @@ import android.net.Network
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import dev.istmo.plugins.vpn.IstmoVpnStatus
@@ -46,13 +49,20 @@ import kotlinx.coroutines.sync.withLock
  * which lands in [establish]; the descriptor is detached and owned by
  * Rust from then on.
  *
- * Android does not require a notification for a VPN service. Apps that
- * want one (some vendors stop background services without it) set
- * [notificationFactory] before starting; the service then runs in the
- * foreground with the `systemExempted` type declared in the plugin
- * manifest (Android 14+ requires a type; earlier versions take none). A
- * refused promotion (Android 12+ background limits, a missing
+ * Android does not require a notification for a VPN service, but vendors
+ * (Xiaomi HyperOS, Samsung, …) stop background services soon after the
+ * app leaves the screen. With a notification set (`set_notification` of
+ * `istmo.vpn` / `istmo.vpn.tunnel`, kept in [IstmoVpnNotification], or a
+ * [notificationFactory] installed from Kotlin, which wins) the service
+ * runs in the foreground with the `systemExempted` type declared in the
+ * plugin manifest (Android 14+ requires a type; earlier versions take
+ * none) from the first line of [onStartCommand] until the tunnel stops.
+ * A refused promotion (Android 12+ background limits, a missing
  * permission) leaves the tunnel running in the background.
+ *
+ * Starts are sticky: when the system kills the process while the tunnel
+ * runs, it restarts the service, which starts the handler again as an
+ * always-on start (no option bytes: the handler loads its own state).
  *
  * The system VPN dialog's "configure" button opens [configureIntentFactory]'s
  * activity, or the app's launcher activity when unset.
@@ -103,8 +113,28 @@ class IstmoVpnService : VpnService() {
             val intent = Intent(context, IstmoVpnService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_OPTIONS, options)
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: IllegalStateException) {
+                // Android 8+ refuses a plain start from the background; a
+                // foreground start is allowed when the service promotes
+                // itself within 5 s, which [onStartCommand] does first.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !hasNotification(context)) throw e
+                context.startForegroundService(intent)
+            }
         }
+
+        /**
+         * Keep [notification] for later starts and apply it to the running
+         * service: posted (promoting it), updated in place, or removed.
+         */
+        fun setNotification(context: Context, notification: IstmoVpnNotification?) {
+            if (!IstmoVpnNotification.save(context.applicationContext, notification)) return
+            current?.applyNotification()
+        }
+
+        private fun hasNotification(context: Context): Boolean =
+            notificationFactory != null || IstmoVpnNotification.load(context.applicationContext) != null
 
         fun stop(context: Context) {
             if (current == null) return
@@ -113,6 +143,8 @@ class IstmoVpnService : VpnService() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** Serialises handler start / stop. */
     private val session = Mutex()
@@ -124,6 +156,9 @@ class IstmoVpnService : VpnService() {
     private var underlying: Network? = null
 
     private var watcher: UnderlayWatcher? = null
+
+    /** The service runs in the foreground with the notification. Main thread only. */
+    private var foreground = false
 
     override fun onCreate() {
         super.onCreate()
@@ -139,16 +174,63 @@ class IstmoVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> scope.launch { end(StopReason.Requested, null) }
+            ACTION_STOP -> {
+                scope.launch { end(StopReason.Requested, null) }
+                return START_NOT_STICKY
+            }
             ACTION_START -> begin(StartTrigger.App, intent.getByteArrayExtra(EXTRA_OPTIONS) ?: ByteArray(0))
-            // `VpnService.SERVICE_INTERFACE`: the system starts always-on.
+            // `VpnService.SERVICE_INTERFACE`: the system starts always-on;
+            // `null`: the system restarts the sticky service after killing
+            // the process.
             else -> begin(StartTrigger.AlwaysOn, ByteArray(0))
         }
-        return START_NOT_STICKY
+        return START_STICKY
+    }
+
+    /** The notification to show, `null` for none. */
+    private fun notification(): Notification? {
+        notificationFactory?.let { return it(this) }
+        val stop = Intent(this, IstmoVpnService::class.java).setAction(ACTION_STOP)
+        return IstmoVpnNotification.load(this)?.build(this, stop)
+    }
+
+    /** Bring the posted notification in line with the kept one, on the main thread. */
+    private fun applyNotification() {
+        mainHandler.post {
+            if (current !== this) return@post
+            val notification = notification()
+            when {
+                notification == null && foreground -> leaveForeground()
+                notification == null -> Unit
+                foreground -> notify(notification)
+                else -> promote(notification)
+            }
+        }
+    }
+
+    private fun notify(notification: Notification) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        try {
+            manager.notify(NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            // Android 13+ without POST_NOTIFICATIONS: nothing is shown,
+            // the service stays in the foreground.
+        }
+    }
+
+    private fun leaveForeground() {
+        foreground = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
     }
 
     private fun begin(trigger: StartTrigger, options: ByteArray) {
-        notificationFactory?.let { factory -> promote(factory(this)) }
+        // First: a foreground start must promote within 5 s.
+        notification()?.let(::promote)
         IstmoVpnStatus.connecting()
         try {
             // An always-on start may be the first thing this process runs.
@@ -188,6 +270,7 @@ class IstmoVpnService : VpnService() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            foreground = true
         } catch (e: IllegalStateException) {
             // Android 12+ `ForegroundServiceStartNotAllowedException`: the
             // tunnel keeps running without the notification.
@@ -273,13 +356,10 @@ class IstmoVpnService : VpnService() {
     }
 
     private fun shutDown() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(Service.STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        mainHandler.post {
+            leaveForeground()
+            stopSelf()
         }
-        stopSelf()
     }
 
     /**

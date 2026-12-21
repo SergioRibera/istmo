@@ -45,6 +45,9 @@ interface TunnelBackend {
 
     // Throw BackendException(TunnelError) for domain errors.
     suspend fun attach_packet_flow(fd: Int)
+
+    // Throw BackendException(TunnelError) for domain errors.
+    suspend fun set_notification(notification: ForegroundNotification?)
 }
 
 /// Reader / writer per `Named` type referenced by the `Tunnel` contract.
@@ -56,6 +59,9 @@ interface TunnelCodecs {
 
     fun readAppFilter(bytes: ByteArray, offset: Int): Bincode.Decoded<AppFilter>
     fun writeAppFilter(out: ByteArrayOutputStream, value: AppFilter)
+
+    fun readBatteryOptimization(bytes: ByteArray, offset: Int): Bincode.Decoded<BatteryOptimization>
+    fun writeBatteryOptimization(out: ByteArrayOutputStream, value: BatteryOptimization)
 
     fun readConsent(bytes: ByteArray, offset: Int): Bincode.Decoded<Consent>
     fun writeConsent(out: ByteArrayOutputStream, value: Consent)
@@ -77,6 +83,9 @@ interface TunnelCodecs {
 
     fun readEvaluateConnectionRule(bytes: ByteArray, offset: Int): Bincode.Decoded<EvaluateConnectionRule>
     fun writeEvaluateConnectionRule(out: ByteArrayOutputStream, value: EvaluateConnectionRule)
+
+    fun readForegroundNotification(bytes: ByteArray, offset: Int): Bincode.Decoded<ForegroundNotification>
+    fun writeForegroundNotification(out: ByteArrayOutputStream, value: ForegroundNotification)
 
     fun readInterfaceMatch(bytes: ByteArray, offset: Int): Bincode.Decoded<InterfaceMatch>
     fun writeInterfaceMatch(out: ByteArrayOutputStream, value: InterfaceMatch)
@@ -281,6 +290,18 @@ class TunnelDispatcher(
                 try {
                     val fd = Bincode.readI32(payload, 0).value
                     backend.attach_packet_flow(fd)
+                    PluginResult.Unary(ByteArray(0))
+                } catch (e: BackendException) {
+                    val err = e.error as? TunnelError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeTunnelError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "set_notification" -> {
+                try {
+                    val notification = Bincode.readOption(payload, 0) { b1, c1 -> codecs.readForegroundNotification(b1, c1) }.value
+                    backend.set_notification(notification)
                     PluginResult.Unary(ByteArray(0))
                 } catch (e: BackendException) {
                     val err = e.error as? TunnelError ?: throw e

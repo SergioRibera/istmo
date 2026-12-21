@@ -364,6 +364,55 @@ class VpnCodecsImpl : VpnCodecs {
         }
     }
 
+    override fun readForegroundNotification(bytes: ByteArray, offset: Int): Bincode.Decoded<ForegroundNotification> {
+        var cursor = offset
+        val d_channelName = Bincode.readString(bytes, cursor); cursor = d_channelName.consumed
+        val channelName = d_channelName.value
+        val d_title = Bincode.readString(bytes, cursor); cursor = d_title.consumed
+        val title = d_title.value
+        val d_text = Bincode.readString(bytes, cursor); cursor = d_text.consumed
+        val text = d_text.value
+        val d_bigText = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_bigText.consumed
+        val bigText = d_bigText.value
+        val d_subText = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_subText.consumed
+        val subText = d_subText.value
+        val d_publicText = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_publicText.consumed
+        val publicText = d_publicText.value
+        val d_sinceMs = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readU64(b1, c1) }; cursor = d_sinceMs.consumed
+        val sinceMs = d_sinceMs.value
+        val d_smallIcon = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_smallIcon.consumed
+        val smallIcon = d_smallIcon.value
+        val d_openUri = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_openUri.consumed
+        val openUri = d_openUri.value
+        val d_stopAction = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_stopAction.consumed
+        val stopAction = d_stopAction.value
+        return Bincode.Decoded(ForegroundNotification(channelName = channelName, title = title, text = text, bigText = bigText, subText = subText, publicText = publicText, sinceMs = sinceMs, smallIcon = smallIcon, openUri = openUri, stopAction = stopAction), cursor)
+    }
+
+    override fun writeForegroundNotification(out: ByteArrayOutputStream, value: ForegroundNotification) {
+        Bincode.writeString(out, value.channelName)
+        Bincode.writeString(out, value.title)
+        Bincode.writeString(out, value.text)
+        Bincode.writeOption(out, value.bigText) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeOption(out, value.subText) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeOption(out, value.publicText) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeOption(out, value.sinceMs) { s1, v1 -> Bincode.writeU64(s1, v1) }
+        Bincode.writeOption(out, value.smallIcon) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeOption(out, value.openUri) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeOption(out, value.stopAction) { s1, v1 -> Bincode.writeString(s1, v1) }
+    }
+
+    override fun readBatteryOptimization(bytes: ByteArray, offset: Int): Bincode.Decoded<BatteryOptimization> {
+        val d = Bincode.readEnumDiscriminant(bytes, offset)
+        val variant = BatteryOptimization.entries.getOrNull(d.value)
+            ?: throw Bincode.DecodeException("BatteryOptimization: unknown discriminant ${d.value}")
+        return Bincode.Decoded(variant, d.consumed)
+    }
+
+    override fun writeBatteryOptimization(out: ByteArrayOutputStream, value: BatteryOptimization) {
+        Bincode.writeEnumDiscriminant(out, value.ordinal)
+    }
+
     override fun readProxyServer(bytes: ByteArray, offset: Int): Bincode.Decoded<ProxyServer> {
         var cursor = offset
         val d_host = Bincode.readString(bytes, cursor); cursor = d_host.consumed

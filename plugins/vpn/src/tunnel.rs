@@ -2,8 +2,9 @@
 //! [`TunnelHandler`] (tunnel process).
 
 use crate::{
-    AlwaysOn, Consent, Established, LifecycleEvent, OnDemand, StartTrigger, StopReason,
-    TunnelConfig, TunnelError, UnderlayPath, VpnCapabilities, VpnError, VpnProfile, VpnState,
+    AlwaysOn, BatteryOptimization, Consent, Established, ForegroundNotification, LifecycleEvent,
+    OnDemand, StartTrigger, StopReason, TunnelConfig, TunnelError, UnderlayPath, VpnCapabilities,
+    VpnError, VpnProfile, VpnState,
 };
 use istmo_core::CancelToken;
 use istmo_macros::{plugin, stream};
@@ -84,6 +85,40 @@ pub trait Vpn {
     /// something to say.
     #[stream]
     fn tunnel_messages(&self) -> Vec<u8>;
+
+    /// Set (`Some`) or remove (`None`) the ongoing notification of the
+    /// Android tunnel service; see [`ForegroundNotification`]. Kept for
+    /// later starts; applied at once while the tunnel runs (posted,
+    /// updated, or removed with the service leaving the foreground). iOS
+    /// accepts it and does nothing: the system shows the VPN itself.
+    async fn set_notification(
+        &self,
+        notification: Option<ForegroundNotification>,
+    ) -> Result<(), VpnError>;
+
+    /// The app's battery optimization (Android 6+
+    /// `PowerManager.isIgnoringBatteryOptimizations`, Android 9+
+    /// `ActivityManager.isBackgroundRestricted`).
+    /// [`BatteryOptimization::NotApplicable`] on iOS. Never shows UI.
+    async fn battery_optimization(&self) -> Result<BatteryOptimization, VpnError>;
+
+    /// Ask the person to exempt the app from battery optimization (the
+    /// system dialog `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, through
+    /// the host activity; [`VpnError::NoActivity`] without one) and answer
+    /// the state once it closes. Where a vendor removed the dialog, opens
+    /// the system's battery optimization list instead and answers the
+    /// state at once. A [`BatteryOptimization::Restricted`] app is sent to
+    /// its own settings page, the only place that lifts it. Answers
+    /// without asking when there is nothing to ask (already unrestricted,
+    /// iOS).
+    ///
+    /// The `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` permission comes with
+    /// the `tunnel` feature: Google Play allows it for VPN apps, whose
+    /// core function stops when the OS defers them.
+    async fn request_battery_exemption(
+        &self,
+        cancel: CancelToken,
+    ) -> Result<BatteryOptimization, VpnError>;
 }
 
 /// The running tunnel, hosted natively in the tunnel process: the
@@ -151,6 +186,14 @@ pub trait Tunnel {
     /// descriptor cannot be found. Android always has a descriptor:
     /// [`TunnelError::Unsupported`].
     async fn attach_packet_flow(&self, fd: i32) -> Result<(), TunnelError>;
+
+    /// [`Vpn::set_notification`] from the tunnel, which knows its state
+    /// first (it runs in the app process on Android, where it also works
+    /// while no activity exists). iOS accepts it and does nothing.
+    async fn set_notification(
+        &self,
+        notification: Option<ForegroundNotification>,
+    ) -> Result<(), TunnelError>;
 }
 
 /// The tunnel's owner, implemented by the app in Rust and called by the

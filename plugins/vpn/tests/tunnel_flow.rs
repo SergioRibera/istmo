@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use istmo_core::{IstmoError, Runtime};
 use istmo_vpn::{
-    AlwaysOn, DnsConfig, Established, Framing, IpAddress, IpNet, LifecycleEvent, OpenError,
-    PacketPath, StartTrigger, StopReason, TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient,
-    TunnelConfig, TunnelError, TunnelHandler, TunnelHandlerHost, TunnelHost, UnderlayKind,
-    UnderlayPath,
+    AlwaysOn, DnsConfig, Established, ForegroundNotification, Framing, IpAddress, IpNet,
+    LifecycleEvent, OpenError, PacketPath, StartTrigger, StopReason, TUNNEL_HANDLER_PLUGIN_ID,
+    Tunnel, TunnelClient, TunnelConfig, TunnelError, TunnelHandler, TunnelHandlerHost, TunnelHost,
+    UnderlayKind, UnderlayPath,
 };
 
 /// What the scripted native side saw.
@@ -29,6 +29,7 @@ struct NativeLog {
     /// Native ends of `packetFlow` bridges, as the Swift pump owns them.
     flows: Vec<std::os::unix::net::UnixDatagram>,
     to_app: Vec<Vec<u8>>,
+    notifications: Vec<Option<ForegroundNotification>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -120,6 +121,14 @@ impl Tunnel for ScriptedTunnel {
         // Swift pump does.
         let socket = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(fd) };
         self.0.lock().unwrap().flows.push(socket);
+        Ok(())
+    }
+
+    async fn set_notification(
+        &self,
+        notification: Option<ForegroundNotification>,
+    ) -> Result<(), TunnelError> {
+        self.0.lock().unwrap().notifications.push(notification);
         Ok(())
     }
 }
@@ -400,4 +409,25 @@ fn provider_without_descriptor_falls_back_to_packet_flow() {
     let err = pollster::block_on(client.open_with(config, PacketPath::Descriptor))
         .expect_err("no descriptor");
     assert!(matches!(err, OpenError::NoDescriptor(_)));
+}
+
+#[test]
+fn notifications_reach_the_native_side_whole() {
+    let (_rt, native, app) = build();
+    let client = app.client.get().unwrap();
+    let full =
+        ForegroundNotification::new("Estado de la VPN", "Conectado a Acme", "3 dispositivos")
+            .big_text("3 dispositivos en línea. Este equipo es pixel-ana.")
+            .sub_text("Acme")
+            .public_text("acequia está activa")
+            .since_ms(1_766_000_000_000)
+            .small_icon("ic_stat_acequia")
+            .open_uri("acequia://network")
+            .stop_action("Desconectar");
+    pollster::block_on(client.set_notification(Some(full.clone()))).expect("set");
+    pollster::block_on(client.set_notification(None)).expect("removed");
+    assert_eq!(
+        native.0.lock().unwrap().notifications,
+        vec![Some(full), None]
+    );
 }

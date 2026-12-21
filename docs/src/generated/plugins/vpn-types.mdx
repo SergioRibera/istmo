@@ -216,6 +216,63 @@ Failures of the [`Vpn`](crate::Vpn) contract.
 | `Unsupported` | `String` | The platform has no such feature. |
 | `Platform` | `String` | The platform API failed. |
 
+### `ForegroundNotification`
+
+The ongoing notification Android shows while the tunnel runs.
+
+With one set ([`Vpn::set_notification`](crate::Vpn::set_notification)
+or [`Tunnel::set_notification`](crate::Tunnel::set_notification)),
+`IstmoVpnService` runs as a foreground service (type
+`systemExempted`) for as long as the tunnel is up: the notification is
+posted as the service starts, before Android's foreground deadline,
+and removed when the tunnel stops. Vendors that stop background
+services (Xiaomi `HyperOS`, Samsung, …) leave a foreground service
+alone.
+
+The notification is kept in the app's private storage, so a tunnel the
+system starts without the app (always-on, a restart after the process
+was killed) shows it too. Setting it again while the tunnel runs
+updates the posted notification in place, silently; setting an equal
+notification does nothing, so callers may set it on every status
+change (coalescing rapid changes is still the caller's job: Android
+rate-limits a package's notification updates).
+
+Shape: channel `channel_name` (low importance: no sound, vibration or
+heads-up; category `service`; shown at once on Android 12+), ongoing,
+no large icon, not colourised.
+
+Android 13+ hides it from the notification drawer until the person
+grants `POST_NOTIFICATIONS` (`istmo-notifications`'
+`request_permission`); the service stays in the foreground either way.
+
+iOS shows its own VPN indicator and keeps the packet tunnel extension
+running: the notification is accepted and ignored there.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `channel_name` | `channelName` | `String` | Name of the notification channel in the system's app settings, such as "Estado de la VPN". The channel id is fixed; a new name renames it. |
+| `title` | `title` | `String` | Title line, such as "Conectado a Acme". |
+| `text` | `text` | `String` | Text line of the collapsed notification. |
+| `big_text` | `bigText` | `Option<String>` | Longer text of the expanded notification (`BigTextStyle`); `None` expands to [`text`](Self::text). |
+| `sub_text` | `subText` | `Option<String>` | Header subtext next to the app name, such as the network's label. |
+| `public_text` | `publicText` | `Option<String>` | What a secure lock screen shows instead of the notification, as its only line (such as "acequia está activa"); `None` lets the system show the app name with the content hidden. Title, texts and subtext never reach a secure lock screen. |
+| `since_ms` | `sinceMs` | `Option<u64>` | When the shown state began, in milliseconds since the Unix epoch; shown in the header. `None` shows no time. |
+| `small_icon` | `smallIcon` | `Option<String>` | Drawable (or mipmap) resource name of the status bar icon, such as `ic_stat_acequia`: white on transparent, tinted by the system. `None`, or a name the app does not ship, uses the app's launcher icon. |
+| `open_uri` | `openUri` | `Option<String>` | URI tapping the notification opens in this app (`ACTION_VIEW` restricted to the app's own package), such as `acequia://network`. `None`, or a URI no activity of the app handles, opens the app's launcher activity. |
+| `stop_action` | `stopAction` | `Option<String>` | Label of the one action button, which stops the tunnel (the handler's stop gets [`StopReason::Requested`](crate::StopReason), as for [`Vpn::stop`](crate::Vpn::stop)), such as "Desconectar". `None` shows no button. |
+
+### `BatteryOptimization`
+
+Whether the OS lets the app run in the background, as the battery
+settings decide.
+
+| Variant | Payload | Description |
+| ------- | ------- | ----------- |
+| `Unrestricted` | — | Exempt from battery optimization (Android 6+ "Unrestricted" / "Not optimized"). |
+| `Optimized` | — | Optimized, the default: Doze and App Standby defer the app's work and some vendors stop its services soon after it leaves the screen. |
+| `Restricted` | — | Background activity restricted (Android 9+ "Restricted", `ActivityManager.isBackgroundRestricted`): only the app's battery page lifts it. |
+| `NotApplicable` | — | The platform has no such setting (iOS, Android before 6). |
+
 ### `ProxyServer`
 
 A proxy server.

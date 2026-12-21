@@ -11,6 +11,7 @@ object Build {
         const val LOLLIPOP_MR1: Int = 22
         const val M: Int = 23
         const val N: Int = 24
+        const val O: Int = 26
         const val P: Int = 28
         const val Q: Int = 29
         const val R: Int = 30

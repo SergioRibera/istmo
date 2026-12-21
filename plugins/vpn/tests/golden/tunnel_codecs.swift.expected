@@ -296,6 +296,45 @@ public final class TunnelCodecsImpl: TunnelCodecs {
         }
     }
 
+    public func readForegroundNotification(_ c: inout Bincode.Cursor) throws -> Tunnel.ForegroundNotification {
+        let channelName = try Bincode.readString(&c)
+        let title = try Bincode.readString(&c)
+        let text = try Bincode.readString(&c)
+        let bigText = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let subText = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let publicText = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let sinceMs = try Bincode.readOption(&c) { c1 in try Bincode.readVarintU64(&c1) }
+        let smallIcon = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let openUri = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let stopAction = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        return Tunnel.ForegroundNotification(channelName: channelName, title: title, text: text, bigText: bigText, subText: subText, publicText: publicText, sinceMs: sinceMs, smallIcon: smallIcon, openUri: openUri, stopAction: stopAction)
+    }
+
+    public func writeForegroundNotification(_ out: inout Data, _ value: Tunnel.ForegroundNotification) {
+        Bincode.writeString(&out, value.channelName)
+        Bincode.writeString(&out, value.title)
+        Bincode.writeString(&out, value.text)
+        Bincode.writeOption(&out, value.bigText) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.subText) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.publicText) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.sinceMs) { o1, v1 in Bincode.writeVarintU64(&o1, v1) }
+        Bincode.writeOption(&out, value.smallIcon) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.openUri) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.stopAction) { o1, v1 in Bincode.writeString(&o1, v1) }
+    }
+
+    public func readBatteryOptimization(_ c: inout Bincode.Cursor) throws -> Tunnel.BatteryOptimization {
+        let disc = try Bincode.readVarintU32(&c)
+        guard let value = Tunnel.BatteryOptimization(rawValue: disc) else {
+            throw Bincode.DecodeError.invalidTag(UInt8(clamping: disc))
+        }
+        return value
+    }
+
+    public func writeBatteryOptimization(_ out: inout Data, _ value: Tunnel.BatteryOptimization) {
+        Bincode.writeVarintU32(&out, value.rawValue)
+    }
+
     public func readProxyServer(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyServer {
         let host = try Bincode.readString(&c)
         let port = try Bincode.readVarintU16(&c)

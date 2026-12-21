@@ -34,14 +34,38 @@ open class Activity : android.content.Context() {
 
 class Notification {
     class Builder(context: android.content.Context, channelId: String) {
+        @Deprecated("Channels since API 26")
         constructor(context: android.content.Context) : this(context, "")
 
         fun setSmallIcon(icon: Int): Builder = this
         fun setContentTitle(title: CharSequence?): Builder = this
         fun setContentText(text: CharSequence?): Builder = this
+        fun setSubText(text: CharSequence?): Builder = this
+        fun setStyle(style: Style?): Builder = this
         fun setOngoing(ongoing: Boolean): Builder = this
+        fun setOnlyAlertOnce(onlyAlertOnce: Boolean): Builder = this
+        fun setCategory(category: String?): Builder = this
+        fun setVisibility(visibility: Int): Builder = this
+        fun setPublicVersion(notification: Notification?): Builder = this
+        fun setColorized(colorize: Boolean): Builder = this
+        fun setWhen(`when`: Long): Builder = this
+        fun setShowWhen(show: Boolean): Builder = this
+        fun setContentIntent(intent: PendingIntent?): Builder = this
+        fun setForegroundServiceBehavior(behavior: Int): Builder = this
+
+        @Deprecated("Channel importance since API 26")
+        fun setPriority(pri: Int): Builder = this
         fun addAction(action: Action): Builder = this
+
+        @Deprecated("Action.Builder since API 23")
+        fun addAction(icon: Int, title: CharSequence?, intent: PendingIntent?): Builder = this
         fun build(): Notification = Notification()
+    }
+
+    abstract class Style
+
+    class BigTextStyle : Style() {
+        fun bigText(text: CharSequence?): BigTextStyle = this
     }
 
     class Action {
@@ -49,9 +73,19 @@ class Notification {
             fun build(): Action = Action()
         }
     }
+
+    companion object {
+        @Deprecated("Channel importance since API 26")
+        const val PRIORITY_LOW: Int = -1
+        const val CATEGORY_SERVICE: String = "service"
+        const val VISIBILITY_PRIVATE: Int = 0
+        const val FOREGROUND_SERVICE_IMMEDIATE: Int = 1
+    }
 }
 
-class NotificationChannel(id: String, name: CharSequence, importance: Int)
+class NotificationChannel(id: String, name: CharSequence, importance: Int) {
+    fun setShowBadge(showBadge: Boolean) {}
+}
 
 open class NotificationManager {
     fun createNotificationChannel(channel: NotificationChannel) {}
@@ -80,6 +114,8 @@ class PendingIntent {
 }
 
 open class ActivityManager {
+    open val isBackgroundRestricted: Boolean get() = false
+
     @Deprecated("Only the caller's own services since API 26")
     open fun getRunningServices(maxNum: Int): List<RunningServiceInfo> = emptyList()
 

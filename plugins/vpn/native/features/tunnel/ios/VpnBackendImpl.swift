@@ -204,6 +204,18 @@ public final class VpnBackendImpl: VpnBackend, @unchecked Sendable {
         }
     }
 
+    /// iOS shows the VPN itself and keeps the extension running.
+    public func set_notification(notification: Vpn.ForegroundNotification?) async throws {}
+
+    /// iOS has no battery optimization of a VPN app.
+    public func battery_optimization() async throws -> Vpn.BatteryOptimization {
+        .notApplicable
+    }
+
+    public func request_battery_exemption() async throws -> Vpn.BatteryOptimization {
+        .notApplicable
+    }
+
     private func runningSession() async throws -> NETunnelProviderSession {
         guard let manager = try await manager() else { throw Vpn.VpnError.notConfigured }
         switch manager.connection.status {

@@ -21,12 +21,17 @@ android_backend_arg = "activity"
 # `IstmoVpnService` (`BIND_VPN_SERVICE`, `systemExempted` foreground
 # service type) is declared in
 # `native/features/tunnel/android/AndroidManifest.xml`. The foreground
-# permissions cover its optional ongoing notification;
-# `ACCESS_NETWORK_STATE` the underlay watch.
+# permissions cover its ongoing notification (`set_notification`);
+# `ACCESS_NETWORK_STATE` the underlay watch;
+# `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` the exemption dialog of
+# `request_battery_exemption` (Google Play accepts it for VPN apps).
+# `POST_NOTIFICATIONS` is not asked for here: istmo-notifications declares
+# and requests it.
 android_permissions = [
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED",
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
 ]
 
 # Tunnel side: hosted by `IstmoVpnService` on Android and by the packet

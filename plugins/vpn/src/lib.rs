@@ -118,6 +118,8 @@ mod stop;
 #[cfg(feature = "tunnel")]
 mod app;
 #[cfg(feature = "tunnel")]
+mod background;
+#[cfg(feature = "tunnel")]
 mod config;
 #[cfg(all(feature = "tunnel", unix))]
 mod device;
@@ -148,6 +150,8 @@ pub use app::{
     AlwaysOn, Consent, DisconnectCause, ProfileRouting, VpnCapabilities, VpnError, VpnProfile,
     VpnState, VpnStatus,
 };
+#[cfg(feature = "tunnel")]
+pub use background::{BatteryOptimization, ForegroundNotification};
 #[cfg(feature = "tunnel")]
 pub use config::{
     AppFilter, ConfigError, DnsConfig, DnsTransport, Established, IpAddress, IpFamily, IpNet,

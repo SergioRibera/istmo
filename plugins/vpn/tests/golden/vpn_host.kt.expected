@@ -43,6 +43,15 @@ interface VpnBackend {
     suspend fun send_message(message: ByteArray): ByteArray
 
     fun tunnel_messages(): kotlinx.coroutines.flow.Flow<ByteArray>
+
+    // Throw BackendException(VpnError) for domain errors.
+    suspend fun set_notification(notification: ForegroundNotification?)
+
+    // Throw BackendException(VpnError) for domain errors.
+    suspend fun battery_optimization(): BatteryOptimization
+
+    // Throw BackendException(VpnError) for domain errors.
+    suspend fun request_battery_exemption(): BatteryOptimization
 }
 
 /// Reader / writer per `Named` type referenced by the `Vpn` contract.
@@ -54,6 +63,9 @@ interface VpnCodecs {
 
     fun readAppFilter(bytes: ByteArray, offset: Int): Bincode.Decoded<AppFilter>
     fun writeAppFilter(out: ByteArrayOutputStream, value: AppFilter)
+
+    fun readBatteryOptimization(bytes: ByteArray, offset: Int): Bincode.Decoded<BatteryOptimization>
+    fun writeBatteryOptimization(out: ByteArrayOutputStream, value: BatteryOptimization)
 
     fun readConsent(bytes: ByteArray, offset: Int): Bincode.Decoded<Consent>
     fun writeConsent(out: ByteArrayOutputStream, value: Consent)
@@ -75,6 +87,9 @@ interface VpnCodecs {
 
     fun readEvaluateConnectionRule(bytes: ByteArray, offset: Int): Bincode.Decoded<EvaluateConnectionRule>
     fun writeEvaluateConnectionRule(out: ByteArrayOutputStream, value: EvaluateConnectionRule)
+
+    fun readForegroundNotification(bytes: ByteArray, offset: Int): Bincode.Decoded<ForegroundNotification>
+    fun writeForegroundNotification(out: ByteArrayOutputStream, value: ForegroundNotification)
 
     fun readInterfaceMatch(bytes: ByteArray, offset: Int): Bincode.Decoded<InterfaceMatch>
     fun writeInterfaceMatch(out: ByteArrayOutputStream, value: InterfaceMatch)
@@ -314,6 +329,44 @@ class VpnDispatcher(
                         out.toExactArray()
                     }
                 )
+            }
+            "set_notification" -> {
+                try {
+                    val notification = Bincode.readOption(payload, 0) { b1, c1 -> codecs.readForegroundNotification(b1, c1) }.value
+                    backend.set_notification(notification)
+                    PluginResult.Unary(ByteArray(0))
+                } catch (e: BackendException) {
+                    val err = e.error as? VpnError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeVpnError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "battery_optimization" -> {
+                try {
+                    val result = backend.battery_optimization()
+                    val out = IstmoBytesOut()
+                    codecs.writeBatteryOptimization(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? VpnError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeVpnError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "request_battery_exemption" -> {
+                try {
+                    val result = backend.request_battery_exemption()
+                    val out = IstmoBytesOut()
+                    codecs.writeBatteryOptimization(out, result)
+                    PluginResult.Unary(out.toExactArray())
+                } catch (e: BackendException) {
+                    val err = e.error as? VpnError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeVpnError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
             }
             else -> error("unknown Vpn method: $method")
         }

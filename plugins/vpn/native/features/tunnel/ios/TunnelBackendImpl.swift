@@ -97,6 +97,9 @@ public final class TunnelBackendImpl: TunnelBackend {
         try provider().attachPacketFlow(fd: fd)
     }
 
+    /// iOS shows the VPN itself and keeps the extension running.
+    public func set_notification(notification: Tunnel.ForegroundNotification?) async throws {}
+
     private func provider() throws -> IstmoPacketTunnelProvider {
         guard let provider = IstmoPacketTunnelProvider.current else {
             throw Tunnel.TunnelError.notRunning

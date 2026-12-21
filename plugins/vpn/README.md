@@ -225,6 +225,9 @@ same at run time, for the OS version the app runs on.
 | `always_on` | 10+, while the tunnel runs | unsupported |
 | `open_settings` | VPN settings screen | unsupported |
 | `remove_profile` | no-op | `removeFromPreferences` |
+| `set_notification` (also on `TunnelClient`) | foreground service notification | accepted, ignored |
+| `battery_optimization` | 6+ `isIgnoringBatteryOptimizations`, 9+ `isBackgroundRestricted` | `NotApplicable` |
+| `request_battery_exemption` | 6+ system dialog (list or app page as fallback) | `NotApplicable` |
 
 ### Platform notes
 
@@ -241,10 +244,45 @@ same at run time, for the OS version the app runs on.
   again builds a new interface; drop the old device after switching.
 * Without an address, route or resolver of a family, Android blocks that
   family unless `allow_family` lets it through.
-* An ongoing notification is optional: set
-  `IstmoVpnService.notificationFactory` from Kotlin to run in the
-  foreground (`systemExempted` on Android 14+). A refused promotion
-  leaves the tunnel running.
+* Vendors such as Xiaomi stop background services soon after the app
+  leaves the screen. Set a `ForegroundNotification` (from the app with
+  `VpnClient::set_notification`, or from the tunnel with
+  `TunnelClient::set_notification`) and `IstmoVpnService` runs in the
+  foreground (`systemExempted` on Android 14+) while the tunnel is up:
+  posted before the service's start returns, updated in place when set
+  again (an equal notification is a no-op), removed when the tunnel
+  stops. It is kept in the app's private storage, so always-on starts
+  and restarts after the process was killed show it too. Tapping it opens
+  `open_uri` in the app (else the launcher activity); `stop_action` adds
+  a button that stops the tunnel (`StopReason::Requested`). Android 13+
+  shows it only once `POST_NOTIFICATIONS` is granted
+  (`istmo-notifications`' `request_permission`). A refused promotion
+  leaves the tunnel running. `IstmoVpnService.notificationFactory`, set
+  from Kotlin, still wins over it.
+* Starts are sticky: when the system kills the process while the tunnel
+  runs, it restarts the service and the handler gets
+  `StartTrigger::AlwaysOn` with no options, as for an always-on start.
+* `battery_optimization` / `request_battery_exemption` read and ask for
+  the battery exemption (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` comes with
+  the `tunnel` feature; Google Play accepts it for VPN apps). The battery,
+  notification, VPN and Xiaomi autostart settings pages open through
+  `istmo-opener`'s `open_settings`.
+
+```rust,ignore
+let vpn = VpnClient::from_runtime(&runtime)?;
+vpn.set_notification(Some(
+    ForegroundNotification::new("Estado de la VPN", "Conectado a Acme", "3 dispositivos en línea")
+        .sub_text("Acme")
+        .public_text("acequia está activa")
+        .small_icon("ic_stat_acequia")
+        .open_uri("acequia://network")
+        .stop_action("Desconectar"),
+))
+.await?;
+if vpn.battery_optimization().await? != BatteryOptimization::Unrestricted {
+    vpn.request_battery_exemption().await?;
+}
+```
 
 **iOS**
 
