@@ -15,6 +15,17 @@
   earlier versions are not carried over (`prepare` and `set_notification`
   again).
 
+- `istmo-vpn` (Android): `VpnClient` reaches `IstmoVpnService` through a
+  binder link (a `Messenger` bound with its own intent action, without
+  creating the service, bound again when the service stops or its process
+  restarts) instead of in-process objects: state, `send_message`
+  (chunked, 60 s for the answer), `tunnel_messages` (64 queued), `stop`,
+  `always_on` and notification changes. The provider configuration and
+  the notification are kept in files under `no_backup/istmo-vpn/` instead
+  of `SharedPreferences`, read anew by every process; values kept by
+  earlier versions are not carried over (`prepare` and `set_notification`
+  again).
+
 - `istmo-web-auth`: `SignInFlow::complete` also takes `http` authorization
   URLs on a loopback address (`127.0.0.0/8`, `[::1]`, `localhost`), for a
   provider running on the same machine in development and tests; the
@@ -22,6 +33,12 @@
   Android backend keeps refusing plain `http`.
 
 ### Added
+
+- `istmo-vpn`: `tunnel-process` feature (Android): `IstmoVpnService`, the
+  Rust `TunnelHandler` and `istmo.vpn.tunnel` run in a process of their
+  own (`android:process=":tunnel"`, the runtime started headless there),
+  as the packet tunnel extension does on iOS, so the app's process can
+  end while the tunnel runs.
 
 - `istmo-vpn`: `ForegroundNotification` and `set_notification` on
   `VpnClient` and `TunnelClient`. On Android `IstmoVpnService` then runs
@@ -639,6 +656,10 @@
   `FilePicker` impls must implement the new methods.
 
 ### Fixed
+
+- `istmo-vpn` (Android): `device_security` reads the keyguard and device
+  policy services by name, so it no longer fails on Android 5 (API 21 /
+  22), where `getSystemService(Class)` does not exist.
 
 - `istmo-vpn` (Android): `device_security` reads the keyguard and device
   policy services by name, so it no longer fails on Android 5 (API 21 /

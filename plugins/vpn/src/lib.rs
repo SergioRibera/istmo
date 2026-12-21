@@ -7,6 +7,7 @@
 //! | Feature | Rust | iOS | Android |
 //! | ------- | ---- | --- | ------- |
 //! | `tunnel` (default) | crate root | `NEPacketTunnelProvider` extension, `packet-tunnel-provider` | `VpnService` (`IstmoVpnService`) |
+//! | `tunnel-process` | crate root | — | `IstmoVpnService` in a process of its own (`:tunnel`) |
 //! | `system-vpn` | `system_vpn` | `NEVPNManager` IKEv2 / IPsec, Personal VPN `allow-vpn` | `VpnManager` + `Ikev2VpnProfile` |
 //! | `relay` | `relay` | `NERelayManager`, `relay` | — |
 //! | `dns-settings` | `dns_settings` | `NEDNSSettingsManager`, `dns-settings` | — (reads Private DNS state) |
@@ -40,10 +41,14 @@
 //! | [`Tunnel`] (`istmo.vpn.tunnel`) | [`TunnelClient`] | tunnel process | interface settings, tunnel fd, `protect`, underlay changes |
 //! | [`TunnelHandler`] (`istmo.vpn.handler`) | implemented by the app | tunnel process | the OS starts and stops the tunnel |
 //!
-//! The tunnel process is the app process on Android (the plugin's
-//! `IstmoVpnService` runs there) and the Network Extension process on iOS
-//! (a packet tunnel provider target that links its own Rust static
-//! library).
+//! The tunnel process is the Network Extension process on iOS (a packet
+//! tunnel provider target that links its own Rust static library). On
+//! Android it is the app process (the plugin's `IstmoVpnService` runs
+//! there), or with `tunnel-process` a process of its own that loads the
+//! app's Rust library headless, so the app's process can end while the
+//! tunnel runs. [`Vpn`] reaches the service through a binder link either
+//! way: the Rust API does not change, but Rust code in the tunnel process
+//! shares no memory with the app's and has no [`VpnClient`] there.
 //!
 //! # Flow
 //!

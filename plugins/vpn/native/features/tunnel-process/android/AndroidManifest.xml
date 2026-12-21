@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  istmo.vpn `tunnel-process`: runs the tunnel in a process of its own, as
+  the packet tunnel extension does on iOS. Merged with the service the
+  `tunnel` feature declares (same `android:name`); only the process is
+  added here.
+
+  The app's process can then end (its task swiped away, its activity
+  reclaimed: with winit the activity cannot be torn down and recreated
+  in a living process) while the tunnel runs on. The tunnel's process
+  starts the app's Rust library headless; `istmo.vpn` reaches it through
+  the service's link.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <service
+            android:name="dev.istmo.plugins.vpn.tunnel.IstmoVpnService"
+            android:process=":tunnel" />
+    </application>
+</manifest>

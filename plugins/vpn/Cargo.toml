@@ -21,6 +21,11 @@ all-features = true
 default = ["tunnel"]
 # Packet tunnel: Android `VpnService`, iOS `NEPacketTunnelProvider` extension.
 tunnel = []
+# Android: `IstmoVpnService` (and the app's Rust `TunnelHandler`) in a
+# process of its own (`:tunnel`), as iOS runs the tunnel in its extension,
+# so the app's process can end while the tunnel runs on. Without it the
+# tunnel runs in the app's process.
+tunnel-process = ["tunnel"]
 # OS-run IKEv2 / IPsec: Android `VpnManager`, iOS `NEVPNManager` (Personal VPN).
 system-vpn = []
 # iOS `NERelayManager`.

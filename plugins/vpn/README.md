@@ -9,6 +9,7 @@ Swift sources and generated iOS extension targets.
 | Feature | Rust | iOS | Android | Native pieces |
 |---|---|---|---|---|
 | `tunnel` (default) | crate root | `NEPacketTunnelProvider` | `VpnService` | `packet-tunnel-provider`, `IstmoVpnService`, packet tunnel extension |
+| `tunnel-process` | crate root | — | `IstmoVpnService` in its own process | `android:process=":tunnel"` on `IstmoVpnService` |
 | `system-vpn` | `system_vpn` | `NEVPNManager` (IKEv2, IKEv1) | `VpnManager` + `Ikev2VpnProfile` (11+) | Personal VPN `allow-vpn`, `IstmoVpnManagerEventService` |
 | `relay` | `relay` | `NERelayManager` (17+) | — | `relay` |
 | `dns-settings` | `dns_settings` | `NEDNSSettingsManager` (14+) | Private DNS state (9+) | `dns-settings`, `ACCESS_NETWORK_STATE` |
@@ -43,9 +44,14 @@ the app beyond the features of this dependency.
 | `istmo.vpn.tunnel` | `TunnelClient` | tunnel | `VpnService.Builder`, `protect` | `setTunnelNetworkSettings`, `utun` / `packetFlow` |
 | `istmo.vpn.handler` | `TunnelHandler` (you implement) | tunnel | called by `IstmoVpnService` | called by `IstmoPacketTunnelProvider` |
 
-The tunnel process is the app process on Android and the packet tunnel
-extension on iOS, which `istmo-build` generates
+The tunnel process is the packet tunnel extension on iOS, which
+`istmo-build` generates
 ([`templates/ios-packet-tunnel`](templates/ios-packet-tunnel/README.md)).
+On Android it is the app process, or with `tunnel-process` a process of
+its own (`:tunnel`) that loads the app's Rust library headless, as the
+extension does on iOS. Either way `istmo.vpn` reaches the service through
+a binder link, so the Rust API is the same; see
+[the Android notes](#platform-notes) for when to pick which.
 For apps whose data plane is Rust (a mesh or exit-node VPN over UDP).
 
 ### Usage
@@ -207,10 +213,10 @@ same at run time, for the OS version the app runs on.
 | `always_on` (always-on, lockdown) | 10+ | unsupported |
 | `set_reasserting` | no-op | `reasserting` |
 | `stop(error)` | stops the service | `cancelTunnelWithError` |
-| `send_to_app` → `VpnClient::tunnel_messages` | in-process flow | long-poll provider message |
+| `send_to_app` → `VpnClient::tunnel_messages` | the service's binder link (64 queued, the oldest dropped) | long-poll provider message |
 | `device_security` (`DeviceSecurity`: screen lock, storage encryption, OS version, patch level) | 6+ `KeyguardManager.isDeviceSecure`, `DevicePolicyManager.storageEncryptionStatus`, `Build.VERSION.RELEASE` / `SECURITY_PATCH` | `LAContext.canEvaluatePolicy(.deviceOwnerAuthentication)` (storage encrypted exactly when a passcode is set), `operatingSystemVersion`, no patch level |
 | `TunnelHandler::lifecycle` (sleep / wake) | never sent | `sleep` / `wake` |
-| `TunnelHandler::app_message` ← `VpnClient::send_message` | in-process call | `handleAppMessage` |
+| `TunnelHandler::app_message` ← `VpnClient::send_message` | the service's binder link (60 s for the answer, 16 MiB each way) | `handleAppMessage` |
 | stop reasons | `onRevoke`, requested, failed, system | `NEProviderStopReason` |
 
 #### App process (`VpnClient`)
@@ -263,6 +269,33 @@ same at run time, for the OS version the app runs on.
 * Starts are sticky: when the system kills the process while the tunnel
   runs, it restarts the service and the handler gets
   `StartTrigger::AlwaysOn` with no options, as for an always-on start.
+* `VpnClient` reaches `IstmoVpnService` through a binder link (a
+  `Messenger` the service hands out for its own intent action) that does
+  not create the service: it connects whenever the service runs, started
+  by the app or by the system, and binds again when the service stops or
+  its process restarts. State, `send_message` and `tunnel_messages` go
+  over it, in chunks of 128 KiB; `send_message` waits up to 5 s for the
+  link of a service that runs and 60 s for the answer, and fails with
+  `NotRunning` when the service is gone. The provider configuration and
+  the notification are kept in files of the app (`no_backup/istmo-vpn/`),
+  read anew by either process.
+* `tunnel-process` runs `IstmoVpnService`, the Rust `TunnelHandler` and
+  `istmo.vpn.tunnel` in a process of their own (`:tunnel`), as iOS runs
+  the tunnel in its extension. The app's process can then end while the
+  tunnel runs on: with winit (under `IstmoGameActivity` /
+  `IstmoNativeActivity`) an activity cannot be torn down in a living
+  process (winit never returns from its event loop, and `onDestroy`
+  waits for it), so a foreground tunnel in the same process turns a
+  swiped task or a reclaimed activity into an ANR. Those activities end
+  their process before that wait when no service was started in it
+  (`ExitOnDestroy`), which with `tunnel-process` is always the case. The
+  tunnel's process registers the app's context-bound plugins only
+  (`IstmoHost.startHeadless`): `VpnClient`, and anything else needing an
+  activity, is not available to Rust code there, and state the app's
+  Rust code keeps in memory is not shared; talk to the tunnel with
+  `send_message` / `tunnel_messages`. Kotlin set on `IstmoVpnService`
+  (`notificationFactory`, `configureIntentFactory`) must be set in the
+  tunnel's process, e.g. from the `Application`.
 * `battery_optimization` / `request_battery_exemption` read and ask for
   the battery exemption (`REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` comes with
   the `tunnel` feature; Google Play accepts it for VPN apps). The battery,
