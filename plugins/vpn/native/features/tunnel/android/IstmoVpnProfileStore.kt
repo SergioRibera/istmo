@@ -1,7 +1,6 @@
 package dev.istmo.plugins.vpn
 
 import android.content.Context
-import android.util.Base64
 
 /**
  * Android keeps no VPN profile, but a tunnel the system starts on its own
@@ -9,26 +8,17 @@ import android.util.Base64
  * saves `VpnProfile.provider_configuration` here and
  * `TunnelClient::provider_configuration` reads it back, as iOS does with
  * `NETunnelProviderProtocol.providerConfiguration`.
+ *
+ * A file ([IstmoVpnFiles]) rather than preferences: the tunnel may run in
+ * a process of its own, which must see what the app wrote after it started.
  */
 object IstmoVpnProfileStore {
 
-    private const val PREFERENCES = "dev.istmo.plugins.vpn"
-    private const val KEY = "provider_configuration"
+    private const val FILE = "provider_configuration"
 
     fun save(context: Context, configuration: ByteArray) {
-        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY, Base64.encodeToString(configuration, Base64.NO_WRAP))
-            .apply()
+        IstmoVpnFiles.write(context, FILE, configuration)
     }
 
-    fun load(context: Context): ByteArray {
-        val stored = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return ByteArray(0)
-        return try {
-            Base64.decode(stored, Base64.NO_WRAP)
-        } catch (e: IllegalArgumentException) {
-            ByteArray(0)
-        }
-    }
+    fun load(context: Context): ByteArray = IstmoVpnFiles.read(context, FILE) ?: ByteArray(0)
 }

@@ -8,12 +8,18 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import dev.istmo.plugins.vpn.IstmoVpnFiles
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.Properties
 
 /**
  * The ongoing notification of [IstmoVpnService]: what `set_notification`
- * of `istmo.vpn` and `istmo.vpn.tunnel` hand over, kept in the app's
- * private storage so a tunnel the system starts without the app shows it
- * too, and built into a platform [Notification].
+ * of `istmo.vpn` and `istmo.vpn.tunnel` hand over, kept in a file of the
+ * app ([IstmoVpnFiles]) so a tunnel the system starts without the app,
+ * or in a process of its own, shows it too, and built into a platform
+ * [Notification].
  *
  * Both contracts generate their own `ForegroundNotification` class, so the
  * backends convert to this one.
@@ -31,71 +37,70 @@ data class IstmoVpnNotification(
     val stopAction: String?,
 ) {
     companion object {
-        private const val PREFERENCES = "dev.istmo.plugins.vpn.notification"
+        private const val FILE = "notification.properties"
         private const val CHANNEL_ID = "istmo.vpn.tunnel"
         private const val CONTENT_REQUEST = 0x1571
         private const val STOP_REQUEST = 0x1572
 
         private val lock = Any()
 
-        @Volatile
-        private var cached: IstmoVpnNotification? = null
-
-        @Volatile
-        private var loaded = false
-
-        /** The notification set last, `null` when none is set. */
+        /**
+         * The notification set last, `null` when none is set. Read from
+         * disk every time: the app and the tunnel may be two processes,
+         * and either may have set it since.
+         */
         fun load(context: Context): IstmoVpnNotification? {
-            if (loaded) return cached
-            synchronized(lock) {
-                if (!loaded) {
-                    cached = read(context)
-                    loaded = true
-                }
-                return cached
+            val bytes = IstmoVpnFiles.read(context, FILE) ?: return null
+            val properties = Properties()
+            try {
+                properties.load(ByteArrayInputStream(bytes))
+            } catch (e: IOException) {
+                return null
+            } catch (e: IllegalArgumentException) {
+                return null
             }
+            val channelName = properties.getProperty("channel_name") ?: return null
+            return IstmoVpnNotification(
+                channelName = channelName,
+                title = properties.getProperty("title") ?: "",
+                text = properties.getProperty("text") ?: "",
+                bigText = properties.getProperty("big_text"),
+                subText = properties.getProperty("sub_text"),
+                publicText = properties.getProperty("public_text"),
+                sinceMs = properties.getProperty("since_ms")?.toLongOrNull(),
+                smallIcon = properties.getProperty("small_icon"),
+                openUri = properties.getProperty("open_uri"),
+                stopAction = properties.getProperty("stop_action"),
+            )
         }
 
         /** Keep [notification] for this and later starts; `false` when it equals the kept one. */
         fun save(context: Context, notification: IstmoVpnNotification?): Boolean {
             synchronized(lock) {
-                if (loaded && cached == notification) return false
-                cached = notification
-                loaded = true
-                val editor = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().clear()
-                if (notification != null) {
-                    editor
-                        .putString("channel_name", notification.channelName)
-                        .putString("title", notification.title)
-                        .putString("text", notification.text)
-                        .putString("big_text", notification.bigText)
-                        .putString("sub_text", notification.subText)
-                        .putString("public_text", notification.publicText)
-                        .putString("since_ms", notification.sinceMs?.toString())
-                        .putString("small_icon", notification.smallIcon)
-                        .putString("open_uri", notification.openUri)
-                        .putString("stop_action", notification.stopAction)
+                if (load(context) == notification) return false
+                if (notification == null) {
+                    IstmoVpnFiles.write(context, FILE, null)
+                    return true
                 }
-                editor.apply()
+                val properties = Properties()
+                fun put(key: String, value: String?) {
+                    if (value != null) properties.setProperty(key, value)
+                }
+                put("channel_name", notification.channelName)
+                put("title", notification.title)
+                put("text", notification.text)
+                put("big_text", notification.bigText)
+                put("sub_text", notification.subText)
+                put("public_text", notification.publicText)
+                put("since_ms", notification.sinceMs?.toString())
+                put("small_icon", notification.smallIcon)
+                put("open_uri", notification.openUri)
+                put("stop_action", notification.stopAction)
+                val out = ByteArrayOutputStream()
+                properties.store(out, null)
+                IstmoVpnFiles.write(context, FILE, out.toByteArray())
                 return true
             }
-        }
-
-        private fun read(context: Context): IstmoVpnNotification? {
-            val prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-            val channelName = prefs.getString("channel_name", null) ?: return null
-            return IstmoVpnNotification(
-                channelName = channelName,
-                title = prefs.getString("title", null) ?: "",
-                text = prefs.getString("text", null) ?: "",
-                bigText = prefs.getString("big_text", null),
-                subText = prefs.getString("sub_text", null),
-                publicText = prefs.getString("public_text", null),
-                sinceMs = prefs.getString("since_ms", null)?.toLongOrNull(),
-                smallIcon = prefs.getString("small_icon", null),
-                openUri = prefs.getString("open_uri", null),
-                stopAction = prefs.getString("stop_action", null),
-            )
         }
     }
 

@@ -11,3 +11,11 @@ object Base64 {
     @JvmStatic
     fun decode(str: String, flags: Int): ByteArray = ByteArray(0)
 }
+
+object Log {
+    @JvmStatic
+    fun w(tag: String, msg: String): Int = 0
+
+    @JvmStatic
+    fun i(tag: String, msg: String): Int = 0
+}

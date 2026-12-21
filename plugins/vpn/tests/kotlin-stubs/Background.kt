@@ -13,7 +13,13 @@ class Looper {
 }
 
 open class Handler(val looper: Looper) {
+    constructor(looper: Looper, callback: Callback) : this(looper)
+
     fun post(r: Runnable): Boolean = true
+
+    fun interface Callback {
+        fun handleMessage(msg: Message): Boolean
+    }
 }
 
 open class PowerManager {

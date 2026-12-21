@@ -26,6 +26,16 @@ object Build {
 
 open class Bundle {
     open fun getString(key: String): String? = null
+    open fun putString(key: String, value: String?) {}
+    open fun getByteArray(key: String): ByteArray? = null
+    open fun putByteArray(key: String, value: ByteArray?) {}
+    open fun getBoolean(key: String, defaultValue: Boolean): Boolean = defaultValue
+    open fun putBoolean(key: String, value: Boolean) {}
+    open fun getInt(key: String, defaultValue: Int): Int = defaultValue
+    open fun putInt(key: String, value: Int) {}
+    open fun getLong(key: String): Long = 0L
+    open fun putLong(key: String, value: Long) {}
+    open fun containsKey(key: String): Boolean = false
 }
 
 interface IBinder

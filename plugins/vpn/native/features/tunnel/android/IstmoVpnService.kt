@@ -14,6 +14,7 @@ import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
@@ -66,6 +67,17 @@ import kotlinx.coroutines.sync.withLock
  *
  * The system VPN dialog's "configure" button opens [configureIntentFactory]'s
  * activity, or the app's launcher activity when unset.
+ *
+ * # Process
+ *
+ * With the `tunnel-process` feature the service runs in a process of its
+ * own (`android:process=":tunnel"`), as the packet tunnel extension does
+ * on iOS: the app's process can then end (its task swiped away, its
+ * activity reclaimed) while the tunnel runs on. This process loads the
+ * app's Rust library headless ([IstmoHost.startHeadless]) and hosts the
+ * Rust `TunnelHandler` and `istmo.vpn.tunnel`; `istmo.vpn` stays in the
+ * app's process and reaches the service through [IstmoTunnelLink], which
+ * works the same when both share one process (the default).
  */
 class IstmoVpnService : VpnService() {
 
@@ -136,8 +148,12 @@ class IstmoVpnService : VpnService() {
         private fun hasNotification(context: Context): Boolean =
             notificationFactory != null || IstmoVpnNotification.load(context.applicationContext) != null
 
+        /**
+         * Ask the service to stop through its start intent. It may run in
+         * another process, so the caller decides whether it runs: started
+         * when it does not, it stops again at once.
+         */
         fun stop(context: Context) {
-            if (current == null) return
             context.startService(Intent(context, IstmoVpnService::class.java).setAction(ACTION_STOP))
         }
     }
@@ -157,12 +173,16 @@ class IstmoVpnService : VpnService() {
 
     private var watcher: UnderlayWatcher? = null
 
+    /** The app's link; set from [onCreate] to [onDestroy]. */
+    private var link: IstmoTunnelLinkServer? = null
+
     /** The service runs in the foreground with the notification. Main thread only. */
     private var foreground = false
 
     override fun onCreate() {
         super.onCreate()
         current = this
+        link = IstmoTunnelLinkServer(this, scope)
         watcher = UnderlayWatcher(this) { network, path ->
             underlying = network
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
@@ -195,7 +215,7 @@ class IstmoVpnService : VpnService() {
     }
 
     /** Bring the posted notification in line with the kept one, on the main thread. */
-    private fun applyNotification() {
+    internal fun applyNotification() {
         mainHandler.post {
             if (current !== this) return@post
             val notification = notification()
@@ -307,8 +327,10 @@ class IstmoVpnService : VpnService() {
         appMessageFlow.tryEmit(message)
     }
 
-    /** `Vpn::send_message`: the handler's answer. */
-    suspend fun appMessage(message: ByteArray): ByteArray = IstmoTunnelHandler.appMessage(message)
+    /** `Vpn::stop` over the link. */
+    internal fun stopRequested() {
+        scope.launch { end(StopReason.Requested, null) }
+    }
 
     /** Android 10+ `isAlwaysOn` / `isLockdownEnabled`. */
     fun alwaysOnState(): AlwaysOn? =
@@ -345,8 +367,26 @@ class IstmoVpnService : VpnService() {
         scope.launch { end(StopReason.Revoked, null) }
     }
 
+    /** The app's link, for `istmo.vpn` (`Vpn::send_message`, the state, …). */
+    override fun onBind(intent: Intent?): IBinder? {
+        if (intent?.action == IstmoTunnelLink.ACTION) link?.let { return it.binder }
+        // The system's own binding (`android.net.VpnService`).
+        return super.onBind(intent)
+    }
+
+    /**
+     * The app's task was swiped away. The tunnel runs on: the service is
+     * not `stopWithTask`, and with `tunnel-process` it keeps its own
+     * process while the system ends the app's.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         current = null
+        link?.close()
+        link = null
         watcher?.stop()
         watcher = null
         underlayFlow.value = null

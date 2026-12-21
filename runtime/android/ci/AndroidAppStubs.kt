@@ -7,6 +7,7 @@ open class Service : android.content.Context() {
     open fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int = 0
     open fun onBind(intent: android.content.Intent?): android.os.IBinder? = null
     open fun onDestroy() {}
+    open fun onTaskRemoved(rootIntent: android.content.Intent?) {}
     fun startForeground(id: Int, notification: Notification) {}
     fun startForeground(id: Int, notification: Notification, foregroundServiceType: Int) {}
     fun stopForeground(notificationBehavior: Int) {}

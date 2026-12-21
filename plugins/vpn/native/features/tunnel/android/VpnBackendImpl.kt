@@ -12,8 +12,6 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import dev.istmo.plugins.vpn.tunnel.IstmoVpnNotification
 import dev.istmo.plugins.vpn.tunnel.IstmoVpnService
-import dev.istmo.plugins.vpn.tunnel.TunnelHandlerException
-import dev.istmo.plugins.vpn.tunnel.describe
 import dev.istmo.runtime.BackendException
 import dev.istmo.runtime.IstmoActivityBound
 import java.lang.ref.WeakReference
@@ -28,8 +26,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * Reference Android backend for `istmo.vpn`: consent through
- * `VpnService.prepare`, start / stop of [IstmoVpnService], status from
- * [IstmoVpnStatus], the service's notification, and the app's battery
+ * `VpnService.prepare`, start / stop of [IstmoVpnService], its state and
+ * messages through [IstmoTunnelLinkClient] (the service may run in a
+ * process of its own), the service's notification, and the app's battery
  * optimization.
  *
  * The consent and battery dialogs run through the host activity's
@@ -48,6 +47,9 @@ class VpnBackendImpl(
 ) : VpnBackend, IstmoActivityBound {
 
     private val context: Context = activity.applicationContext
+
+    /** Bound from the first backend on, for the life of the process. */
+    private val link = IstmoTunnelLinkClient.get(context)
 
     /** One system dialog (consent or battery) at a time. */
     private val dialogMutex = Mutex()
@@ -171,6 +173,7 @@ class VpnBackendImpl(
         if (VpnService.prepare(context) != null) throw BackendException(VpnError.ConsentRequired)
         try {
             IstmoVpnService.start(context, options)
+            link.started()
         } catch (e: RuntimeException) {
             // Background start restrictions or a missing manifest entry.
             throw BackendException(VpnError.Platform(e.message ?: "the VPN service did not start"))
@@ -178,13 +181,20 @@ class VpnBackendImpl(
     }
 
     override suspend fun stop() {
-        IstmoVpnService.stop(context)
+        link.stop()
     }
 
-    override suspend fun state(): VpnState = IstmoVpnStatus.current(context)
+    override suspend fun state(): VpnState = withConsent(link.state())
 
-    override fun states(): Flow<VpnState> =
-        IstmoVpnStatus.states.map { IstmoVpnStatus.withConsent(context, it) }
+    override fun states(): Flow<VpnState> = link.states.map(::withConsent)
+
+    /** `Disconnected` reads as `Invalid` while consent is missing, as on iOS. */
+    private fun withConsent(state: VpnState): VpnState =
+        if (state.status == VpnStatus.Disconnected && VpnService.prepare(context) != null) {
+            state.copy(status = VpnStatus.Invalid)
+        } else {
+            state
+        }
 
     override suspend fun set_on_demand(on_demand: OnDemand) {
         throw BackendException(
@@ -206,27 +216,16 @@ class VpnBackendImpl(
         }
     }
 
-    override suspend fun always_on(): AlwaysOn {
-        val service = IstmoVpnService.current ?: throw BackendException(VpnError.NotRunning)
-        val state = service.alwaysOnState()
-            ?: throw BackendException(VpnError.Unsupported("always-on state needs Android 10"))
-        return AlwaysOn(enabled = state.enabled, lockdown = state.lockdown)
-    }
+    override suspend fun always_on(): AlwaysOn = link.alwaysOn()
 
-    override suspend fun send_message(message: ByteArray): ByteArray {
-        val service = IstmoVpnService.current ?: throw BackendException(VpnError.NotRunning)
-        return try {
-            service.appMessage(message)
-        } catch (e: TunnelHandlerException) {
-            val detail = e.error?.let(::describe) ?: "the tunnel handler failed"
-            throw BackendException(VpnError.Platform(detail))
-        }
-    }
+    override suspend fun send_message(message: ByteArray): ByteArray = link.appMessage(message)
 
-    override fun tunnel_messages(): Flow<ByteArray> = IstmoVpnService.appMessages
+    override fun tunnel_messages(): Flow<ByteArray> = link.messages
 
     override suspend fun set_notification(notification: ForegroundNotification?) {
-        IstmoVpnService.setNotification(context, notification?.let(::spec))
+        // Kept for later starts, then shown by the running service, which
+        // may be in another process.
+        if (IstmoVpnNotification.save(context, notification?.let(::spec))) link.notificationChanged()
     }
 
     override suspend fun battery_optimization(): BatteryOptimization = IstmoBattery.state(context)

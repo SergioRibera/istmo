@@ -19,6 +19,11 @@ open class Context {
     open fun startForegroundService(service: Intent): ComponentName? = null
     open fun stopService(service: Intent): Boolean = false
     open fun startActivity(intent: Intent) {}
+    open val noBackupFilesDir: java.io.File get() = java.io.File("")
+    open fun bindService(service: Intent, conn: ServiceConnection, flags: Int): Boolean = false
+    open fun bindService(service: Intent, flags: Int, executor: java.util.concurrent.Executor, conn: ServiceConnection): Boolean =
+        false
+    open fun unbindService(conn: ServiceConnection) {}
 
     companion object {
         const val MODE_PRIVATE: Int = 0
@@ -34,6 +39,13 @@ open class Context {
         const val KEYGUARD_SERVICE: String = "keyguard"
         const val DEVICE_POLICY_SERVICE: String = "device_policy"
     }
+}
+
+interface ServiceConnection {
+    fun onServiceConnected(name: ComponentName?, service: android.os.IBinder?)
+    fun onServiceDisconnected(name: ComponentName?)
+    fun onBindingDied(name: ComponentName?) {}
+    fun onNullBinding(name: ComponentName?) {}
 }
 
 class ActivityNotFoundException(message: String? = null) : RuntimeException(message)
