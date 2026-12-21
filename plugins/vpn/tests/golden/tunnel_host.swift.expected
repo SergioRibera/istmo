@@ -29,6 +29,8 @@ public protocol TunnelBackend: AnyObject {
     func attach_packet_flow(fd: Int32) async throws -> Void
     /// Throw `Tunnel.TunnelError` to surface a typed domain error.
     func set_notification(notification: Tunnel.ForegroundNotification?) async throws -> Void
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func device_security() async throws -> Tunnel.DeviceSecurity
 }
 
 /// Reader / writer per `Named` type referenced by the `Tunnel` contract.
@@ -43,6 +45,8 @@ public protocol TunnelCodecs {
     func writeBatteryOptimization(_ out: inout Data, _ value: Tunnel.BatteryOptimization)
     func readConsent(_ c: inout Bincode.Cursor) throws -> Tunnel.Consent
     func writeConsent(_ out: inout Data, _ value: Tunnel.Consent)
+    func readDeviceSecurity(_ c: inout Bincode.Cursor) throws -> Tunnel.DeviceSecurity
+    func writeDeviceSecurity(_ out: inout Data, _ value: Tunnel.DeviceSecurity)
     func readDisconnectCause(_ c: inout Bincode.Cursor) throws -> Tunnel.DisconnectCause
     func writeDisconnectCause(_ out: inout Data, _ value: Tunnel.DisconnectCause)
     func readDnsConfig(_ c: inout Bincode.Cursor) throws -> Tunnel.DnsConfig
@@ -238,6 +242,17 @@ public final class TunnelDispatcher: PluginHandler {
                 let notification = try Bincode.readOption(&c) { c1 in try codecs.readForegroundNotification(&c1) }
                 try await backend.set_notification(notification: notification)
                 return .unary(Data())
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "device_security":
+            do {
+                let result = try await backend.device_security()
+                var out = Data()
+                codecs.writeDeviceSecurity(&out, result)
+                return .unary(out)
             } catch let err as Tunnel.TunnelError {
                 var errOut = Data()
                 codecs.writeTunnelError(&errOut, err)

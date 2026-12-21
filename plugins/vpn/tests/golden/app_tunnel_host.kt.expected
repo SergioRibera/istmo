@@ -48,6 +48,9 @@ interface TunnelBackend {
 
     // Throw BackendException(TunnelError) for domain errors.
     suspend fun set_notification(notification: ForegroundNotification?)
+
+    // Throw BackendException(TunnelError) for domain errors.
+    suspend fun device_security(): DeviceSecurity
 }
 
 /// Reader / writer per `Named` type referenced by the `Tunnel` contract.
@@ -65,6 +68,9 @@ interface TunnelCodecs {
 
     fun readConsent(bytes: ByteArray, offset: Int): Bincode.Decoded<Consent>
     fun writeConsent(out: ByteArrayOutputStream, value: Consent)
+
+    fun readDeviceSecurity(bytes: ByteArray, offset: Int): Bincode.Decoded<DeviceSecurity>
+    fun writeDeviceSecurity(out: ByteArrayOutputStream, value: DeviceSecurity)
 
     fun readDisconnectCause(bytes: ByteArray, offset: Int): Bincode.Decoded<DisconnectCause>
     fun writeDisconnectCause(out: ByteArrayOutputStream, value: DisconnectCause)
@@ -303,6 +309,19 @@ class TunnelDispatcher(
                     val notification = Bincode.readOption(payload, 0) { b1, c1 -> codecs.readForegroundNotification(b1, c1) }.value
                     backend.set_notification(notification)
                     PluginResult.Unary(ByteArray(0))
+                } catch (e: BackendException) {
+                    val err = e.error as? TunnelError ?: throw e
+                    val errOut = ByteArrayOutputStream()
+                    codecs.writeTunnelError(errOut, err)
+                    throw PluginException(errOut.toByteArray())
+                }
+            }
+            "device_security" -> {
+                try {
+                    val result = backend.device_security()
+                    val out = IstmoBytesOut()
+                    codecs.writeDeviceSecurity(out, result)
+                    PluginResult.Unary(out.toExactArray())
                 } catch (e: BackendException) {
                     val err = e.error as? TunnelError ?: throw e
                     val errOut = ByteArrayOutputStream()

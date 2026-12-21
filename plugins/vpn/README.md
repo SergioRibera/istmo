@@ -208,6 +208,7 @@ same at run time, for the OS version the app runs on.
 | `set_reasserting` | no-op | `reasserting` |
 | `stop(error)` | stops the service | `cancelTunnelWithError` |
 | `send_to_app` → `VpnClient::tunnel_messages` | in-process flow | long-poll provider message |
+| `device_security` (`DeviceSecurity`: screen lock, storage encryption, OS version, patch level) | 6+ `KeyguardManager.isDeviceSecure`, `DevicePolicyManager.storageEncryptionStatus`, `Build.VERSION.RELEASE` / `SECURITY_PATCH` | `LAContext.canEvaluatePolicy(.deviceOwnerAuthentication)` (storage encrypted exactly when a passcode is set), `operatingSystemVersion`, no patch level |
 | `TunnelHandler::lifecycle` (sleep / wake) | never sent | `sleep` / `wake` |
 | `TunnelHandler::app_message` ← `VpnClient::send_message` | in-process call | `handleAppMessage` |
 | stop reasons | `onRevoke`, requested, failed, system | `NEProviderStopReason` |

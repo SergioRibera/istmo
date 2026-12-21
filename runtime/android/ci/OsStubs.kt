@@ -5,6 +5,8 @@ package android.os
 object Build {
     object VERSION {
         const val SDK_INT: Int = 36
+        const val RELEASE: String = "16"
+        const val SECURITY_PATCH: String = "2026-11-05"
     }
 
     object VERSION_CODES {

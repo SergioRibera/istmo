@@ -805,4 +805,24 @@ class TunnelCodecsImpl : TunnelCodecs {
     override fun writeLifecycleEvent(out: ByteArrayOutputStream, value: LifecycleEvent) {
         Bincode.writeEnumDiscriminant(out, value.ordinal)
     }
+
+    override fun readDeviceSecurity(bytes: ByteArray, offset: Int): Bincode.Decoded<DeviceSecurity> {
+        var cursor = offset
+        val d_secureLock = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readBool(b1, c1) }; cursor = d_secureLock.consumed
+        val secureLock = d_secureLock.value
+        val d_storageEncrypted = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readBool(b1, c1) }; cursor = d_storageEncrypted.consumed
+        val storageEncrypted = d_storageEncrypted.value
+        val d_osVersion = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_osVersion.consumed
+        val osVersion = d_osVersion.value
+        val d_securityPatch = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_securityPatch.consumed
+        val securityPatch = d_securityPatch.value
+        return Bincode.Decoded(DeviceSecurity(secureLock = secureLock, storageEncrypted = storageEncrypted, osVersion = osVersion, securityPatch = securityPatch), cursor)
+    }
+
+    override fun writeDeviceSecurity(out: ByteArrayOutputStream, value: DeviceSecurity) {
+        Bincode.writeOption(out, value.secureLock) { s1, v1 -> Bincode.writeBool(s1, v1) }
+        Bincode.writeOption(out, value.storageEncrypted) { s1, v1 -> Bincode.writeBool(s1, v1) }
+        Bincode.writeOption(out, value.osVersion) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeOption(out, value.securityPatch) { s1, v1 -> Bincode.writeString(s1, v1) }
+    }
 }

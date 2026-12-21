@@ -2,9 +2,9 @@
 //! [`TunnelHandler`] (tunnel process).
 
 use crate::{
-    AlwaysOn, BatteryOptimization, Consent, Established, ForegroundNotification, LifecycleEvent,
-    OnDemand, StartTrigger, StopReason, TunnelConfig, TunnelError, UnderlayPath, VpnCapabilities,
-    VpnError, VpnProfile, VpnState,
+    AlwaysOn, BatteryOptimization, Consent, DeviceSecurity, Established, ForegroundNotification,
+    LifecycleEvent, OnDemand, StartTrigger, StopReason, TunnelConfig, TunnelError, UnderlayPath,
+    VpnCapabilities, VpnError, VpnProfile, VpnState,
 };
 use istmo_core::CancelToken;
 use istmo_macros::{plugin, stream};
@@ -194,6 +194,12 @@ pub trait Tunnel {
         &self,
         notification: Option<ForegroundNotification>,
     ) -> Result<(), TunnelError>;
+
+    /// The device's screen lock, storage encryption and OS version as the
+    /// tunnel process can read them (see [`DeviceSecurity`] for the source
+    /// of each field). Never shows UI; works while the tunnel runs without
+    /// an activity (Android) and inside the packet tunnel extension (iOS).
+    async fn device_security(&self) -> Result<DeviceSecurity, TunnelError>;
 }
 
 /// The tunnel's owner, implemented by the app in Rust and called by the

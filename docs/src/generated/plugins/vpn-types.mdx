@@ -492,6 +492,26 @@ has no equivalent and never sends one.
 | `Sleep` | — | The device is going to sleep. iOS waits for [`TunnelHandler::lifecycle`](crate::TunnelHandler::lifecycle) to return before sleeping: quiesce timers and keepalives. |
 | `Wake` | — | The device woke up: resume, and expect an underlay change. |
 
+### `DeviceSecurity`
+
+The device's protection as the OS reports it to an unprivileged app
+([`Tunnel::device_security`](crate::Tunnel::device_security)). Every
+field is `None` when the platform does not say; nothing is guessed.
+
+| Field | Android | iOS |
+|---|---|---|
+| `secure_lock` | `KeyguardManager.isDeviceSecure` (API 23+) | `LAContext.canEvaluatePolicy(.deviceOwnerAuthentication)`: `false` on `passcodeNotSet` |
+| `storage_encrypted` | `DevicePolicyManager.getStorageEncryptionStatus`: `true` for `ACTIVE` and `ACTIVE_PER_USER`, `false` for `ACTIVE_DEFAULT_KEY` (keys not protected by the person's credential), `INACTIVE` and `UNSUPPORTED` | Data Protection: storage is always encrypted, and its keys are protected by the passcode, so this is `secure_lock` |
+| `os_version` | `Build.VERSION.RELEASE` (`14`) | `ProcessInfo.operatingSystemVersion` (`17.2.1`) |
+| `security_patch` | `Build.VERSION.SECURITY_PATCH` (`2026-11-05`, API 23+) | `None`: iOS has no patch level apart from its version |
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `secure_lock` | `secureLock` | `Option<bool>` | A screen lock with a PIN, pattern, password or passcode (and biometrics on top) protects the device. |
+| `storage_encrypted` | `storageEncrypted` | `Option<bool>` | The device's storage is encrypted with keys its lock protects. |
+| `os_version` | `osVersion` | `Option<String>` | The OS version as the platform shows it. |
+| `security_patch` | `securityPatch` | `Option<String>` | Android's security patch level, `YYYY-MM-DD`. |
+
 ### `DnsSettingsTransport`
 
 How the system reaches the resolver.

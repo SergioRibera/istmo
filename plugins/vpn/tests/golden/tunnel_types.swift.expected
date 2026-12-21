@@ -426,4 +426,18 @@ extension Tunnel {
         case sleep = 0
         case wake = 1
     }
+
+    public struct DeviceSecurity: Sendable {
+        public let secureLock: Bool?
+        public let storageEncrypted: Bool?
+        public let osVersion: String?
+        public let securityPatch: String?
+
+        public init(secureLock: Bool?, storageEncrypted: Bool?, osVersion: String?, securityPatch: String?) {
+            self.secureLock = secureLock
+            self.storageEncrypted = storageEncrypted
+            self.osVersion = osVersion
+            self.securityPatch = securityPatch
+        }
+    }
 }

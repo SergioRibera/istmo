@@ -79,6 +79,9 @@ interface VpnCodecs {
     fun readConsent(bytes: ByteArray, offset: Int): Bincode.Decoded<Consent>
     fun writeConsent(out: ByteArrayOutputStream, value: Consent)
 
+    fun readDeviceSecurity(bytes: ByteArray, offset: Int): Bincode.Decoded<DeviceSecurity>
+    fun writeDeviceSecurity(out: ByteArrayOutputStream, value: DeviceSecurity)
+
     fun readDisconnectCause(bytes: ByteArray, offset: Int): Bincode.Decoded<DisconnectCause>
     fun writeDisconnectCause(out: ByteArrayOutputStream, value: DisconnectCause)
 

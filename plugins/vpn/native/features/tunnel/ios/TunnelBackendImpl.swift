@@ -1,5 +1,8 @@
 import Foundation
 import IstmoRuntime
+#if canImport(LocalAuthentication)
+import LocalAuthentication
+#endif
 import Network
 import NetworkExtension
 #if canImport(Darwin)
@@ -99,6 +102,19 @@ public final class TunnelBackendImpl: TunnelBackend {
 
     /// iOS shows the VPN itself and keeps the extension running.
     public func set_notification(notification: Tunnel.ForegroundNotification?) async throws {}
+
+    /// Data Protection always encrypts storage and ties its keys to the
+    /// passcode, so storage counts as encrypted exactly when a passcode
+    /// is set. iOS has no security patch level apart from its version.
+    public func device_security() async throws -> Tunnel.DeviceSecurity {
+        let lock = IstmoDeviceSecurity.passcodeSet()
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        var os = "\(version.majorVersion).\(version.minorVersion)"
+        if version.patchVersion > 0 {
+            os += ".\(version.patchVersion)"
+        }
+        return Tunnel.DeviceSecurity(secureLock: lock, storageEncrypted: lock, osVersion: os, securityPatch: nil)
+    }
 
     private func provider() throws -> IstmoPacketTunnelProvider {
         guard let provider = IstmoPacketTunnelProvider.current else {
@@ -389,5 +405,28 @@ final class IstmoUnderlayMonitor: @unchecked Sendable {
         for observer in current {
             observer(next)
         }
+    }
+}
+
+/// Whether a passcode protects the device, as `LocalAuthentication` tells
+/// an app or extension without showing anything.
+enum IstmoDeviceSecurity {
+
+    static func passcodeSet() -> Bool? {
+        #if canImport(LocalAuthentication)
+        let context = LAContext()
+        var error: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) {
+            return true
+        }
+        if let error, error.code == LAError.Code.passcodeNotSet.rawValue {
+            return false
+        }
+        // Another refusal (a locked-out biometry, a restricted context)
+        // says nothing about the passcode.
+        return nil
+        #else
+        return nil
+        #endif
     }
 }

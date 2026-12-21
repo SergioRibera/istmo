@@ -126,6 +126,8 @@ mod device;
 #[cfg(feature = "tunnel")]
 mod handler;
 #[cfg(feature = "tunnel")]
+mod security;
+#[cfg(feature = "tunnel")]
 mod tunnel;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -164,5 +166,7 @@ pub use device::TokioTunDevice;
 pub use device::{Framing, OpenError, PacketPath, ProtectError, ProtectHandle, TunDevice};
 #[cfg(feature = "tunnel")]
 pub use handler::{LifecycleEvent, StartTrigger};
+#[cfg(feature = "tunnel")]
+pub use security::DeviceSecurity;
 #[cfg(feature = "tunnel")]
 pub use tunnel::*;

@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use istmo_core::{IstmoError, Runtime};
 use istmo_vpn::{
-    AlwaysOn, DnsConfig, Established, ForegroundNotification, Framing, IpAddress, IpNet,
-    LifecycleEvent, OpenError, PacketPath, StartTrigger, StopReason, TUNNEL_HANDLER_PLUGIN_ID,
-    Tunnel, TunnelClient, TunnelConfig, TunnelError, TunnelHandler, TunnelHandlerHost, TunnelHost,
-    UnderlayKind, UnderlayPath,
+    AlwaysOn, DeviceSecurity, DnsConfig, Established, ForegroundNotification, Framing, IpAddress,
+    IpNet, LifecycleEvent, OpenError, PacketPath, StartTrigger, StopReason,
+    TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient, TunnelConfig, TunnelError, TunnelHandler,
+    TunnelHandlerHost, TunnelHost, UnderlayKind, UnderlayPath,
 };
 
 /// What the scripted native side saw.
@@ -130,6 +130,15 @@ impl Tunnel for ScriptedTunnel {
     ) -> Result<(), TunnelError> {
         self.0.lock().unwrap().notifications.push(notification);
         Ok(())
+    }
+
+    async fn device_security(&self) -> Result<DeviceSecurity, TunnelError> {
+        Ok(DeviceSecurity {
+            secure_lock: Some(true),
+            storage_encrypted: Some(true),
+            os_version: Some("14".into()),
+            security_patch: Some("2026-11-05".into()),
+        })
     }
 }
 
@@ -429,5 +438,21 @@ fn notifications_reach_the_native_side_whole() {
     assert_eq!(
         native.0.lock().unwrap().notifications,
         vec![Some(full), None]
+    );
+}
+
+#[test]
+fn device_security_reaches_the_app_whole() {
+    let (_rt, _native, app) = build();
+    let client = app.client.get().unwrap();
+    let security = pollster::block_on(client.device_security()).expect("read");
+    assert_eq!(
+        security,
+        DeviceSecurity {
+            secure_lock: Some(true),
+            storage_encrypted: Some(true),
+            os_version: Some("14".into()),
+            security_patch: Some("2026-11-05".into()),
+        }
     );
 }

@@ -269,3 +269,10 @@ enum class LifecycleEvent {
     Sleep,
     Wake
 }
+
+data class DeviceSecurity(
+    val secureLock: Boolean?,
+    val storageEncrypted: Boolean?,
+    val osVersion: String?,
+    val securityPatch: String?
+)

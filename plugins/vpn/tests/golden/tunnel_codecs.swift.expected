@@ -633,4 +633,19 @@ public final class TunnelCodecsImpl: TunnelCodecs {
     public func writeLifecycleEvent(_ out: inout Data, _ value: Tunnel.LifecycleEvent) {
         Bincode.writeVarintU32(&out, value.rawValue)
     }
+
+    public func readDeviceSecurity(_ c: inout Bincode.Cursor) throws -> Tunnel.DeviceSecurity {
+        let secureLock = try Bincode.readOption(&c) { c1 in try Bincode.readBool(&c1) }
+        let storageEncrypted = try Bincode.readOption(&c) { c1 in try Bincode.readBool(&c1) }
+        let osVersion = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let securityPatch = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        return Tunnel.DeviceSecurity(secureLock: secureLock, storageEncrypted: storageEncrypted, osVersion: osVersion, securityPatch: securityPatch)
+    }
+
+    public func writeDeviceSecurity(_ out: inout Data, _ value: Tunnel.DeviceSecurity) {
+        Bincode.writeOption(&out, value.secureLock) { o1, v1 in Bincode.writeBool(&o1, v1) }
+        Bincode.writeOption(&out, value.storageEncrypted) { o1, v1 in Bincode.writeBool(&o1, v1) }
+        Bincode.writeOption(&out, value.osVersion) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeOption(&out, value.securityPatch) { o1, v1 in Bincode.writeString(&o1, v1) }
+    }
 }

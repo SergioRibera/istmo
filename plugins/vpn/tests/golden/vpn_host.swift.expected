@@ -51,6 +51,8 @@ public protocol VpnCodecs {
     func writeBatteryOptimization(_ out: inout Data, _ value: Vpn.BatteryOptimization)
     func readConsent(_ c: inout Bincode.Cursor) throws -> Vpn.Consent
     func writeConsent(_ out: inout Data, _ value: Vpn.Consent)
+    func readDeviceSecurity(_ c: inout Bincode.Cursor) throws -> Vpn.DeviceSecurity
+    func writeDeviceSecurity(_ out: inout Data, _ value: Vpn.DeviceSecurity)
     func readDisconnectCause(_ c: inout Bincode.Cursor) throws -> Vpn.DisconnectCause
     func writeDisconnectCause(_ out: inout Data, _ value: Vpn.DisconnectCause)
     func readDnsConfig(_ c: inout Bincode.Cursor) throws -> Vpn.DnsConfig

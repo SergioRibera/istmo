@@ -57,6 +57,8 @@ class TunnelBackendImpl(context: Context) : TunnelBackend {
         IstmoVpnService.setNotification(context, notification?.let(::spec))
     }
 
+    override suspend fun device_security(): DeviceSecurity = IstmoDeviceSecurity.read(context)
+
     private fun service(): IstmoVpnService =
         IstmoVpnService.current ?: throw BackendException(TunnelError.NotRunning)
 }
