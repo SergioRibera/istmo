@@ -182,6 +182,14 @@ class IstmoVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         current = this
+        // The link answers the app as soon as the service exists, which can
+        // be before `onStartCommand`; the runtime must be loaded by then, in
+        // this process (`:tunnel` loads nothing else). Idempotent.
+        try {
+            IstmoHost.startHeadless(this)
+        } catch (e: RuntimeException) {
+            // `begin` reports the failure when a start arrives.
+        }
         link = IstmoTunnelLinkServer(this, scope)
         watcher = UnderlayWatcher(this) { network, path ->
             underlying = network
