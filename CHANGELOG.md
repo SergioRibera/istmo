@@ -56,6 +56,19 @@
 
 ### Added
 
+- `istmo.soft_keyboard`: text typed on Android's on-screen keyboard.
+  winit drops `GameActivity`'s text input state, through which keyboards
+  such as Gboard deliver letters; `IstmoGameActivity` now publishes every
+  change of it (`IstmoSoftKeyboard`) on the `istmo.soft_keyboard` queue
+  as the characters removed from the end of the keyboard's text and the
+  text added there (little-endian `u32`, then UTF-8), the editor action
+  as `"\n"`, starting from an empty text each time the keyboard hides.
+  Rust reads it with `SoftKeyboard` (`from_runtime`, `stream()` of
+  `SoftKeyboardEdit { removed, added }`), and `SoftKeyboardEdit::actions`
+  turns an edit into ordered `KeyAction`s (`Backspace`, `Text`, `Enter`)
+  without depending on a UI toolkit. `publishesSoftKeyboard = false`
+  keeps `GameActivity`'s native text input events.
+
 - `istmo-health` (`istmo.health`): health and fitness data through
   Android Health Connect (connect-client 1.1.0, minSdk 26) and Apple
   HealthKit. Record kinds: workouts (activity type, energy, distance,

@@ -24,6 +24,7 @@ come in two shapes:
 | `DeepLinks` | `istmo.deeplinks` | queue | the app's native shell |
 | `Documents` | `istmo.documents` | queue | the app's native shell; `DocumentsPublisher` on desktop |
 | `SafeArea` | `istmo.safe_area` | latest value | Android activity; iOS view controller or `SafeAreaPublisher` |
+| `SoftKeyboard` | `istmo.soft_keyboard` | queue | `IstmoGameActivity` (Android) |
 | `SystemInfoClient` | `istmo.system_info` | latest values | runtime observers; `SystemInfoPublisher` on desktop |
 | `DeviceInfoClient` | `istmo.device_info` | latest value | runtime observers; `DeviceInfoPublisher` on desktop |
 | `ThemePreferenceClient` | `istmo.theme_preference` | latest value | runtime observers; `ThemePreferencePublisher` on desktop |
@@ -195,6 +196,43 @@ let padding = SafeArea::acquire()?.current_or_default()?.view_padding();
   Apps whose UI is not a Rust frame loop call
   `IstmoRuntime.shared.publishSafeArea(...)` instead (same twelve floats)
   from `viewSafeAreaInsetsDidChange` and the keyboard frame notifications.
+
+## On-screen keyboard
+
+winit maps only key events on Android and drops `GameActivity`'s text
+input state, which is how keyboards such as Gboard deliver letters, so a
+winit app (Freya, egui, …) gets Backspace and Enter but no typed text.
+`IstmoGameActivity` publishes every change of that state on the
+`istmo.soft_keyboard` queue as a `SoftKeyboardEdit { removed, added }`:
+the characters removed from the end of the keyboard's text and the text
+added there. The editor action ("Done", "Go") is an edit adding `"\n"`,
+and the keyboard's text starts empty again each time it hides.
+`edit.actions()` turns an edit into `KeyAction::Backspace`,
+`KeyAction::Text(..)` and `KeyAction::Enter`, in order, for the toolkit to
+replay into its focused field.
+
+```rust
+use istmo::plugins::{KeyAction, SoftKeyboard};
+
+let edits = SoftKeyboard::acquire()?.stream();
+while let Ok(edit) = edits.recv_async().await {
+    for action in edit.actions() {
+        match action {
+            KeyAction::Backspace => window.press_backspace(),
+            KeyAction::Text(text) => window.type_text(&text),
+            KeyAction::Enter => window.press_enter(),
+        }
+    }
+}
+```
+
+The payload is a little-endian `u32` count then UTF-8 text (no wincode);
+a payload that is not an edit comes out as
+`SoftKeyboardError::Malformed` and the stream goes on. An activity of
+its own calls `IstmoSoftKeyboard`'s `stateChanged`, `editorAction` and
+`reset` the same way; override `publishesSoftKeyboard` with `false` to
+keep `GameActivity`'s native text input events. `IstmoNativeActivity`
+has no text input and publishes nothing.
 
 ## System info
 

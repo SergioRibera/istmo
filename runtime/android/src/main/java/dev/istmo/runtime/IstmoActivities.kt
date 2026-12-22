@@ -5,9 +5,11 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.androidgamesdk.GameActivity
+import com.google.androidgamesdk.gametextinput.State
 
 /**
  * What [IstmoGameActivity] and [IstmoNativeActivity] do with the process
@@ -49,6 +51,11 @@ enum class ExitOnDestroy {
  * started it and from later ones (declare it `singleTop` so they arrive
  * through `onNewIntent` instead of starting a second activity).
  *
+ * Text typed on the on-screen keyboard reaches the `istmo.soft_keyboard`
+ * queue as edits ([IstmoSoftKeyboard]): winit drops `GameActivity`'s text
+ * input state, which is how keyboards such as Gboard deliver letters.
+ * Override [publishesSoftKeyboard] to keep `GameActivity`'s own handling.
+ *
  * Declare it (or a subclass) in `AndroidManifest.xml` with the
  * `android.app.lib_name` meta-data. Apps using it add the
  * `androidx.games:games-activity` dependency.
@@ -56,6 +63,15 @@ enum class ExitOnDestroy {
 open class IstmoGameActivity : GameActivity() {
     /** See [ExitOnDestroy]; override to change it. */
     protected open val exitOnDestroy: ExitOnDestroy get() = ExitOnDestroy.WhenNoServiceRuns
+
+    /**
+     * Whether on-screen keyboard text goes to `istmo.soft_keyboard`
+     * instead of `GameActivity`'s native text input events (which winit
+     * drops). Override with `false` for a Rust side that reads them.
+     */
+    protected open val publishesSoftKeyboard: Boolean get() = true
+
+    private val softKeyboard = IstmoSoftKeyboard()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         IstmoHost.onCreate(this)
@@ -80,6 +96,25 @@ open class IstmoGameActivity : GameActivity() {
         IstmoDeepLinks.publish(intent)
     }
 
+    override fun stateChanged(newState: State, dismissed: Boolean) {
+        if (!publishesSoftKeyboard) return super.stateChanged(newState, dismissed)
+        softKeyboard.stateChanged(newState.text)
+    }
+
+    override fun onEditorAction(action: Int) {
+        if (!publishesSoftKeyboard) return super.onEditorAction(action)
+        if (action != EditorInfo.IME_ACTION_NONE) softKeyboard.editorAction()
+    }
+
+    override fun onSoftwareKeyboardVisibilityChanged(visible: Boolean) {
+        super.onSoftwareKeyboardVisibilityChanged(visible)
+        if (publishesSoftKeyboard && !visible) {
+            // Each time the keyboard opens it starts from an empty text.
+            softKeyboard.reset()
+            setTextInputState(State("", 0, 0, -1, -1))
+        }
+    }
+
     override fun onDestroy() {
         // Before `super`, which waits for the Rust thread.
         IstmoHost.exitBeforeTeardown(this, exitOnDestroy)
@@ -92,7 +127,8 @@ open class IstmoGameActivity : GameActivity() {
  * `NativeActivity` host for Rust-driven apps (winit / eframe with the
  * `android-native-activity` feature). Plugins whose backend needs a
  * `ComponentActivity` cannot run on it; use [IstmoGameActivity] for those.
- * Links reach the `istmo.deeplinks` queue as with [IstmoGameActivity].
+ * Links reach the `istmo.deeplinks` queue as with [IstmoGameActivity];
+ * having no `GameTextInput`, it publishes nothing on `istmo.soft_keyboard`.
  */
 open class IstmoNativeActivity : NativeActivity() {
     /** See [ExitOnDestroy]; override to change it. */

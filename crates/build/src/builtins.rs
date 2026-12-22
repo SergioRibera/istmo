@@ -30,6 +30,11 @@ pub fn entries() -> Vec<PluginEntry> {
         ("istmo.documents", "::istmo_plugins::Documents", &[][..]),
         ("istmo.safe_area", "::istmo_plugins::SafeArea", &[][..]),
         (
+            "istmo.soft_keyboard",
+            "::istmo_plugins::SoftKeyboard",
+            &[][..],
+        ),
+        (
             "istmo.system_info",
             "::istmo_plugins::SystemInfoClient",
             &[][..],

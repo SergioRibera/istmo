@@ -33,6 +33,8 @@
 //! - [`documents`] — files the OS asks the app to open, plus the desktop
 //!   single-instance forwarding in `documents_publisher`.
 //! - [`safe_area`] — safe-area insets published by the host UI layer.
+//! - [`soft_keyboard`] — text typed on Android's on-screen keyboard, as
+//!   edits a UI toolkit replays as key presses.
 //! - [`system_info`] — locale, preferred languages, time zone, formatting
 //!   preferences, uptime
 //!   and the device wall clock.
@@ -85,6 +87,7 @@ pub mod power_devices_publisher;
 pub mod private_files;
 pub mod safe_area;
 pub mod service;
+pub mod soft_keyboard;
 pub mod storage_info;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod storage_info_publisher;
@@ -179,6 +182,11 @@ pub use crate::service::{
     ServiceControlClient, ServiceControlError, ServiceControlHost, ServiceExit, ServiceManager,
     ServiceState, ServiceStatus, StopNotifier, UnavailableServiceControl, WakeLock, WakelockToken,
     stop_channel,
+};
+pub use crate::soft_keyboard::{
+    DEFAULT_SOFT_KEYBOARD_CAPACITY, KeyAction, MAX_BACKSPACES, MalformedEdit,
+    SOFT_KEYBOARD_CHANNEL, SOFT_KEYBOARD_PLUGIN_ID, SoftKeyboard, SoftKeyboardEdit,
+    SoftKeyboardError, SoftKeyboardStream,
 };
 pub use crate::storage_info::{
     ExternalMedium, ExternalStorage, STORAGE_INFO_CHANNEL, STORAGE_INFO_PLUGIN_ID, StorageInfo,
