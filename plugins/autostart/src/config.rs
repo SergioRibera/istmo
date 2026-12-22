@@ -95,6 +95,16 @@ impl AutostartConfig {
         self
     }
 
+    /// [`Self::with_display_name`] when the build named the app
+    /// (`ISTMO_APP_NAME`, used by [`autostart_config!`](crate::autostart_config)).
+    #[must_use]
+    pub fn with_build_name(self, name: Option<&str>) -> Self {
+        match name.filter(|name| !name.is_empty()) {
+            Some(name) => self.with_display_name(name),
+            None => self,
+        }
+    }
+
     /// The app id, safe as a file name.
     #[must_use]
     pub fn app_id(&self) -> &str {

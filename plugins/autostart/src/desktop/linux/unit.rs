@@ -172,9 +172,11 @@ pub(crate) fn render(name: &str, command: &LaunchCommand, keep_alive: KeepAlive)
         KeepAlive::Always => "always",
     };
     let description = escape_specifiers(&name.replace(['\n', '\r'], " "));
-    // `StartLimitIntervalSec=0`: the supervisor never gives up; the
-    // growing delay (`RestartSteps`, systemd 254+, ignored before) keeps a
-    // crashing app from spinning.
+    // `StartLimitIntervalSec=0`: the supervisor never gives up. No
+    // `RestartSteps`: its growing delay follows every restart of the
+    // session (it never resets after a long run), so a few kills would
+    // leave the app down for a minute each time; a crashing app restarts
+    // every two seconds instead.
     Some(format!(
         "# Written by istmo-autostart.\n\
          [Unit]\n\
@@ -189,8 +191,6 @@ pub(crate) fn render(name: &str, command: &LaunchCommand, keep_alive: KeepAlive)
          Environment={SUPERVISED_ENV}=1\n\
          Restart={restart}\n\
          RestartSec=2\n\
-         RestartSteps=5\n\
-         RestartMaxDelaySec=60\n\
          \n\
          [Install]\n\
          WantedBy={TARGET}\n"

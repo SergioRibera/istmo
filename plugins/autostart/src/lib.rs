@@ -311,7 +311,8 @@ impl Autostart for UnavailableAutostart {
 /// The values are
 /// `ISTMO_APP_BUNDLE_ID`, `ISTMO_AUTOSTART_MARKER` and
 /// `ISTMO_AUTOSTART_TASK_ID`, which `istmo-build` emits from
-/// `istmo.toml`. Expand it in the app crate.
+/// `istmo.toml`, and `ISTMO_APP_NAME` as the display name. Expand it in
+/// the app crate.
 #[macro_export]
 macro_rules! autostart_config {
     () => {
@@ -320,5 +321,6 @@ macro_rules! autostart_config {
             ::core::option_env!("ISTMO_AUTOSTART_MARKER"),
             ::core::option_env!("ISTMO_AUTOSTART_TASK_ID"),
         )
+        .with_build_name(::core::option_env!("ISTMO_APP_NAME"))
     };
 }
