@@ -56,6 +56,25 @@
 
 ### Added
 
+- `istmo-i18n` (new crate, not a plugin): Fluent catalogs under
+  `locales/<language>/*.ftl` embedded by `build::emit` + `catalog!`, which
+  fail the build on syntax errors, duplicate ids, bad language folders,
+  and languages that miss or add messages or read other variables than
+  the reference language (`Catalog::check` reruns it in tests). `t!`
+  picks number or text arguments; numbers in messages use the user's
+  separators (`NUMBER(..., style: "percent")` too). `I18n` negotiates the
+  interface language (app choice, then system languages, against the
+  shipped ones, then the default) with fluent-langneg, exposes the
+  fallback chain, a `generation` counter and a coalescing `Changes` feed;
+  `follow_system` (feature `istmo`, default) follows `SystemInfoClient`
+  languages, locale and formats on one thread. `Formatter`: numbers,
+  percentages, dates (four lengths plus month-day / weekday / year-month
+  patterns), 12/24-hour times, weekday and month names, the user's week,
+  relative days, durations (short, narrow, clock) and typed SI units
+  (`Mass`, `Distance`, `Energy`, `Length`) shown per measurement system
+  (kg/lb, km/mi, kcal/kJ, cm/in), from an embedded CLDR 49 subset (en,
+  en-001, es, pt, pt-PT, fr, de, it; `tools/fetch-cldr.sh` regenerates it)
+  and istmo `Formats`.
 - `istmo-plugins`: `private_files` creates, restricts and checks files and
   directories only their owner and the system can open: `0600`/`0700` on
   Unix; on Windows a protected DACL granting `SYSTEM`, `Administrators`

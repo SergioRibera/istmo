@@ -1,0 +1,59 @@
+[package]
+name = "istmo-i18n"
+version = "0.1.1-alpha.14"
+description = "Localization for istmo apps: Fluent catalogs embedded and checked at build time, language negotiation that follows the system, and CLDR formatting of numbers, dates, durations and units."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src", "/tools", "/README.md", "/LICENSE*"]
+keywords = ["istmo", "i18n", "l10n", "fluent", "localization"]
+categories = ["internationalization", "localization"]
+
+[features]
+default = ["istmo"]
+# `I18n::follow_system`: languages, locale and formats from istmo's
+# `SystemInfoClient`. Build scripts depend with this off.
+istmo = ["dep:istmo-plugins", "dep:istmo-core", "dep:pollster"]
+
+[dependencies]
+# Messages, selectors and plural rules (CLDR, through intl_pluralrules).
+fluent-bundle = "0.16"
+# Syntax tree of the catalogs: ids and the variables each message reads.
+fluent-syntax = "0.12"
+# Negotiation of requested against available languages; already a
+# dependency of fluent-bundle.
+fluent-langneg = "0.13"
+# Plural categories for unit and relative-day patterns; the rules
+# fluent-bundle selects with.
+intl_pluralrules = "7.0"
+unic-langid = "0.9"
+flume = { workspace = true }
+tracing = { workspace = true }
+istmo-core = { workspace = true, optional = true }
+istmo-plugins = { workspace = true, optional = true }
+# Drives the system follower thread over the streams' async receivers.
+pollster = { workspace = true, optional = true }
+
+[dev-dependencies]
+istmo-core = { workspace = true }
+istmo-plugins = { workspace = true }
+pollster = { workspace = true }
+
+[lints.rust]
+# The workspace table, plus `redundant_pub_crate` allowed below: it
+# conflicts with rustc's `unreachable_pub`, which this crate keeps on.
+unknown_lints = { level = "allow", priority = -2 }
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+redundant_pub_crate = "allow"
