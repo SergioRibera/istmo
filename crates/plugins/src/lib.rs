@@ -127,7 +127,7 @@ pub use crate::device_info::{
     FormFactor, ScreenInfo, rust_fallback as device_info_rust_fallback,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use crate::device_info::{DeviceInfoPublisher, device_name};
+pub use crate::device_info::{DeviceInfoPublisher, device_name, sample as device_info_sample};
 pub use crate::documents::{
     ActivationStream, DEFAULT_DOCUMENTS_CAPACITY, DOCUMENTS_ACTIVATION_CHANNEL, DOCUMENTS_CHANNEL,
     DOCUMENTS_PLUGIN_ID, DocumentLocation, DocumentOrigin, DocumentStream, Documents,

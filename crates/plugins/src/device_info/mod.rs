@@ -20,7 +20,7 @@ use crate::early::{EarlyStream, LatestClient, LatestValue};
 pub mod publisher;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use publisher::{DeviceInfoPublisher, device_name};
+pub use publisher::{DeviceInfoPublisher, device_name, sample};
 
 /// Plugin id of the device info snapshot.
 pub const DEVICE_INFO_PLUGIN_ID: &str = "istmo.device_info";

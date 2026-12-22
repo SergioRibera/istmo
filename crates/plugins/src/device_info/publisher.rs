@@ -44,6 +44,16 @@ pub fn device_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+/// The snapshot this host resolves now, without a runtime.
+///
+/// What [`DeviceInfoPublisher::publish`] publishes (OS version, memory,
+/// the device name), for a desktop service or CLI describing its platform
+/// (diagnostics). Blocking like [`device_name`].
+#[must_use]
+pub fn sample() -> DeviceInfo {
+    enrich(rust_fallback())
+}
+
 fn enrich(mut base: DeviceInfo) -> DeviceInfo {
     base.name = device_name();
     #[cfg(target_os = "linux")]
