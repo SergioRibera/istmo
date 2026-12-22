@@ -56,6 +56,36 @@
 
 ### Added
 
+- `istmo-health` (`istmo.health`): health and fitness data through
+  Android Health Connect (connect-client 1.1.0, minSdk 26) and Apple
+  HealthKit. Record kinds: workouts (activity type, energy, distance,
+  average / max heart rate, laps, swim strokes and pool length on
+  HealthKit), heart rate series, resting heart rate, body mass, body fat,
+  height, steps, active energy, sleep sessions with stages, menstrual flow
+  and periods. Quantities are integer newtypes (`Mass` grams, `Length`
+  millimetres, `Energy` joules, `HeartRate` bpm, `Proportion` basis
+  points, `Timestamp` Unix ms). `availability()` (`NotInstalled`,
+  `UpdateRequired`, `Unsupported`, `Restricted`), `open_provider()`,
+  per-kind read / write permissions plus `ReadHistory` with the states
+  each platform discloses (`NotGranted`, `Undisclosed`, `NotDeclared`,
+  ...), `read` by time range, `changes` as a per-kind feed with an
+  opaque `SyncAnchor` the app stores (Health Connect changes token after
+  an initial paged read, archived `HKQueryAnchor`; deletions included),
+  idempotent `write` under `ClientRecordId` + version
+  (`clientRecordId` / `HKMetadataKeySyncIdentifier`), `delete` by client
+  id, `HealthRecord::own` for re-imports of the app's own exports,
+  `write_checked` with `NewRecord::validate`. One cargo feature per
+  record group and direction (`read-activity`, `write-body`,
+  `read-cycle`, `read-history`, ...) adds only that group's Health
+  Connect permissions to the manifest. The plugin manifest ships the
+  privacy policy activity (`ACTION_SHOW_PERMISSIONS_RATIONALE` and the
+  Android 14 `VIEW_PERMISSION_USAGE` alias, URL from the
+  `istmo_health_privacy_policy_url` string) and the provider `<queries>`
+  entry; iOS gets the HealthKit entitlement and both usage strings.
+  Desktop and web register `UnavailableHealth`. Shared stubs gained
+  `HealthKitStub.swift`, Foundation predicates / archiving /
+  `DateInterval`, `PackageManager.PackageInfoFlags` /
+  `requestedPermissions`, `Activity.onCreate` / `finish`.
 - `istmo-back` (`istmo.back`): system back for a Rust UI.
   `set_enabled(bool)` (on only while the app can go back, as predictive
   back needs), `#[stream] events()` with `BackEvent::{Started,

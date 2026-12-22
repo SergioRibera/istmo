@@ -1,0 +1,276 @@
+---
+title: Health
+description: Read and write workouts, heart rate, body measurements, steps, energy, sleep and cycle records through Android Health Connect and Apple HealthKit, with per-kind permissions, incremental sync and idempotent writes.
+sidebar:
+  order: 19
+---
+
+import PluginTypes from '../../../generated/plugins/health-types.mdx';
+
+`istmo-health` reads and writes health and fitness data through the
+platform's health store: **Health Connect** on Android, **HealthKit** on
+iOS. One typed API covers both, including what each platform cannot tell
+you.
+
+| Platform | Backend | Store |
+|---|---|---|
+| Android 9+ (minSdk 26) | `HealthBackendImpl`, Jetpack Health Connect 1.1.0 | Health Connect (an app on Android 9 to 13, part of the system from 14) |
+| iOS, iPadOS 17+ | `HealthBackendImpl`, HealthKit | the Health app's store |
+| Desktop, web | `UnavailableHealth` | none: reported as unavailable |
+
+## Record kinds
+
+| `RecordKind` | Payload | Health Connect | HealthKit |
+|---|---|---|---|
+| `Workout` | `WorkoutSession` | `ExerciseSessionRecord` (+ distance, energy, heart rate inside it) | `HKWorkout` |
+| `HeartRate` | `HeartRateSeries` | `HeartRateRecord` | `heartRate` samples (one series per sample) |
+| `RestingHeartRate` | `HeartRateSample` | `RestingHeartRateRecord` | `restingHeartRate` |
+| `BodyMass` | `MassSample` | `WeightRecord` | `bodyMass` |
+| `BodyFat` | `BodyFatSample` | `BodyFatRecord` | `bodyFatPercentage` |
+| `Height` | `HeightSample` | `HeightRecord` | `height` |
+| `Steps` | `StepCount` | `StepsRecord` | `stepCount` |
+| `ActiveEnergy` | `EnergyBurned` | `ActiveCaloriesBurnedRecord` | `activeEnergyBurned` |
+| `Sleep` | `SleepSession` | `SleepSessionRecord` with stages | `sleepAnalysis` (one session per sample) |
+| `MenstrualFlow` | `FlowSample` | `MenstruationFlowRecord` | `menstrualFlow` (with the cycle start flag) |
+| `MenstrualPeriod` | `PeriodSpan` | `MenstruationPeriodRecord` | none (`UnsupportedKind`) |
+
+Quantities are integers in one unit each, never floats with an implied
+unit: `Mass` in grams, `Length` in millimetres, `Energy` in joules,
+`HeartRate` in beats per minute, `Proportion` in basis points (10 000 =
+100 %), `Timestamp` in Unix milliseconds. Helpers convert:
+`Mass::from_kilograms(72.4)`, `Energy::from_kilocalories(250.0)`,
+`energy.kilocalories()`.
+
+## Use
+
+```toml
+[dependencies]
+# Each feature adds one record group's Android permissions to the manifest.
+istmo-health = { version = "0.1.1-alpha.14", features = [
+    "read-activity", "write-activity", "read-heart", "read-body", "write-body",
+    "read-sleep", "read-history",
+] }
+```
+
+```rust
+use istmo_health::{
+    Availability, ClientRecordId, HealthClient, HealthError, Mass, MassSample, NewRecord,
+    Permission, RecordData, RecordKind, Timestamp,
+};
+
+let health = HealthClient::from_runtime(&runtime)?;
+
+match health.availability().await? {
+    Availability::Available => {}
+    Availability::NotInstalled | Availability::UpdateRequired => {
+        // Opens the Health Connect store page.
+        health.open_provider().await.map_err(HealthError::from)?;
+        return Ok(());
+    }
+    Availability::Unsupported | Availability::Restricted => return Ok(()),
+}
+
+let statuses = health
+    .request_permissions(vec![
+        Permission::Read(RecordKind::Workout),
+        Permission::Read(RecordKind::BodyMass),
+        Permission::Write(RecordKind::BodyMass),
+        Permission::ReadHistory,
+    ])
+    .await
+    .map_err(HealthError::from)?;
+
+// Export a weight: the client id makes it idempotent.
+health
+    .write_checked(vec![NewRecord::new(
+        ClientRecordId::new("weight/2026-12-22"),
+        RecordData::BodyMass(MassSample {
+            time: Timestamp::now(),
+            mass: Mass::from_kilograms(72.4),
+        }),
+    )])
+    .await?;
+```
+
+## Availability
+
+`availability()` returns:
+
+- `Available`: permissions decide the rest.
+- `NotInstalled` / `UpdateRequired` (Android 9 to 13): the Health
+  Connect app is missing or too old; `open_provider()` opens its store
+  page. With Health Connect available, `open_provider()` opens its
+  settings instead.
+- `Unsupported`: no usable store (Android 8, iPadOS 16 and older, macOS,
+  desktop, the web).
+- `Restricted`: a device management profile blocks health data (iOS
+  reports it on the first call that hits it, as
+  `HealthError::NotAvailable(Restricted)`).
+
+## Permissions
+
+A `Permission` is `Read(kind)`, `Write(kind)` or `ReadHistory`.
+`permission_status` and `request_permissions` answer per permission,
+with the states each platform can tell:
+
+| State | Meaning |
+|---|---|
+| `Granted` | granted |
+| `NotGranted` | Android: not granted. Health Connect does not tell a refusal from a permission never asked for; after two refusals it stops showing the dialog |
+| `NotDetermined` | iOS: never asked |
+| `Denied` | iOS: writing refused (only the Health app can change it) |
+| `Undisclosed` | iOS: reading was asked for; HealthKit never says whether it was granted, a refused read looks like an empty store |
+| `NotDeclared` | Android: the manifest lacks it; enable the cargo feature |
+| `Unsupported` | the platform has no such data (`MenstrualPeriod` on iOS, history reads where Health Connect lacks the feature, desktop) |
+
+`PermissionState::may_proceed()` is true for `Granted` and
+`Undisclosed`. `ReadHistory` is Health Connect's
+`READ_HEALTH_DATA_HISTORY`: without it, reads stop 30 days before the
+first grant. HealthKit has no such limit and reports it `Granted`.
+
+### Cargo features (Android manifest)
+
+Health Connect permissions must be declared in the manifest, and Google
+Play reviews each one. Every feature adds only its group's
+`android.permission.health.*` entries:
+
+| Feature | Permissions |
+|---|---|
+| `read-activity` / `write-activity` | `EXERCISE`, `DISTANCE`, `STEPS`, `ACTIVE_CALORIES_BURNED` |
+| `read-heart` / `write-heart` | `HEART_RATE`, `RESTING_HEART_RATE` |
+| `read-body` / `write-body` | `WEIGHT`, `BODY_FAT`, `HEIGHT` |
+| `read-sleep` / `write-sleep` | `SLEEP` |
+| `read-cycle` / `write-cycle` | `MENSTRUATION` (flow and periods) |
+| `read-history` | `READ_HEALTH_DATA_HISTORY` |
+
+A permission whose feature is off reports `NotDeclared` and is left out
+of the dialog. To drop one entry of a group, remove it in the app's
+manifest with `tools:node="remove"`. iOS needs no per-type declaration.
+
+## Incremental sync
+
+`changes` is a per-kind change feed. The app stores the returned
+`SyncAnchor` bytes after processing a page and passes them back next
+time:
+
+```rust
+use istmo_health::{Change, ChangesRequest, HealthError, RecordKind};
+
+let mut anchor = store.load_anchor(RecordKind::Workout); // Option<SyncAnchor>
+loop {
+    let page = health
+        .changes(ChangesRequest { kind: RecordKind::Workout, anchor, since: None, limit: 500 })
+        .await
+        .map_err(HealthError::from);
+    let page = match page {
+        Err(HealthError::AnchorExpired) => { anchor = None; continue; }
+        other => other?,
+    };
+    for change in page.changes {
+        match change {
+            Change::Upserted(record) if record.own => { /* our own export: skip or reconcile */ }
+            Change::Upserted(record) => import(record),
+            Change::Deleted(deleted) => forget(deleted.id, deleted.client_id),
+        }
+    }
+    store.save_anchor(RecordKind::Workout, &page.anchor);
+    anchor = Some(page.anchor);
+    if !page.has_more { break; }
+}
+```
+
+- **No anchor**: every stored record (from `since` on) arrives as
+  `Upserted`, then the changes made since the first call. Health Connect
+  takes a changes token before reading, so nothing is missed in between;
+  `has_more` stays true until the feed switches to changes.
+- **Health Connect**: `getChangesToken` / `getChanges`. A token unused
+  for 30 days expires: `AnchorExpired`, start over without an anchor
+  (client ids and record ids deduplicate). Deletions carry only the
+  record id. `limit` applies to the initial read; Health Connect 1.1.0
+  pages changes itself.
+- **HealthKit**: `HKAnchoredObjectQuery`, the `HKQueryAnchor` archived
+  into the anchor bytes. Deletions keep the sync identifier
+  (`client_id`).
+
+Anchors are opaque, per kind and per device. `read` serves one-off time
+ranges (`ReadRequest` with an interval and a page token).
+
+## Writing and your own records
+
+`NewRecord` carries a `client_id` and a `client_version`. Writing again
+under the same id replaces the record only when the version is higher;
+otherwise the stored one stays and its id comes back. Health Connect
+does this through `clientRecordId` / `clientRecordVersion`; HealthKit
+through `HKMetadataKeySyncIdentifier` / `HKMetadataKeySyncVersion` (the
+plugin skips records whose stored version is the same or higher before
+saving, since HealthKit documents only the higher-version case).
+
+Client ids may not contain `#`: the plugin stores the extra records one
+record needs (a workout's energy and distance, one HealthKit sample per
+heart rate measurement or sleep stage) under `<id>#<part>`, and reports
+the part before the first `#` when reading back.
+
+Records read back carry `own` (written by this app: same package or
+bundle id) and `client_id`, so a re-import of your exports is
+recognised. `write_checked` runs `NewRecord::validate` first (bounds
+Health Connect enforces: heart rate 1 to 300 bpm, mass up to 1000 kg,
+height up to 3 m, laps and stages inside their session).
+
+Workouts:
+
+- Energy and distance are written with the workout: HealthKit adds
+  samples to the `HKWorkoutBuilder`; Health Connect writes
+  `ActiveCaloriesBurnedRecord` / `DistanceRecord` under
+  `<client id>#energy` / `#distance` when their write permissions are
+  granted. `delete` removes them too.
+- Average and maximum heart rate are read-only summaries (Health
+  Connect: heart rate records inside the session; HealthKit iOS 16+:
+  workout statistics). Write a `HeartRateSeries` to export heart rate.
+- Swim strokes and pool length exist on HealthKit only.
+- HealthKit has one strength type: `Weightlifting` reads back as
+  `StrengthTraining`.
+
+## Wire the backend
+
+On mobile the generated `IstmoPluginRegistry` registers the backend.
+
+:::note[Android package]
+The plugin declares `android_package = "dev.istmo.plugins.health"`, so
+`istmo-build` generates `HealthBackend`, `RecordData`, … into that
+package, next to the plugin's Kotlin sources.
+:::
+
+**Android**: the app needs `compileSdk 36` and AGP 8.9.1 or later
+(Health Connect 1.1.0), minSdk 26 (the plugin raises it). The backend
+takes the `ComponentActivity` for the permission dialog. The plugin's
+manifest adds the `<queries>` entry for the Health Connect app and
+`IstmoHealthPrivacyPolicyActivity`, which Health Connect opens from its
+permission screen (Android 13: `ACTION_SHOW_PERMISSIONS_RATIONALE`;
+Android 14+: the `VIEW_PERMISSION_USAGE` alias). It opens your privacy
+policy; set its URL in the app's resources:
+
+```xml
+<!-- android/app/src/main/res/values/strings.xml -->
+<string name="istmo_health_privacy_policy_url" translatable="false">https://example.com/privacy</string>
+```
+
+Google Play requires that policy to match the one in the Play Console.
+
+**iOS**: the plugin adds the `com.apple.developer.healthkit`
+entitlement and the `NSHealthShareUsageDescription` /
+`NSHealthUpdateUsageDescription` strings; localise them through
+`[app.info_plist]`. It does not add `UIRequiredDeviceCapabilities`
+`healthkit` (that would hide the app from devices without HealthKit).
+
+**Desktop and web**: register `UnavailableHealth`. Without a registered
+host, a call waits for a native side that does not exist.
+
+```rust
+use istmo_health::{HealthHost, UnavailableHealth};
+
+runtime.register_host(HealthHost::new(UnavailableHealth));
+```
+
+## Wire types
+
+<PluginTypes />

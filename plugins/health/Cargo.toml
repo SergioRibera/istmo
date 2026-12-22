@@ -1,0 +1,54 @@
+[package]
+name = "istmo-health"
+version = "0.1.1-alpha.14"
+description = "Health and fitness data for the istmo framework: workouts, heart rate, body measurements, steps, energy, sleep and cycle records through Android Health Connect and Apple HealthKit, with per-kind permissions, incremental sync and idempotent writes."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src", "/build.rs", "/istmo.toml", "/native", "/README.md", "/LICENSE*"]
+keywords = ["istmo", "health", "fitness", "healthkit", "health-connect"]
+categories = ["os", "api-bindings"]
+links = "istmo_health"
+
+# One feature per record group and direction. Each only adds the Android
+# Health Connect permissions of its group to the app's manifest
+# (`native/features/<feature>/android/AndroidManifest.xml`), so an app
+# declares exactly what it uses; the API and the iOS side are the same
+# with any set. A permission whose feature is off reads as
+# `PermissionState::NotDeclared`.
+[features]
+default = []
+# Workouts (exercise sessions), steps, active energy, distance.
+read-activity = []
+write-activity = []
+# Heart rate and resting heart rate.
+read-heart = []
+write-heart = []
+# Body mass, body fat, height.
+read-body = []
+write-body = []
+# Sleep sessions.
+read-sleep = []
+write-sleep = []
+# Menstrual flow and periods (reproductive health).
+read-cycle = []
+write-cycle = []
+# Records older than 30 days before the first grant.
+read-history = []
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+pollster = { workspace = true }
+
+[lints]
+workspace = true

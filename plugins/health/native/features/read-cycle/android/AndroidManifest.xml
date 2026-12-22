@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- istmo-health feature `read-cycle`: read menstrual flow and periods (one Health Connect permission covers both). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.health.READ_MENSTRUATION" />
+</manifest>

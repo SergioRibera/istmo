@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  istmo.health — merged into every variant's manifest by the istmo Gradle
+  plugin. The Health Connect permissions themselves come from the plugin's
+  cargo features (`native/features/<feature>/android/AndroidManifest.xml`).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Health Connect's provider app (Android 9 to 13), for
+         `HealthConnectClient.getSdkStatus` and the install check. -->
+    <queries>
+        <package android:name="com.google.android.apps.healthdata" />
+    </queries>
+
+    <application>
+        <!-- Android 13 and older: Health Connect's permission screen links
+             here to show the privacy policy. -->
+        <activity
+            android:name="dev.istmo.plugins.health.IstmoHealthPrivacyPolicyActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+            </intent-filter>
+        </activity>
+
+        <!-- Android 14 and later: the same, through the system's
+             permission usage screen. -->
+        <activity-alias
+            android:name="dev.istmo.plugins.health.ViewPermissionUsageActivity"
+            android:exported="true"
+            android:targetActivity="dev.istmo.plugins.health.IstmoHealthPrivacyPolicyActivity"
+            android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>

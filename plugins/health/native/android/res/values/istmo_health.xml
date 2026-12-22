@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The app's privacy policy, shown from Health Connect's permission
+         screen (`IstmoHealthPrivacyPolicyActivity`). Override it in the
+         app's own `res/values`; Google Play requires it to match the policy
+         in the Play Console. -->
+    <string name="istmo_health_privacy_policy_url" translatable="false"></string>
+</resources>

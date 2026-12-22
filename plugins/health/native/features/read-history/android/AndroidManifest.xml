@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- istmo-health feature `read-history`: read records older than 30 days before the first grant. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_HISTORY" />
+</manifest>

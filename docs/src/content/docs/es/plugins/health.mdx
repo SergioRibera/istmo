@@ -1,0 +1,282 @@
+---
+title: Salud
+description: Lee y escribe entrenamientos, frecuencia cardiaca, medidas corporales, pasos, energía, sueño y registros del ciclo con Android Health Connect y Apple HealthKit, con permisos por tipo, sincronización incremental y escrituras idempotentes.
+sidebar:
+  order: 19
+---
+
+import PluginTypes from '../../../../generated/plugins/health-types.mdx';
+
+`istmo-health` lee y escribe datos de salud y actividad física en el
+almacén de salud de la plataforma: **Health Connect** en Android,
+**HealthKit** en iOS. Una sola API tipada cubre ambos, incluido lo que
+cada plataforma no puede decirte.
+
+| Plataforma | Backend | Almacén |
+|---|---|---|
+| Android 9+ (minSdk 26) | `HealthBackendImpl`, Jetpack Health Connect 1.1.0 | Health Connect (una app en Android 9 a 13, parte del sistema desde 14) |
+| iOS, iPadOS 17+ | `HealthBackendImpl`, HealthKit | el almacén de la app Salud |
+| Escritorio, web | `UnavailableHealth` | ninguno: se informa como no disponible |
+
+## Tipos de registro
+
+| `RecordKind` | Contenido | Health Connect | HealthKit |
+|---|---|---|---|
+| `Workout` | `WorkoutSession` | `ExerciseSessionRecord` (+ distancia, energía y frecuencia cardiaca dentro de la sesión) | `HKWorkout` |
+| `HeartRate` | `HeartRateSeries` | `HeartRateRecord` | muestras `heartRate` (una serie por muestra) |
+| `RestingHeartRate` | `HeartRateSample` | `RestingHeartRateRecord` | `restingHeartRate` |
+| `BodyMass` | `MassSample` | `WeightRecord` | `bodyMass` |
+| `BodyFat` | `BodyFatSample` | `BodyFatRecord` | `bodyFatPercentage` |
+| `Height` | `HeightSample` | `HeightRecord` | `height` |
+| `Steps` | `StepCount` | `StepsRecord` | `stepCount` |
+| `ActiveEnergy` | `EnergyBurned` | `ActiveCaloriesBurnedRecord` | `activeEnergyBurned` |
+| `Sleep` | `SleepSession` | `SleepSessionRecord` con fases | `sleepAnalysis` (una sesión por muestra) |
+| `MenstrualFlow` | `FlowSample` | `MenstruationFlowRecord` | `menstrualFlow` (con la marca de inicio de ciclo) |
+| `MenstrualPeriod` | `PeriodSpan` | `MenstruationPeriodRecord` | no existe (`UnsupportedKind`) |
+
+Las cantidades son enteros en una sola unidad cada una, nunca flotantes
+con la unidad implícita: `Mass` en gramos, `Length` en milímetros,
+`Energy` en julios, `HeartRate` en latidos por minuto, `Proportion` en
+puntos básicos (10 000 = 100 %), `Timestamp` en milisegundos Unix. Hay
+conversiones: `Mass::from_kilograms(72.4)`,
+`Energy::from_kilocalories(250.0)`, `energy.kilocalories()`.
+
+## Uso
+
+```toml
+[dependencies]
+# Cada feature añade al manifiesto los permisos Android de un grupo de registros.
+istmo-health = { version = "0.1.1-alpha.14", features = [
+    "read-activity", "write-activity", "read-heart", "read-body", "write-body",
+    "read-sleep", "read-history",
+] }
+```
+
+```rust
+use istmo_health::{
+    Availability, ClientRecordId, HealthClient, HealthError, Mass, MassSample, NewRecord,
+    Permission, RecordData, RecordKind, Timestamp,
+};
+
+let health = HealthClient::from_runtime(&runtime)?;
+
+match health.availability().await? {
+    Availability::Available => {}
+    Availability::NotInstalled | Availability::UpdateRequired => {
+        // Abre la ficha de Health Connect en la tienda.
+        health.open_provider().await.map_err(HealthError::from)?;
+        return Ok(());
+    }
+    Availability::Unsupported | Availability::Restricted => return Ok(()),
+}
+
+let statuses = health
+    .request_permissions(vec![
+        Permission::Read(RecordKind::Workout),
+        Permission::Read(RecordKind::BodyMass),
+        Permission::Write(RecordKind::BodyMass),
+        Permission::ReadHistory,
+    ])
+    .await
+    .map_err(HealthError::from)?;
+
+// Exporta un peso: el id de cliente lo hace idempotente.
+health
+    .write_checked(vec![NewRecord::new(
+        ClientRecordId::new("weight/2026-12-22"),
+        RecordData::BodyMass(MassSample {
+            time: Timestamp::now(),
+            mass: Mass::from_kilograms(72.4),
+        }),
+    )])
+    .await?;
+```
+
+## Disponibilidad
+
+`availability()` devuelve:
+
+- `Available`: el resto lo deciden los permisos.
+- `NotInstalled` / `UpdateRequired` (Android 9 a 13): falta la app
+  Health Connect o es demasiado antigua; `open_provider()` abre su
+  ficha en la tienda. Con Health Connect disponible, `open_provider()`
+  abre sus ajustes.
+- `Unsupported`: no hay almacén utilizable (Android 8, iPadOS 16 o
+  anterior, macOS, escritorio, web).
+- `Restricted`: un perfil de gestión bloquea los datos de salud (iOS lo
+  informa en la primera llamada que lo encuentra, como
+  `HealthError::NotAvailable(Restricted)`).
+
+## Permisos
+
+Un `Permission` es `Read(kind)`, `Write(kind)` o `ReadHistory`.
+`permission_status` y `request_permissions` responden por permiso, con
+los estados que cada plataforma puede decir:
+
+| Estado | Significado |
+|---|---|
+| `Granted` | concedido |
+| `NotGranted` | Android: no concedido. Health Connect no distingue una negativa de un permiso nunca pedido; tras dos negativas deja de mostrar el diálogo |
+| `NotDetermined` | iOS: nunca pedido |
+| `Denied` | iOS: escritura denegada (solo la app Salud puede cambiarlo) |
+| `Undisclosed` | iOS: se pidió la lectura; HealthKit nunca dice si se concedió, una lectura denegada parece un almacén vacío |
+| `NotDeclared` | Android: el manifiesto no lo declara; activa la feature de cargo |
+| `Unsupported` | la plataforma no tiene ese dato (`MenstrualPeriod` en iOS, lectura de historial donde Health Connect no ofrece la función, escritorio) |
+
+`PermissionState::may_proceed()` es verdadero para `Granted` y
+`Undisclosed`. `ReadHistory` es el `READ_HEALTH_DATA_HISTORY` de Health
+Connect: sin él, las lecturas no pasan de 30 días antes de la primera
+concesión. HealthKit no tiene ese límite y lo informa como `Granted`.
+
+### Features de cargo (manifiesto Android)
+
+Los permisos de Health Connect se declaran en el manifiesto y Google
+Play revisa cada uno. Cada feature añade solo las entradas
+`android.permission.health.*` de su grupo:
+
+| Feature | Permisos |
+|---|---|
+| `read-activity` / `write-activity` | `EXERCISE`, `DISTANCE`, `STEPS`, `ACTIVE_CALORIES_BURNED` |
+| `read-heart` / `write-heart` | `HEART_RATE`, `RESTING_HEART_RATE` |
+| `read-body` / `write-body` | `WEIGHT`, `BODY_FAT`, `HEIGHT` |
+| `read-sleep` / `write-sleep` | `SLEEP` |
+| `read-cycle` / `write-cycle` | `MENSTRUATION` (flujo y periodos) |
+| `read-history` | `READ_HEALTH_DATA_HISTORY` |
+
+Un permiso cuya feature está desactivada informa `NotDeclared` y queda
+fuera del diálogo. Para quitar una entrada de un grupo, elimínala en el
+manifiesto de la app con `tools:node="remove"`. iOS no necesita declarar
+cada tipo.
+
+## Sincronización incremental
+
+`changes` es un flujo de cambios por tipo. La app guarda los bytes del
+`SyncAnchor` devuelto tras procesar una página y los pasa en la
+siguiente llamada:
+
+```rust
+use istmo_health::{Change, ChangesRequest, HealthError, RecordKind};
+
+let mut anchor = store.load_anchor(RecordKind::Workout); // Option<SyncAnchor>
+loop {
+    let page = health
+        .changes(ChangesRequest { kind: RecordKind::Workout, anchor, since: None, limit: 500 })
+        .await
+        .map_err(HealthError::from);
+    let page = match page {
+        Err(HealthError::AnchorExpired) => { anchor = None; continue; }
+        other => other?,
+    };
+    for change in page.changes {
+        match change {
+            Change::Upserted(record) if record.own => { /* exportación propia: omitir o conciliar */ }
+            Change::Upserted(record) => import(record),
+            Change::Deleted(deleted) => forget(deleted.id, deleted.client_id),
+        }
+    }
+    store.save_anchor(RecordKind::Workout, &page.anchor);
+    anchor = Some(page.anchor);
+    if !page.has_more { break; }
+}
+```
+
+- **Sin ancla**: llegan como `Upserted` todos los registros guardados
+  (desde `since`), y después los cambios hechos desde la primera
+  llamada. Health Connect toma un token de cambios antes de leer, así
+  que no se pierde nada entre medias; `has_more` sigue en verdadero
+  hasta que el flujo pasa a los cambios.
+- **Health Connect**: `getChangesToken` / `getChanges`. Un token sin
+  usar durante 30 días caduca: `AnchorExpired`, vuelve a empezar sin
+  ancla (los ids de cliente y de registro evitan duplicados). Las
+  eliminaciones solo traen el id de registro. `limit` se aplica a la
+  lectura inicial; Health Connect 1.1.0 pagina los cambios por su cuenta.
+- **HealthKit**: `HKAnchoredObjectQuery`, con el `HKQueryAnchor`
+  archivado en los bytes del ancla. Las eliminaciones conservan el
+  identificador de sincronización (`client_id`).
+
+Las anclas son opacas, por tipo y por dispositivo. `read` sirve rangos
+de tiempo puntuales (`ReadRequest` con un intervalo y un token de
+página).
+
+## Escritura y registros propios
+
+`NewRecord` lleva un `client_id` y una `client_version`. Escribir de
+nuevo con el mismo id sustituye el registro solo si la versión es mayor;
+si no, se queda el guardado y se devuelve su id. Health Connect lo hace
+con `clientRecordId` / `clientRecordVersion`; HealthKit con
+`HKMetadataKeySyncIdentifier` / `HKMetadataKeySyncVersion` (el plugin
+omite antes de guardar los registros cuya versión guardada es igual o
+mayor, porque HealthKit solo documenta el caso de versión mayor).
+
+Los ids de cliente no pueden contener `#`: el plugin guarda los
+registros adicionales que necesita un registro (la energía y la
+distancia de un entrenamiento, una muestra de HealthKit por medición de
+frecuencia cardiaca o fase de sueño) como `<id>#<parte>`, y al leer
+devuelve la parte anterior al primer `#`.
+
+Los registros leídos llevan `own` (escrito por esta app: mismo paquete o
+bundle id) y `client_id`, así que se reconoce la reimportación de tus
+exportaciones. `write_checked` ejecuta antes `NewRecord::validate`
+(límites que aplica Health Connect: frecuencia cardiaca de 1 a 300 lpm,
+masa hasta 1000 kg, altura hasta 3 m, vueltas y fases dentro de su
+sesión).
+
+Entrenamientos:
+
+- La energía y la distancia se escriben con el entrenamiento: HealthKit
+  añade muestras al `HKWorkoutBuilder`; Health Connect escribe
+  `ActiveCaloriesBurnedRecord` / `DistanceRecord` con
+  `<client id>#energy` / `#distance` si sus permisos de escritura están
+  concedidos. `delete` también los borra.
+- La frecuencia cardiaca media y máxima son resúmenes de solo lectura
+  (Health Connect: registros de frecuencia cardiaca dentro de la sesión;
+  HealthKit iOS 16+: estadísticas del entrenamiento). Para exportar
+  frecuencia cardiaca, escribe un `HeartRateSeries`.
+- Las brazadas y la longitud de piscina solo existen en HealthKit.
+- HealthKit tiene un solo tipo de fuerza: `Weightlifting` se lee como
+  `StrengthTraining`.
+
+## Conectar el backend
+
+En móvil, el `IstmoPluginRegistry` generado registra el backend.
+
+:::note[Paquete Android]
+El plugin declara `android_package = "dev.istmo.plugins.health"`, así
+que `istmo-build` genera `HealthBackend`, `RecordData`, … en ese
+paquete, junto a las fuentes Kotlin del plugin.
+:::
+
+**Android**: la app necesita `compileSdk 36` y AGP 8.9.1 o posterior
+(Health Connect 1.1.0), minSdk 26 (el plugin lo sube). El backend recibe
+la `ComponentActivity` para el diálogo de permisos. El manifiesto del
+plugin añade la entrada `<queries>` de la app Health Connect y
+`IstmoHealthPrivacyPolicyActivity`, que Health Connect abre desde su
+pantalla de permisos (Android 13: `ACTION_SHOW_PERMISSIONS_RATIONALE`;
+Android 14+: el alias `VIEW_PERMISSION_USAGE`). Abre tu política de
+privacidad; define su URL en los recursos de la app:
+
+```xml
+<!-- android/app/src/main/res/values/strings.xml -->
+<string name="istmo_health_privacy_policy_url" translatable="false">https://example.com/privacy</string>
+```
+
+Google Play exige que coincida con la política de la Play Console.
+
+**iOS**: el plugin añade el entitlement `com.apple.developer.healthkit`
+y los textos `NSHealthShareUsageDescription` /
+`NSHealthUpdateUsageDescription`; tradúcelos con `[app.info_plist]`. No
+añade `UIRequiredDeviceCapabilities` `healthkit` (ocultaría la app en
+dispositivos sin HealthKit).
+
+**Escritorio y web**: registra `UnavailableHealth`. Sin un host
+registrado, una llamada espera a un lado nativo que no existe.
+
+```rust
+use istmo_health::{HealthHost, UnavailableHealth};
+
+runtime.register_host(HealthHost::new(UnavailableHealth));
+```
+
+## Tipos del protocolo
+
+<PluginTypes />

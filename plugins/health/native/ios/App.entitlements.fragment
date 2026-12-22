@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- HealthKit capability. No `com.apple.developer.healthkit.access`
+         values: the plugin reads no clinical (health records) data. -->
+    <key>com.apple.developer.healthkit</key>
+    <true/>
+</dict>
+</plist>

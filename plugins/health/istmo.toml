@@ -1,0 +1,44 @@
+[plugin]
+id = "istmo.health"
+client_type = "::istmo_health::HealthClient"
+android_package = "dev.istmo.plugins.health"
+# Health data and its permission dialogs belong to the foreground app.
+default_deployment = "local"
+# Desktop and web apps register `UnavailableHealth` themselves.
+targets = ["android", "ios"]
+# The Health Connect permission dialog goes through the host activity's
+# `ActivityResultRegistry` (`ComponentActivity`).
+android_backend = "dev.istmo.plugins.health.HealthBackendImpl"
+android_backend_arg = "activity"
+# No permissions here: each record group's cargo feature declares its own
+# Health Connect permissions (`native/features/<feature>/android/`), and
+# `native/android/AndroidManifest.xml` the privacy policy activity and the
+# provider package query.
+
+# Both strings are required by App Review whenever HealthKit is read or
+# written. Apps localise them through `[app.info_plist]`.
+[plugin.info_plist]
+NSHealthShareUsageDescription = "Read your workouts and health measurements to track your training."
+NSHealthUpdateUsageDescription = "Save your workouts and measurements to the Health app."
+
+# Jetpack Health Connect. 1.1.0 needs compileSdk 36 and AGP 8.9.1 or later
+# in the app.
+[[gradle]]
+group = "androidx.health.connect"
+artifact = "connect-client"
+version = "1.1.0"
+
+# `ComponentActivity.activityResultRegistry` for the permission dialog.
+[[gradle]]
+group = "androidx.activity"
+artifact = "activity"
+version = "1.8.1"
+
+[min_versions]
+# connect-client 1.1.0 declares minSdk 26 (Health Connect itself runs on
+# Android 9+; below that `availability()` reports `Unsupported`).
+android = 26
+# The istmo iOS runtime's floor. The HealthKit APIs used are iOS 12 or
+# older; `HKQuantityType(_:)`, workout statistics and the iOS 16 sleep
+# stages are behind `#available`.
+ios = "14.0"
