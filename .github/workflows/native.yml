@@ -82,6 +82,7 @@ jobs:
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh haptics
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh health
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh back
+          SKIP_KOTLIN=1 scripts/check-plugin-native.sh apple-sign-in
 
   kotlin-goldens:
     runs-on: ubuntu-latest

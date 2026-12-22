@@ -1,0 +1,17 @@
+[plugin]
+id = "istmo.apple_sign_in"
+client_type = "::istmo_apple_sign_in::AppleSignInClient"
+android_package = "dev.istmo.plugins.applesignin"
+# The sign-in sheet belongs to the foreground app.
+default_deployment = "local"
+# iOS has the Swift backend under `native/ios`; macOS is hosted in Rust
+# (`DesktopAppleSignIn`). Android has no native Sign in with Apple: no
+# Kotlin is generated, and Android, Linux, Windows and web apps register
+# `UnavailableAppleSignIn` (or use istmo-web-auth with Apple's web flow).
+targets = ["ios", "desktop", "web"]
+
+[min_versions]
+# `ASAuthorizationAppleIDProvider` is iOS 13; the Swift runtime package
+# floor is iOS 14. `ASAuthorizationError.Code.notInteractive` (iOS 15) is
+# matched by raw value.
+ios = "14.0"

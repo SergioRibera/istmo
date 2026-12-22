@@ -1,0 +1,169 @@
+---
+title: Sign in with Apple
+description: Native Sign in with Apple on iOS and macOS through AuthenticationServices, with credential state checks and revocation events.
+sidebar:
+  order: 20
+---
+
+import PluginTypes from '../../../generated/plugins/apple-sign-in-types.mdx';
+
+`istmo-apple-sign-in` shows the system Sign in with Apple sheet and
+returns what your server needs to open a session: the **identity token**
+(a JWT signed by Apple), a single-use **authorization code** and the
+stable **user id**. On a user's first sign-in it also returns the name
+and email they chose to share.
+
+| Platform | Backend | Notes |
+|---|---|---|
+| iOS | `AppleSignInBackendImpl` (Swift), `ASAuthorizationAppleIDProvider` + `ASAuthorizationController` | needs the Sign in with Apple capability |
+| macOS | `DesktopAppleSignIn` (Rust over AuthenticationServices) | needs a signed `.app` bundle with the capability |
+| Android, Linux, Windows, web | `UnavailableAppleSignIn` | no native API: use [`istmo-web-auth`](/istmo/plugins/web-auth/) with Apple's web flow |
+
+## Use
+
+```toml
+[dependencies]
+istmo-apple-sign-in = "0.1.1-alpha.14"
+```
+
+```rust
+use istmo_apple_sign_in::{
+    AppleIdRequest, AppleIdScope, AppleSignInAvailability, AppleSignInClient, AppleSignInError,
+    CredentialState,
+};
+
+let apple = AppleSignInClient::from_runtime(&runtime)?;
+if apple.availability().await? != AppleSignInAvailability::Available {
+    // Hide the button, or offer the web flow.
+}
+
+// `server_nonce` is the single-use random value your server issued.
+let request = AppleIdRequest::default()
+    .with_scope(AppleIdScope::FullName)
+    .with_scope(AppleIdScope::Email)
+    .with_nonce(&server_nonce);
+let credential = apple.sign_in_checked(request).await?;
+// Send credential.identity_token and credential.authorization_code to
+// your server; keep credential.user to check its state later.
+
+// At launch, for a stored user id:
+match apple.state_of(&stored_user).await? {
+    CredentialState::Authorized => {}
+    CredentialState::Revoked | CredentialState::NotFound => { /* sign out */ }
+    CredentialState::Transferred => { /* migrate the user id */ }
+}
+```
+
+`sign_in_checked` validates the request before sending it and decodes
+the error into `AppleSignInError`. `Cancelled` means the user closed the
+sheet; `AlreadyInProgress` that another sign-in of the app is still
+showing.
+
+### The nonce
+
+Apple puts the request's `nonce` in the identity token's `nonce` claim.
+The convention (Apple's samples, Firebase and most servers) is that the
+request carries the **SHA-256 of the raw nonce in lowercase hex**, and
+the server, which stored the raw nonce, hashes it the same way and
+compares it with the claim. `AppleIdRequest::with_nonce(raw)` does the
+hashing, so the app always passes the raw nonce it got from the server.
+The wire field is called `hashed_nonce`; `validate()` (run by
+`sign_in_checked` and by both backends) refuses anything that is not 64
+lowercase hex digits, which catches a raw nonce put there by hand.
+
+### Name and email come once
+
+Apple shares the name and email on the **first** authorization of a user
+for the app only. Later sign-ins return the same `user`, token and code,
+with `email` and `full_name` set to `None`. Store them (on the server)
+the first time. The email may be a private relay address
+(`…@privaterelay.appleid.com`). `authorized_scopes` lists what the user
+actually agreed to share.
+
+### Verify on the server
+
+Never trust the token on the device alone. The server verifies the
+identity token's signature against Apple's public keys and its `iss`
+(`https://appleid.apple.com`), `aud` (your bundle id), `exp` and `nonce`
+claims, then exchanges the authorization code at Apple's token endpoint
+for a refresh token. Keep that refresh token: Apple requires apps that
+offer account deletion to revoke the user's tokens when the account is
+deleted.
+
+### Revocation
+
+The user can stop using Sign in with Apple for your app from their Apple
+account settings. Check `credential_state` at launch, and listen while
+the app runs:
+
+```rust
+use istmo_core::StreamItem;
+
+let revocations = apple.revocations()?;
+while let Ok(StreamItem::Event(_)) = revocations.recv_async().await {
+    // Sign out, then call `state_of` for the stored user.
+}
+```
+
+The stream ends at once where Sign in with Apple is unavailable.
+
+### Debug output
+
+`Debug` of `AppleIdRequest`, `AppleIdCredential` and `PersonName` hides
+the token, the code, the nonce, the state, the user id, the email and the
+name, so logging them leaks nothing.
+
+## Wire the backend
+
+**iOS**: nothing to wire: the generated `IstmoPluginRegistry` registers
+`AppleSignInBackendImpl()`. The plugin's `App.entitlements.fragment`
+adds `com.apple.developer.applesignin` = `["Default"]` to the app's
+entitlements; enable the Sign in with Apple capability for the App ID in
+the Apple Developer account so the provisioning profile carries it.
+
+**macOS**: register `DesktopAppleSignIn`. It works only in a signed
+`.app` bundle whose provisioning profile has the capability and whose
+entitlements include `com.apple.developer.applesignin`; otherwise
+`availability()` answers `NotBundled` and calls fail with
+`Unavailable`. The sheet is attached to the key window (else the main
+window). Dropping a pending `sign_in` does not close the sheet.
+
+```rust
+use istmo_apple_sign_in::{AppleSignInHost, DesktopAppleSignIn};
+
+runtime.register_host(AppleSignInHost::new(DesktopAppleSignIn));
+```
+
+**Android, Linux, Windows, web**: register `UnavailableAppleSignIn` (or
+nothing, if the app never calls the plugin there). Apple has no native
+API on those platforms; sign in through `istmo-web-auth` with
+`https://appleid.apple.com/auth/authorize` and a Services ID.
+
+```rust
+use istmo_apple_sign_in::{AppleSignInHost, UnavailableAppleSignIn};
+
+runtime.register_host(AppleSignInHost::new(UnavailableAppleSignIn));
+```
+
+Without a registered host a call waits for a native side that does not
+exist. The plugin does not target Android, so the app gets no Kotlin for
+it.
+
+## Errors
+
+| Variant | When |
+|---|---|
+| `Cancelled` | the user closed the sheet (`ASAuthorizationError.canceled`) |
+| `Failed(msg)` | `ASAuthorizationError.failed` |
+| `InvalidResponse(msg)` | `invalidResponse`, or a credential without identity token or code |
+| `NotHandled` | `notHandled` |
+| `NotInteractive` | `notInteractive` (iOS 15+, macOS 12+) |
+| `Unknown(msg)` | `unknown`; a missing entitlement usually ends here |
+| `InvalidRequest(msg)` | the request failed `validate()` |
+| `AlreadyInProgress` | another sign-in is showing |
+| `Unavailable(msg)` | no native Sign in with Apple here |
+| `Backend(msg)` | any other failure |
+
+## Wire types
+
+<PluginTypes />

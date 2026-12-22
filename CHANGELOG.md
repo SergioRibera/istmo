@@ -69,6 +69,25 @@
   without depending on a UI toolkit. `publishesSoftKeyboard = false`
   keeps `GameActivity`'s native text input events.
 
+- `istmo-apple-sign-in` (`istmo.apple_sign_in`): native Sign in with
+  Apple. `sign_in(AppleIdRequest)` returns `AppleIdCredential` (user id,
+  identity token, authorization code, authorized scopes, and the email
+  and name Apple sends on the first sign-in only, real user status,
+  state); `AppleIdRequest::with_nonce` takes the server's raw nonce and
+  sends its SHA-256 (lowercase hex), the value the token's `nonce` claim
+  echoes; `sign_in_checked` refuses a raw nonce put in `hashed_nonce`.
+  `credential_state(user)` (`Authorized`, `Revoked`, `NotFound`,
+  `Transferred`), a `revocations()` stream over
+  `credentialRevokedNotification`, `availability()`. iOS Swift backend
+  over `ASAuthorizationAppleIDProvider` / `ASAuthorizationController`
+  (entitlement fragment `com.apple.developer.applesignin` = `Default`);
+  macOS `DesktopAppleSignIn` drives AuthenticationServices from Rust
+  (needs a signed `.app` bundle, else `NotBundled`); Android, Linux,
+  Windows and the web register `UnavailableAppleSignIn` (no native API:
+  use `istmo-web-auth`). Tokens, code, nonce, state, user id, email and
+  name are redacted from `Debug`. New Swift stubs:
+  `AuthenticationServicesStub.swift`, `UIKitStub+Window.swift`,
+  `FoundationStub+Names.swift`.
 - `istmo-build`: `[[app.associated_domain]]` + `[app.site_association]`
   for verified `https` links into the app. Android gets an
   `android:autoVerify="true"` intent filter per domain (`http` + `https`,

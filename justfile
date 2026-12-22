@@ -244,6 +244,7 @@ check-generated-native:
     scripts/check-plugin-native.sh health dev.istmo.plugins.health health
     scripts/check-plugin-native.sh back dev.istmo.plugins.back back
     scripts/check-plugin-native.sh opener dev.istmo.plugins.opener opener
+    SKIP_KOTLIN=1 scripts/check-plugin-native.sh apple-sign-in
     plugins/notifications/tests/native/android/check.sh
 
 # ---- Cross clippy (desktop targets from Linux) ---------------------
@@ -298,6 +299,7 @@ docs-types:
         haptics=plugins/haptics/src/lib.rs \
         health=plugins/health/src/lib.rs \
         back=plugins/back/src/lib.rs \
+        apple-sign-in=plugins/apple-sign-in/src/lib.rs \
         launcher-actions=plugins/launcher-actions/src/lib.rs \
         pen=plugins/istmo-pen/src/lib.rs \
         webview=plugins/webview/src/lib.rs \

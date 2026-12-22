@@ -83,7 +83,7 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
     # be split over `<Framework>Stub.swift` and `<Framework>Stub+<part>.swift`.
     for framework in CoreGraphics IOSurface CoreVideo CoreMedia QuartzCore AVFoundation \
         ReplayKit ScreenCaptureKit UIKit UserNotifications Intents Security Network NetworkExtension \
-        CoreHaptics HealthKit; do
+        CoreHaptics HealthKit AuthenticationServices; do
         module "$framework" "$ci/${framework}Stub.swift" $(find "$ci" -name "${framework}Stub+*.swift" | sort)
     done
     # With CoreVideo, IOSurface and CoreMedia present, the runtime's Apple
