@@ -150,6 +150,27 @@
   stream at once; the guide lists the desktop inputs that mean back.
   Shared Kotlin stubs gained `android.window` back callbacks and
   `Activity.onBackInvokedDispatcher` / `onBackPressed`.
+- `istmo-secure-storage` (`istmo.secure_storage`): small secrets at rest
+  without user prompts. `get` / `set` / `delete` / `clear` under a
+  validated `Namespace` and `SecretKey` (1–64 of `[A-Za-z0-9._-]`, not
+  starting with `.`, same rule in Kotlin and Swift), values up to 16 KiB
+  (`SecretValue`, `#[redact]`ed `Debug`), `availability()`
+  (`Available` / `Locked` / `Unavailable`), errors `Unavailable`,
+  `Locked`, `InvalidNamespace`, `InvalidKey`, `ValueTooLarge`,
+  `Corrupted`, `Backend`; client sugar `load` / `store` / `remove`.
+  Android: one AES-256-GCM key in the Android Keystore (API 23), one file
+  per value under `getNoBackupFilesDir()` written through `AtomicFile`,
+  namespace and key as associated data. iOS: generic-password keychain
+  items, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. macOS
+  (`DesktopSecureStorage`): the same items in the data-protection
+  keychain only (needs a keychain access group in the signed
+  entitlements, else `Unavailable`). Windows: DPAPI
+  (`CryptProtectData`, UI forbidden, namespace and key as entropy) into
+  files under istmo's local data directory. Linux: the Secret Service's
+  default collection over zbus; a locked collection or item is `Locked`
+  and prompts are dismissed, never shown. Web: `UnavailableSecureStorage`.
+  Swift stub `SecurityStub+SecureStorage.swift` (`SecItemUpdate`,
+  `kSecReturnData`, two status codes).
 - `istmo-haptics` (`istmo.haptics`): `play(Feedback)` with
   `Feedback::{Impact(ImpactStyle), Selection, Notification(NotificationType)}`,
   `prepare`, `capabilities` (`available`, `enabled`), client sugar

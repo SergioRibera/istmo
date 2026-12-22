@@ -57,7 +57,7 @@ in automatically by target cfg. First-party plugins ship as separate
 crates (`istmo-apple-sign-in`, `istmo-back`, `istmo-barcode-scanner`, `istmo-biometric`, `istmo-camera`, `istmo-clipboard`,
 `istmo-data-store`, `istmo-file-picker`, `istmo-google-sign-in`, `istmo-haptics`,
 `istmo-health`, `istmo-launcher-actions`, `istmo-live-activity`, `istmo-opener`, `istmo-pen`,
-`istmo-share`, `istmo-vpn`, `istmo-web-auth`, `istmo-webview`) at the same version. New projects start from
+`istmo-secure-storage`, `istmo-share`, `istmo-vpn`, `istmo-web-auth`, `istmo-webview`) at the same version. New projects start from
 [`istmo-template`](https://github.com/SergioRibera/istmo-template)
 (`cargo generate --git https://github.com/SergioRibera/istmo-template`).
 

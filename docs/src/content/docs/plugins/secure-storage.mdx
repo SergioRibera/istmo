@@ -1,0 +1,148 @@
+---
+title: Secure storage
+description: Keep small secrets (tokens, keys, passwords) in the platform's secret store without prompting the user, on Android, iOS, macOS, Windows and Linux.
+sidebar:
+  order: 21
+---
+
+import PluginTypes from '../../../generated/plugins/secure-storage-types.mdx';
+
+`istmo-secure-storage` keeps small secrets an app stores and reads back
+on its own: refresh tokens, API keys, a database passphrase. Values live
+in the platform's secret store, readable by this app only, left out of
+backups and never moved to another device. No call shows UI.
+
+| Platform | Backend | Store | Minimum |
+| -------- | ------- | ----- | ------- |
+| Android | `SecureStorageBackendImpl` | AES-256-GCM key in the Android Keystore, one encrypted file per value under `getNoBackupFilesDir()` | API 23 |
+| iOS | `SecureStorageBackendImpl` | keychain generic passwords, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` | 14.0 |
+| macOS | `DesktopSecureStorage` | the same items in the data-protection keychain | signed app with a keychain access group |
+| Windows | `DesktopSecureStorage` | DPAPI for the signed-in user, files under istmo's local data directory | — |
+| Linux | `DesktopSecureStorage` | Secret Service default collection | a running Secret Service |
+| Web | `UnavailableSecureStorage` | none | — |
+
+## Install
+
+```toml
+[dependencies]
+istmo-secure-storage = "0.1.1-alpha.14"
+```
+
+## Store and read
+
+```rust
+use istmo_secure_storage::{
+    Namespace, SecretKey, SecureStorageClient, SecureStorageError, StorageAvailability,
+};
+
+let storage = SecureStorageClient::from_runtime(&runtime)?;
+let account = Namespace::new("account-1")?;
+let refresh = SecretKey::new("refresh_token")?;
+
+storage.store(&account, &refresh, token.as_bytes()).await?;
+
+match storage.load(&account, &refresh).await {
+    Ok(Some(bytes)) => { /* signed in */ }
+    Ok(None) => { /* never stored, or deleted */ }
+    Err(SecureStorageError::Locked) => { /* retry once the user unlocks */ }
+    Err(err) => return Err(err.into()),
+}
+
+storage.remove(&account, &refresh).await?;
+// Sign-out: every value of the namespace.
+storage.clear(account).await.map_err(SecureStorageError::from)?;
+
+if storage.availability().await? != StorageAvailability::Available {
+    // fall back to asking the user to sign in each time
+}
+```
+
+A **namespace** groups the values `clear` removes together (one
+account, one server); a **key** names one value in it. Both are 1 to 64
+ASCII letters, digits, `.`, `_` and `-`, not starting with `.`
+(`is_valid_name`, the same check on every backend). Values are bytes, at
+most 16 KiB (`MAX_VALUE_BYTES`); `set` replaces what was there, `delete`
+of a missing value succeeds.
+
+`SecretValue`'s `Debug` prints `<redacted>`, and no backend logs values
+or puts them in error messages.
+
+| Error | When |
+| ----- | ---- |
+| `Unavailable(reason)` | no store this app can use: no Secret Service on Linux, a macOS build without a keychain access group, the web |
+| `Locked` | the store needs the user first: an iPhone not unlocked since it restarted, a locked Linux keyring. Retry later |
+| `InvalidNamespace` / `InvalidKey` | a name breaks the rule above |
+| `ValueTooLarge` | more than 16 KiB |
+| `Corrupted` | a stored value cannot be decrypted any more (Android: the Keystore key was lost); delete it and store it again |
+| `Backend(message)` | any other platform failure |
+
+Values that should need the user's face, fingerprint or passcode on
+every read do not belong here: use the vault of
+[`istmo-biometric`](/istmo/plugins/biometric/).
+
+## What each platform does
+
+| Platform | Protection | Readable | Lost when |
+| -------- | ---------- | -------- | --------- |
+| Android | one Keystore key per app (hardware-backed where the device has it), no user authentication; each file is `[version][IV length][IV][ciphertext + tag]` with the namespace and key as associated data | whenever the app runs | the app is uninstalled or its data cleared; the no-backup directory is left out of Auto Backup and device transfer |
+| iOS | keychain, `AfterFirstUnlockThisDeviceOnly`, the app's default access group | after the first unlock since boot, also in the background | the device is erased; not in iCloud Keychain, not restored onto another device |
+| macOS | data-protection keychain, same accessibility | after the first login unlock | the user's keychain is reset |
+| Windows | `CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`, namespace and key as entropy | by the same user on the same computer | the Windows profile goes away; the local (non-roaming) data directory is not synchronised |
+| Linux | the keyring's own encryption; items tagged `xdg:schema = dev.istmo.secure_storage`, `app`, `namespace`, `key` | while the default collection is unlocked (usually from login) | the user deletes them (Seahorse, KWallet Manager) |
+
+Further notes:
+
+- **macOS** needs the data-protection keychain, which macOS only grants
+  to a signed app whose entitlements name a keychain access group,
+  authorised by a provisioning profile (Apple TN3137). Unsigned builds
+  (`cargo run`) get `Unavailable`. The legacy file-based keychain is not
+  used: its access lists ask the user, and Apple is phasing it out.
+- **Linux** never shows the keyring's unlock prompt: a prompt the
+  service asks for is dismissed and the call answers `Locked`. With no
+  default collection, or no Secret Service on the session bus,
+  `availability` and every call answer `Unavailable`. Items carry the
+  app's istmo id in `app` (the last component of
+  `istmo::path::data_dir()`); `DesktopSecureStorage::with_app_id`
+  overrides it.
+- **Windows** writes a temporary file next to the value and renames it
+  into place. File names are the hex of the names, so case and reserved
+  device names never collide on NTFS. Other programs running as the same
+  user can call DPAPI too: DPAPI protects against other users and
+  offline disk access, not against the user's own processes.
+- **Android** creates the Keystore key on the first `set`. If the key
+  goes away while files remain (rare: a damaged Keystore), `get`
+  answers `Corrupted` for those values.
+
+## Wire the backend
+
+On mobile the generated `IstmoPluginRegistry` registers the backend.
+
+:::note[Android package]
+The plugin declares `android_package = "dev.istmo.plugins.securestorage"`,
+so `istmo-build` generates `SecureStorageBackend`, `Namespace`,
+`SecureStorageCodecsImpl`, … into that package, next to the plugin's
+Kotlin sources, whatever `[app] android_package` your app uses.
+:::
+
+**Android** — nothing to wire. `SecureStorageBackendImpl` takes a
+`Context` (`android_backend_arg = "context"`) and keeps the application
+context; work runs on `Dispatchers.IO`.
+
+**iOS** — nothing to wire: `IstmoApp.run()` (or
+`IstmoPluginRegistry.registerAll()`) registers
+`SecureStorageBackendImpl()`. Items go to the app's default keychain
+access group; app extensions see them only through a shared group the
+app sets up itself.
+
+**Desktop and web** — register the host yourself:
+
+```rust
+use istmo_secure_storage::{DesktopSecureStorage, SecureStorageHost};
+
+runtime.register_host(SecureStorageHost::new(DesktopSecureStorage::default()));
+// On the web: SecureStorageHost::new(UnavailableSecureStorage)
+```
+
+## Wire types
+
+<PluginTypes />

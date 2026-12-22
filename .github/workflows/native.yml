@@ -80,6 +80,7 @@ jobs:
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh vpn
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh clipboard
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh haptics
+          SKIP_KOTLIN=1 scripts/check-plugin-native.sh secure-storage
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh health
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh back
           SKIP_KOTLIN=1 scripts/check-plugin-native.sh apple-sign-in
@@ -115,6 +116,7 @@ jobs:
             dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
           scripts/check-plugin-native.sh clipboard dev.istmo.plugins.clipboard clipboard
           scripts/check-plugin-native.sh haptics dev.istmo.plugins.haptics haptics
+          scripts/check-plugin-native.sh secure-storage dev.istmo.plugins.securestorage secure_storage
           scripts/check-plugin-native.sh health dev.istmo.plugins.health health
           scripts/check-plugin-native.sh back dev.istmo.plugins.back back
       - name: Notifications Android backend (vectors, coalescer, android.jar compile)

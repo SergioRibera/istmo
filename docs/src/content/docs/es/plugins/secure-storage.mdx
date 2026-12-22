@@ -1,0 +1,153 @@
+---
+title: Almacenamiento seguro
+description: Guarda secretos pequeños (tokens, claves, contraseñas) en el almacén de secretos de la plataforma sin pedirle nada al usuario, en Android, iOS, macOS, Windows y Linux.
+sidebar:
+  order: 21
+---
+
+import PluginTypes from '../../../../generated/plugins/secure-storage-types.mdx';
+
+`istmo-secure-storage` guarda secretos pequeños que la app escribe y lee
+por su cuenta: tokens de refresco, claves de API, la frase de una base de
+datos. Los valores viven en el almacén de secretos de la plataforma, solo
+los lee esta app, quedan fuera de las copias de seguridad y nunca pasan a
+otro dispositivo. Ninguna llamada muestra interfaz.
+
+| Plataforma | Backend | Almacén | Mínimo |
+| ---------- | ------- | ------- | ------ |
+| Android | `SecureStorageBackendImpl` | clave AES-256-GCM en el Android Keystore, un archivo cifrado por valor en `getNoBackupFilesDir()` | API 23 |
+| iOS | `SecureStorageBackendImpl` | contraseñas genéricas del llavero, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` | 14.0 |
+| macOS | `DesktopSecureStorage` | los mismos elementos en el llavero de protección de datos | app firmada con un grupo de acceso al llavero |
+| Windows | `DesktopSecureStorage` | DPAPI del usuario con sesión iniciada, archivos en el directorio local de datos de istmo | — |
+| Linux | `DesktopSecureStorage` | colección por defecto del Secret Service | un Secret Service en marcha |
+| Web | `UnavailableSecureStorage` | ninguno | — |
+
+## Instalación
+
+```toml
+[dependencies]
+istmo-secure-storage = "0.1.1-alpha.14"
+```
+
+## Guardar y leer
+
+```rust
+use istmo_secure_storage::{
+    Namespace, SecretKey, SecureStorageClient, SecureStorageError, StorageAvailability,
+};
+
+let storage = SecureStorageClient::from_runtime(&runtime)?;
+let account = Namespace::new("account-1")?;
+let refresh = SecretKey::new("refresh_token")?;
+
+storage.store(&account, &refresh, token.as_bytes()).await?;
+
+match storage.load(&account, &refresh).await {
+    Ok(Some(bytes)) => { /* sesión iniciada */ }
+    Ok(None) => { /* nunca se guardó, o se borró */ }
+    Err(SecureStorageError::Locked) => { /* reintenta cuando el usuario desbloquee */ }
+    Err(err) => return Err(err.into()),
+}
+
+storage.remove(&account, &refresh).await?;
+// Cerrar sesión: todos los valores del espacio de nombres.
+storage.clear(account).await.map_err(SecureStorageError::from)?;
+
+if storage.availability().await? != StorageAvailability::Available {
+    // pedir al usuario que inicie sesión cada vez
+}
+```
+
+Un **espacio de nombres** (`Namespace`) agrupa los valores que `clear`
+borra juntos (una cuenta, un servidor); una **clave** (`SecretKey`)
+nombra un valor dentro de él. Ambos tienen de 1 a 64 letras ASCII,
+dígitos, `.`, `_` y `-`, sin empezar por `.` (`is_valid_name`, la misma
+comprobación en todos los backends). Los valores son bytes, de 16 KiB
+como mucho (`MAX_VALUE_BYTES`); `set` reemplaza lo que hubiera y
+`delete` de un valor que no existe tiene éxito.
+
+El `Debug` de `SecretValue` imprime `<redacted>`, y ningún backend
+registra valores ni los pone en mensajes de error.
+
+| Error | Cuándo |
+| ----- | ------ |
+| `Unavailable(motivo)` | no hay almacén que esta app pueda usar: sin Secret Service en Linux, una compilación de macOS sin grupo de acceso al llavero, la web |
+| `Locked` | el almacén necesita antes al usuario: un iPhone sin desbloquear desde que se reinició, un llavero de Linux bloqueado. Reintenta más tarde |
+| `InvalidNamespace` / `InvalidKey` | un nombre no cumple la regla de arriba |
+| `ValueTooLarge` | más de 16 KiB |
+| `Corrupted` | un valor guardado ya no se puede descifrar (Android: se perdió la clave del Keystore); bórralo y guárdalo de nuevo |
+| `Backend(mensaje)` | cualquier otro fallo de la plataforma |
+
+Los valores que deban pedir la cara, la huella o el código del usuario
+en cada lectura no van aquí: usa la bóveda de
+[`istmo-biometric`](/istmo/es/plugins/biometric/).
+
+## Qué hace cada plataforma
+
+| Plataforma | Protección | Se puede leer | Se pierde cuando |
+| ---------- | ---------- | ------------- | ---------------- |
+| Android | una clave del Keystore por app (respaldada por hardware si el dispositivo lo tiene), sin autenticación del usuario; cada archivo es `[versión][longitud del IV][IV][texto cifrado + etiqueta]` con el espacio de nombres y la clave como datos asociados | siempre que la app se ejecuta | se desinstala la app o se borran sus datos; el directorio sin copia de seguridad queda fuera de Auto Backup y de la transferencia entre dispositivos |
+| iOS | llavero, `AfterFirstUnlockThisDeviceOnly`, el grupo de acceso por defecto de la app | tras el primer desbloqueo desde el arranque, también en segundo plano | se borra el dispositivo; no va al Llavero de iCloud ni se restaura en otro dispositivo |
+| macOS | llavero de protección de datos, la misma accesibilidad | tras el primer desbloqueo de la sesión | se restablece el llavero del usuario |
+| Windows | `CryptProtectData` con `CRYPTPROTECT_UI_FORBIDDEN`, espacio de nombres y clave como entropía | por el mismo usuario en el mismo equipo | desaparece el perfil de Windows; el directorio local (no itinerante) no se sincroniza |
+| Linux | el cifrado propio del llavero; elementos etiquetados `xdg:schema = dev.istmo.secure_storage`, `app`, `namespace`, `key` | mientras la colección por defecto esté desbloqueada (normalmente desde el inicio de sesión) | el usuario los borra (Seahorse, KWallet Manager) |
+
+Más notas:
+
+- **macOS** necesita el llavero de protección de datos, que macOS solo
+  concede a una app firmada cuyos entitlements nombran un grupo de
+  acceso al llavero, autorizado por un perfil de aprovisionamiento
+  (Apple TN3137). Las compilaciones sin firmar (`cargo run`) reciben
+  `Unavailable`. No se usa el llavero antiguo basado en archivos: sus
+  listas de acceso preguntan al usuario y Apple lo está retirando.
+- **Linux** nunca muestra el aviso de desbloqueo del llavero: el aviso
+  que pida el servicio se descarta y la llamada responde `Locked`. Sin
+  colección por defecto, o sin Secret Service en el bus de sesión,
+  `availability` y todas las llamadas responden `Unavailable`. Los
+  elementos llevan en `app` el id de istmo de la app (el último
+  componente de `istmo::path::data_dir()`);
+  `DesktopSecureStorage::with_app_id` lo cambia.
+- **Windows** escribe un archivo temporal junto al valor y lo renombra a
+  su sitio. Los nombres de archivo son el hexadecimal de los nombres, así
+  que las mayúsculas y los nombres de dispositivo reservados nunca
+  chocan en NTFS. Otros programas que corran como el mismo usuario
+  también pueden llamar a DPAPI: DPAPI protege frente a otros usuarios y
+  al acceso al disco sin conexión, no frente a los procesos del propio
+  usuario.
+- **Android** crea la clave del Keystore en el primer `set`. Si la clave
+  desaparece y quedan archivos (raro: un Keystore dañado), `get`
+  responde `Corrupted` para esos valores.
+
+## Conectar el backend
+
+En móvil el `IstmoPluginRegistry` generado registra el backend.
+
+:::note[Paquete Android]
+El plugin declara `android_package = "dev.istmo.plugins.securestorage"`,
+así que `istmo-build` genera `SecureStorageBackend`, `Namespace`,
+`SecureStorageCodecsImpl`, … en ese paquete, junto a las fuentes Kotlin
+del plugin, sea cual sea el `[app] android_package` de tu app.
+:::
+
+**Android** — nada que conectar. `SecureStorageBackendImpl` recibe un
+`Context` (`android_backend_arg = "context"`) y guarda el contexto de la
+aplicación; el trabajo corre en `Dispatchers.IO`.
+
+**iOS** — nada que conectar: `IstmoApp.run()` (o
+`IstmoPluginRegistry.registerAll()`) registra
+`SecureStorageBackendImpl()`. Los elementos van al grupo de acceso por
+defecto de la app; las extensiones de app solo los ven a través de un
+grupo compartido que la app configure.
+
+**Escritorio y web** — registra el host tú mismo:
+
+```rust
+use istmo_secure_storage::{DesktopSecureStorage, SecureStorageHost};
+
+runtime.register_host(SecureStorageHost::new(DesktopSecureStorage::default()));
+// En la web: SecureStorageHost::new(UnavailableSecureStorage)
+```
+
+## Tipos de wire
+
+<PluginTypes />

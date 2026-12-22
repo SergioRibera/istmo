@@ -1,0 +1,16 @@
+[plugin]
+id = "istmo.secure_storage"
+client_type = "::istmo_secure_storage::SecureStorageClient"
+android_package = "dev.istmo.plugins.securestorage"
+default_deployment = "local"
+# The backend keeps the application context for `getNoBackupFilesDir`.
+android_backend = "dev.istmo.plugins.securestorage.SecureStorageBackendImpl"
+android_backend_arg = "context"
+
+[min_versions]
+# `KeyGenParameterSpec` and AES keys in the Android Keystore are API 23.
+android = 23
+# Keychain generic passwords with
+# `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` are iOS 4; the Swift
+# runtime package floor is iOS 14.
+ios = "14.0"

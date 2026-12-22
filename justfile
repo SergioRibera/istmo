@@ -241,6 +241,7 @@ check-generated-native:
     scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
     scripts/check-plugin-native.sh clipboard dev.istmo.plugins.clipboard clipboard
     scripts/check-plugin-native.sh haptics dev.istmo.plugins.haptics haptics
+    scripts/check-plugin-native.sh secure-storage dev.istmo.plugins.securestorage secure_storage
     scripts/check-plugin-native.sh health dev.istmo.plugins.health health
     scripts/check-plugin-native.sh back dev.istmo.plugins.back back
     scripts/check-plugin-native.sh opener dev.istmo.plugins.opener opener
@@ -297,6 +298,7 @@ docs-types:
         opener=plugins/opener/src/lib.rs \
         clipboard=plugins/clipboard/src/lib.rs \
         haptics=plugins/haptics/src/lib.rs \
+        secure-storage=plugins/secure-storage/src/lib.rs \
         health=plugins/health/src/lib.rs \
         back=plugins/back/src/lib.rs \
         apple-sign-in=plugins/apple-sign-in/src/lib.rs \
