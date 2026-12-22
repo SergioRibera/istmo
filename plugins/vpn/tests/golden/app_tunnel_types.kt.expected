@@ -276,3 +276,11 @@ data class DeviceSecurity(
     val osVersion: String?,
     val securityPatch: String?
 )
+
+data class ProcessExit(
+    val timestampMs: ULong,
+    val process: String,
+    val reason: String,
+    val description: String?,
+    val status: Int
+)

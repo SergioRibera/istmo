@@ -59,6 +59,8 @@ class TunnelBackendImpl(context: Context) : TunnelBackend {
 
     override suspend fun device_security(): DeviceSecurity = IstmoDeviceSecurity.read(context)
 
+    override suspend fun process_exits(): List<ProcessExit> = IstmoProcessExits.read(context)
+
     private fun service(): IstmoVpnService =
         IstmoVpnService.current ?: throw BackendException(TunnelError.NotRunning)
 }

@@ -215,6 +215,7 @@ same at run time, for the OS version the app runs on.
 | `stop(error)` | stops the service | `cancelTunnelWithError` |
 | `send_to_app` → `VpnClient::tunnel_messages` | the service's binder link (64 queued, the oldest dropped) | long-poll provider message |
 | `device_security` (`DeviceSecurity`: screen lock, storage encryption, OS version, patch level) | 6+ `KeyguardManager.isDeviceSecure`, `DevicePolicyManager.storageEncryptionStatus`, `Build.VERSION.RELEASE` / `SECURITY_PATCH` | `LAContext.canEvaluatePolicy(.deviceOwnerAuthentication)` (storage encrypted exactly when a passcode is set), `operatingSystemVersion`, no patch level |
+| `process_exits` (`ProcessExit`: how the app's earlier processes ended, at most 16) | 11+ `ActivityManager.getHistoricalProcessExitReasons`; empty before | empty (iOS records none for apps) |
 | `TunnelHandler::lifecycle` (sleep / wake) | never sent | `sleep` / `wake` |
 | `TunnelHandler::app_message` ← `VpnClient::send_message` | the service's binder link (60 s for the answer, 16 MiB each way) | `handleAppMessage` |
 | stop reasons | `onRevoke`, requested, failed, system | `NEProviderStopReason` |

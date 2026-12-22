@@ -31,6 +31,8 @@ public protocol TunnelBackend: AnyObject {
     func set_notification(notification: Tunnel.ForegroundNotification?) async throws -> Void
     /// Throw `Tunnel.TunnelError` to surface a typed domain error.
     func device_security() async throws -> Tunnel.DeviceSecurity
+    /// Throw `Tunnel.TunnelError` to surface a typed domain error.
+    func process_exits() async throws -> [Tunnel.ProcessExit]
 }
 
 /// Reader / writer per `Named` type referenced by the `Tunnel` contract.
@@ -77,6 +79,8 @@ public protocol TunnelCodecs {
     func writeOnDemandAction(_ out: inout Data, _ value: Tunnel.OnDemandAction)
     func readOnDemandRule(_ c: inout Bincode.Cursor) throws -> Tunnel.OnDemandRule
     func writeOnDemandRule(_ out: inout Data, _ value: Tunnel.OnDemandRule)
+    func readProcessExit(_ c: inout Bincode.Cursor) throws -> Tunnel.ProcessExit
+    func writeProcessExit(_ out: inout Data, _ value: Tunnel.ProcessExit)
     func readProfileRouting(_ c: inout Bincode.Cursor) throws -> Tunnel.ProfileRouting
     func writeProfileRouting(_ out: inout Data, _ value: Tunnel.ProfileRouting)
     func readProxyConfig(_ c: inout Bincode.Cursor) throws -> Tunnel.ProxyConfig
@@ -252,6 +256,17 @@ public final class TunnelDispatcher: PluginHandler {
                 let result = try await backend.device_security()
                 var out = Data()
                 codecs.writeDeviceSecurity(&out, result)
+                return .unary(out)
+            } catch let err as Tunnel.TunnelError {
+                var errOut = Data()
+                codecs.writeTunnelError(&errOut, err)
+                throw PluginException(payload: errOut)
+            }
+        case "process_exits":
+            do {
+                let result = try await backend.process_exits()
+                var out = Data()
+                Bincode.writeVec(&out, result) { o1, v1 in codecs.writeProcessExit(&o1, v1) }
                 return .unary(out)
             } catch let err as Tunnel.TunnelError {
                 var errOut = Data()

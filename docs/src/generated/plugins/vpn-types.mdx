@@ -512,6 +512,20 @@ field is `None` when the platform does not say; nothing is guessed.
 | `os_version` | `osVersion` | `Option<String>` | The OS version as the platform shows it. |
 | `security_patch` | `securityPatch` | `Option<String>` | Android's security patch level, `YYYY-MM-DD`. |
 
+### `ProcessExit`
+
+How an earlier run of one of the app's processes ended, as the OS
+recorded it ([`Tunnel::process_exits`](crate::Tunnel::process_exits)):
+Android's `ApplicationExitInfo` (API 30+). iOS records none for apps.
+
+| Field | Wire | Type | Description |
+| ----- | ---- | ---- | ----------- |
+| `timestamp_ms` | `timestampMs` | `u64` | When the process ended, in milliseconds since the Unix epoch. |
+| `process` | `process` | `String` | The process (`com.example.app`, `com.example.app:tunnel`). |
+| `reason` | `reason` | `String` | Why, as a short English phrase: `crash`, `native crash`, `anr`, `low memory`, `signaled`, `exit self`, `user requested`, `user stopped`, `permission change`, `excessive resource usage`, `initialization failure`, `dependency died`, `freezer`, `package state change`, `package updated`, `other` or `unknown`. |
+| `description` | `description` | `Option<String>` | The OS's own description, when it gives one. |
+| `status` | `status` | `i32` | The exit status, or the signal for `signaled`. |
+
 ### `DnsSettingsTransport`
 
 How the system reaches the resolver.

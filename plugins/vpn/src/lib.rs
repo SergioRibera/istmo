@@ -172,6 +172,6 @@ pub use device::{Framing, OpenError, PacketPath, ProtectError, ProtectHandle, Tu
 #[cfg(feature = "tunnel")]
 pub use handler::{LifecycleEvent, StartTrigger};
 #[cfg(feature = "tunnel")]
-pub use security::DeviceSecurity;
+pub use security::{DeviceSecurity, ProcessExit};
 #[cfg(feature = "tunnel")]
 pub use tunnel::*;

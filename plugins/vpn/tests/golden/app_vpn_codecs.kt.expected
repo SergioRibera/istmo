@@ -829,4 +829,27 @@ class VpnCodecsImpl : VpnCodecs {
         Bincode.writeOption(out, value.osVersion) { s1, v1 -> Bincode.writeString(s1, v1) }
         Bincode.writeOption(out, value.securityPatch) { s1, v1 -> Bincode.writeString(s1, v1) }
     }
+
+    override fun readProcessExit(bytes: ByteArray, offset: Int): Bincode.Decoded<ProcessExit> {
+        var cursor = offset
+        val d_timestampMs = Bincode.readU64(bytes, cursor); cursor = d_timestampMs.consumed
+        val timestampMs = d_timestampMs.value
+        val d_process = Bincode.readString(bytes, cursor); cursor = d_process.consumed
+        val process = d_process.value
+        val d_reason = Bincode.readString(bytes, cursor); cursor = d_reason.consumed
+        val reason = d_reason.value
+        val d_description = Bincode.readOption(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_description.consumed
+        val description = d_description.value
+        val d_status = Bincode.readI32(bytes, cursor); cursor = d_status.consumed
+        val status = d_status.value
+        return Bincode.Decoded(ProcessExit(timestampMs = timestampMs, process = process, reason = reason, description = description, status = status), cursor)
+    }
+
+    override fun writeProcessExit(out: ByteArrayOutputStream, value: ProcessExit) {
+        Bincode.writeU64(out, value.timestampMs)
+        Bincode.writeString(out, value.process)
+        Bincode.writeString(out, value.reason)
+        Bincode.writeOption(out, value.description) { s1, v1 -> Bincode.writeString(s1, v1) }
+        Bincode.writeI32(out, value.status)
+    }
 }

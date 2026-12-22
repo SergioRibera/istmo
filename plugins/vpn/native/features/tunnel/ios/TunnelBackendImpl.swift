@@ -116,6 +116,11 @@ public final class TunnelBackendImpl: TunnelBackend {
         return Tunnel.DeviceSecurity(secureLock: lock, storageEncrypted: lock, osVersion: os, securityPatch: nil)
     }
 
+    /// iOS records no process exits for apps.
+    public func process_exits() async throws -> [Tunnel.ProcessExit] {
+        []
+    }
+
     private func provider() throws -> IstmoPacketTunnelProvider {
         guard let provider = IstmoPacketTunnelProvider.current else {
             throw Tunnel.TunnelError.notRunning

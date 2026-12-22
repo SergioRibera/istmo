@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use istmo_core::{IstmoError, Runtime};
 use istmo_vpn::{
     AlwaysOn, DeviceSecurity, DnsConfig, Established, ForegroundNotification, Framing, IpAddress,
-    IpNet, LifecycleEvent, OpenError, PacketPath, StartTrigger, StopReason,
+    IpNet, LifecycleEvent, OpenError, PacketPath, ProcessExit, StartTrigger, StopReason,
     TUNNEL_HANDLER_PLUGIN_ID, Tunnel, TunnelClient, TunnelConfig, TunnelError, TunnelHandler,
     TunnelHandlerHost, TunnelHost, UnderlayKind, UnderlayPath,
 };
@@ -139,6 +139,16 @@ impl Tunnel for ScriptedTunnel {
             os_version: Some("14".into()),
             security_patch: Some("2026-11-05".into()),
         })
+    }
+
+    async fn process_exits(&self) -> Result<Vec<ProcessExit>, TunnelError> {
+        Ok(vec![ProcessExit {
+            timestamp_ms: 1_766_000_000_000,
+            process: "app:tunnel".into(),
+            reason: "anr".into(),
+            description: Some("input dispatching timed out".into()),
+            status: 0,
+        }])
     }
 }
 
@@ -439,6 +449,16 @@ fn notifications_reach_the_native_side_whole() {
         native.0.lock().unwrap().notifications,
         vec![Some(full), None]
     );
+}
+
+#[test]
+fn process_exits_reach_the_app_whole() {
+    let (_rt, _native, app) = build();
+    let client = app.client.get().unwrap();
+    let exits = pollster::block_on(client.process_exits()).expect("read");
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0].reason, "anr");
+    assert_eq!(exits[0].process, "app:tunnel");
 }
 
 #[test]

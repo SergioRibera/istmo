@@ -120,9 +120,37 @@ open class ActivityManager {
     @Deprecated("Only the caller's own services since API 26")
     open fun getRunningServices(maxNum: Int): List<RunningServiceInfo> = emptyList()
 
+    open fun getHistoricalProcessExitReasons(packageName: String?, pid: Int, maxNum: Int): List<ApplicationExitInfo> =
+        emptyList()
+
     open class RunningServiceInfo {
         @JvmField var service: android.content.ComponentName = android.content.ComponentName("", "")
         @JvmField var pid: Int = 0
         @JvmField var started: Boolean = false
+    }
+}
+
+open class ApplicationExitInfo {
+    open val timestamp: Long get() = 0L
+    open val processName: String get() = ""
+    open val reason: Int get() = REASON_UNKNOWN
+    open val description: String? get() = null
+    open val status: Int get() = 0
+
+    companion object {
+        const val REASON_UNKNOWN: Int = 0
+        const val REASON_EXIT_SELF: Int = 1
+        const val REASON_SIGNALED: Int = 2
+        const val REASON_LOW_MEMORY: Int = 3
+        const val REASON_CRASH: Int = 4
+        const val REASON_CRASH_NATIVE: Int = 5
+        const val REASON_ANR: Int = 6
+        const val REASON_INITIALIZATION_FAILURE: Int = 7
+        const val REASON_PERMISSION_CHANGE: Int = 8
+        const val REASON_EXCESSIVE_RESOURCE_USAGE: Int = 9
+        const val REASON_USER_REQUESTED: Int = 10
+        const val REASON_USER_STOPPED: Int = 11
+        const val REASON_DEPENDENCY_DIED: Int = 12
+        const val REASON_OTHER: Int = 13
     }
 }

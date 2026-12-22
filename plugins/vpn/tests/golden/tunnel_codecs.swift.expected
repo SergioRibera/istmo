@@ -648,4 +648,21 @@ public final class TunnelCodecsImpl: TunnelCodecs {
         Bincode.writeOption(&out, value.osVersion) { o1, v1 in Bincode.writeString(&o1, v1) }
         Bincode.writeOption(&out, value.securityPatch) { o1, v1 in Bincode.writeString(&o1, v1) }
     }
+
+    public func readProcessExit(_ c: inout Bincode.Cursor) throws -> Tunnel.ProcessExit {
+        let timestampMs = try Bincode.readVarintU64(&c)
+        let process = try Bincode.readString(&c)
+        let reason = try Bincode.readString(&c)
+        let description = try Bincode.readOption(&c) { c1 in try Bincode.readString(&c1) }
+        let status = try Bincode.readVarintI32(&c)
+        return Tunnel.ProcessExit(timestampMs: timestampMs, process: process, reason: reason, description: description, status: status)
+    }
+
+    public func writeProcessExit(_ out: inout Data, _ value: Tunnel.ProcessExit) {
+        Bincode.writeVarintU64(&out, value.timestampMs)
+        Bincode.writeString(&out, value.process)
+        Bincode.writeString(&out, value.reason)
+        Bincode.writeOption(&out, value.description) { o1, v1 in Bincode.writeString(&o1, v1) }
+        Bincode.writeVarintI32(&out, value.status)
+    }
 }

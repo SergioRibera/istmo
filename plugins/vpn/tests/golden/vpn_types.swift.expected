@@ -440,4 +440,20 @@ extension Vpn {
             self.securityPatch = securityPatch
         }
     }
+
+    public struct ProcessExit: Sendable {
+        public let timestampMs: UInt64
+        public let process: String
+        public let reason: String
+        public let description: String?
+        public let status: Int32
+
+        public init(timestampMs: UInt64, process: String, reason: String, description: String?, status: Int32) {
+            self.timestampMs = timestampMs
+            self.process = process
+            self.reason = reason
+            self.description = description
+            self.status = status
+        }
+    }
 }

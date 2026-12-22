@@ -118,6 +118,9 @@ interface VpnCodecs {
     fun readOnDemandRule(bytes: ByteArray, offset: Int): Bincode.Decoded<OnDemandRule>
     fun writeOnDemandRule(out: ByteArrayOutputStream, value: OnDemandRule)
 
+    fun readProcessExit(bytes: ByteArray, offset: Int): Bincode.Decoded<ProcessExit>
+    fun writeProcessExit(out: ByteArrayOutputStream, value: ProcessExit)
+
     fun readProfileRouting(bytes: ByteArray, offset: Int): Bincode.Decoded<ProfileRouting>
     fun writeProfileRouting(out: ByteArrayOutputStream, value: ProfileRouting)
 

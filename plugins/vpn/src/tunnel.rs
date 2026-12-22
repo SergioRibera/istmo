@@ -3,8 +3,8 @@
 
 use crate::{
     AlwaysOn, BatteryOptimization, Consent, DeviceSecurity, Established, ForegroundNotification,
-    LifecycleEvent, OnDemand, StartTrigger, StopReason, TunnelConfig, TunnelError, UnderlayPath,
-    VpnCapabilities, VpnError, VpnProfile, VpnState,
+    LifecycleEvent, OnDemand, ProcessExit, StartTrigger, StopReason, TunnelConfig, TunnelError,
+    UnderlayPath, VpnCapabilities, VpnError, VpnProfile, VpnState,
 };
 use istmo_core::CancelToken;
 use istmo_macros::{plugin, stream};
@@ -200,6 +200,13 @@ pub trait Tunnel {
     /// of each field). Never shows UI; works while the tunnel runs without
     /// an activity (Android) and inside the packet tunnel extension (iOS).
     async fn device_security(&self) -> Result<DeviceSecurity, TunnelError>;
+
+    /// How the app's earlier processes ended, newest first (at most
+    /// 16), as the OS recorded them: crashes, ANRs, low-memory kills, the
+    /// person stopping the app. Android 11+ (`getHistoricalProcessExitReasons`);
+    /// earlier Android versions and iOS answer an empty list. Never shows
+    /// UI; for diagnostics reports.
+    async fn process_exits(&self) -> Result<Vec<ProcessExit>, TunnelError>;
 }
 
 /// The tunnel's owner, implemented by the app in Rust and called by the

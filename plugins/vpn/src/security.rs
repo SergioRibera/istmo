@@ -27,3 +27,25 @@ pub struct DeviceSecurity {
     /// Android's security patch level, `YYYY-MM-DD`.
     pub security_patch: Option<String>,
 }
+
+/// How an earlier run of one of the app's processes ended, as the OS
+/// recorded it ([`Tunnel::process_exits`](crate::Tunnel::process_exits)):
+/// Android's `ApplicationExitInfo` (API 30+). iOS records none for apps.
+#[message(crate = "::istmo_core")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ProcessExit {
+    /// When the process ended, in milliseconds since the Unix epoch.
+    pub timestamp_ms: u64,
+    /// The process (`com.example.app`, `com.example.app:tunnel`).
+    pub process: String,
+    /// Why, as a short English phrase: `crash`, `native crash`, `anr`,
+    /// `low memory`, `signaled`, `exit self`, `user requested`,
+    /// `user stopped`, `permission change`, `excessive resource usage`,
+    /// `initialization failure`, `dependency died`, `freezer`,
+    /// `package state change`, `package updated`, `other` or `unknown`.
+    pub reason: String,
+    /// The OS's own description, when it gives one.
+    pub description: Option<String>,
+    /// The exit status, or the signal for `signaled`.
+    pub status: i32,
+}
