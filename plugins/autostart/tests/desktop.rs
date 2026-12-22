@@ -225,7 +225,7 @@ mod linux {
         pollster::block_on(host.enable(AutostartOptions::default())).unwrap();
         assert!(entry.exists());
         assert_eq!(pollster::block_on(host.keep_alive()), Ok(KeepAlive::Off));
-        assert!(calls(&log).is_empty());
+        assert_eq!(calls(&log), Vec::<String>::new());
 
         let state = pollster::block_on(host.enable(keep(KeepAlive::Always)));
         assert_eq!(state, Ok(AutostartState::Enabled));
