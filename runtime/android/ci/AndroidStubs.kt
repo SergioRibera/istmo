@@ -15,6 +15,7 @@ open class Context {
     open fun getSystemService(name: String): Any? = null
     open fun <T> getSystemService(serviceClass: Class<T>): T = serviceClass.getDeclaredConstructor().newInstance()
     open fun checkSelfPermission(permission: String): Int = -1
+    open fun getString(resId: Int): String = ""
     open fun getSharedPreferences(name: String, mode: Int): SharedPreferences = SharedPreferences()
     open fun startService(service: Intent): ComponentName? = null
     open fun startForegroundService(service: Intent): ComponentName? = null
@@ -74,6 +75,7 @@ open class Intent() {
     fun addCategory(category: String): Intent = this
     fun putExtra(name: String, value: ByteArray?): Intent = this
     fun putExtra(name: String, value: String?): Intent = this
+    fun putExtra(name: String, value: Boolean): Intent = this
     fun getByteArrayExtra(name: String): ByteArray? = null
     fun getIntExtra(name: String, defaultValue: Int): Int = defaultValue
 

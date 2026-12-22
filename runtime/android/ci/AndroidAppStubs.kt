@@ -32,6 +32,8 @@ open class Activity : android.content.Context() {
     open fun onBackPressed() {}
     val isFinishing: Boolean get() = false
     val isDestroyed: Boolean get() = false
+    open fun onCreate(savedInstanceState: android.os.Bundle?) {}
+    open fun finish() {}
     fun shouldShowRequestPermissionRationale(permission: String): Boolean = false
 
     companion object {

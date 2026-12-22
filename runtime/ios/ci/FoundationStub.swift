@@ -91,7 +91,7 @@ public final class NSLock: @unchecked Sendable {
 }
 
 public typealias TimeInterval = Double
-public struct Date {
+public struct Date: Hashable, Sendable {
     public init() {}
     public init(timeIntervalSinceNow: TimeInterval) {}
     public var timeIntervalSince1970: TimeInterval { 0 }
