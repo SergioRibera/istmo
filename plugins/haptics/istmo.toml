@@ -1,0 +1,21 @@
+[plugin]
+id = "istmo.haptics"
+client_type = "::istmo_haptics::HapticsClient"
+android_package = "dev.istmo.plugins.haptics"
+default_deployment = "local"
+# `View.performHapticFeedback` needs the activity's window; the backend
+# keeps the activity weakly (it implements `IstmoActivityBound`). Any
+# `Activity` will do, `NativeActivity` and `GameActivity` included.
+android_backend = "dev.istmo.plugins.haptics.HapticsBackendImpl"
+android_backend_arg = "android.app.Activity"
+# The `Vibrator` fallback, for feedback with no window to play it from.
+# A normal permission: granted at install, no prompt.
+android_permissions = ["android.permission.VIBRATE"]
+
+[min_versions]
+# `HapticFeedbackConstants.CLOCK_TICK` is API 21, the runtime's floor;
+# newer constants are picked by API level at run time.
+android = 21
+# `UIImpactFeedbackGenerator` styles `.soft` / `.rigid` and Core Haptics
+# are iOS 13; the Swift runtime package floor is iOS 14.
+ios = "14.0"

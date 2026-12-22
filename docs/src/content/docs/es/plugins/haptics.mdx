@@ -1,0 +1,134 @@
+---
+title: Hápticos
+description: Respuesta háptica de impacto, selección y notificación en Android e iOS, del trackpad Force Touch en macOS, y llamadas que no hacen nada en el resto.
+sidebar:
+  order: 17
+---
+
+import PluginTypes from '../../../../generated/plugins/haptics-types.mdx';
+
+`istmo-haptics` reproduce los tres tipos de respuesta háptica de las
+interfaces de teléfono: un **impacto** de cierto peso, un **cambio de
+selección** y una **notificación** de un resultado.
+
+| Plataforma | Backend | Reproduce |
+|---|---|---|
+| Android | `HapticsBackendImpl`, `View.performHapticFeedback`, con `Vibrator` de respaldo | todo, respetando el ajuste de respuesta táctil |
+| iOS | `HapticsBackendImpl`, generadores de respuesta de UIKit | todo, en equipos con Taptic Engine |
+| macOS | `DesktopHaptics`, `NSHapticFeedbackManager` | tres patrones del trackpad, en trackpads Force Touch |
+| Linux, Windows | `DesktopHaptics` | nada |
+| Web | `UnavailableHaptics` | nada |
+
+## Uso
+
+```toml
+[dependencies]
+istmo-haptics = "0.1.1-alpha.14"
+```
+
+```rust
+use istmo_haptics::{Feedback, HapticsClient, HapticsError, ImpactStyle, NotificationType};
+
+let haptics = HapticsClient::from_runtime(&runtime)?;
+
+// Un selector a punto de girar: despierta el motor (iOS) antes.
+haptics.prepare(Feedback::Selection).await.map_err(HapticsError::from)?;
+haptics.selection_changed().await?;
+
+haptics.impact(ImpactStyle::Heavy).await?;
+haptics.notify(NotificationType::Success).await?;
+
+let caps = haptics.capabilities().await?;
+if !caps.available {
+    // Por ejemplo, ocultar un ajuste de "vibrar al tocar".
+}
+```
+
+Donde no hay hápticos, o el usuario los apagó, todas las llamadas
+terminan bien sin hacer nada, así una UI compartida las llama en todas
+las plataformas. `capabilities()` distingue:
+
+- `available`: el equipo tiene hardware háptico que este plugin maneja
+  (falso en Linux, Windows, la web y equipos sin vibrador ni Taptic
+  Engine);
+- `enabled`: el ajuste del sistema deja a las apps reproducir hápticos
+  (solo Android lo informa; iOS y macOS los silencian por su cuenta sin
+  decir nada, así que ahí es `true`).
+
+`prepare` solo importa en iOS: despierta el Taptic Engine para que la
+siguiente respuesta de ese tipo empiece sin demora. Llámalo cuando
+empieza un gesto que termina en respuesta háptica (un arrastre, el giro
+de un selector).
+
+## Qué reproduce cada plataforma
+
+**Android**: `View.performHapticFeedback` sobre la ventana de la
+actividad actual. No necesita permiso y Android aplica el ajuste de
+respuesta táctil por su cuenta. Constantes según el nivel de API:
+
+| Respuesta | Constante |
+|---|---|
+| Impacto ligero | `VIRTUAL_KEY` |
+| Impacto medio | `KEYBOARD_TAP` |
+| Impacto fuerte | `CONTEXT_CLICK` (23+), si no `LONG_PRESS` |
+| Impacto suave | `TEXT_HANDLE_MOVE` (27+), si no `CLOCK_TICK` |
+| Impacto rígido | `KEYBOARD_PRESS` (27+), si no `VIRTUAL_KEY` |
+| Selección | `SEGMENT_TICK` (34+), si no `CLOCK_TICK` |
+| Éxito | `CONFIRM` (30+), si no `VIRTUAL_KEY` |
+| Advertencia | `LONG_PRESS` |
+| Fallo | `REJECT` (30+), si no `LONG_PRESS` |
+
+Sin ventana (ninguna actividad al frente) o si la vista se niega, el
+`Vibrator` reproduce un efecto predefinido (`EFFECT_TICK`,
+`EFFECT_CLICK`, `EFFECT_HEAVY_CLICK`, `EFFECT_DOUBLE_CLICK` en API 29+;
+un pulso corto antes; uso táctil en API 33+), y solo con el ajuste de
+respuesta táctil encendido. El plugin declara
+`android.permission.VIBRATE` para eso, un permiso normal que se concede
+al instalar.
+
+**iOS**: `UIImpactFeedbackGenerator` (light, medium, heavy, soft,
+rigid), `UISelectionFeedbackGenerator.selectionChanged()` y
+`UINotificationFeedbackGenerator` (`failure` es el `.error` de UIKit).
+Los generadores se conservan entre llamadas, así un `prepare` sirve para
+el siguiente `play`. iOS no reproduce nada en segundo plano, en equipos
+sin Taptic Engine (`available` viene de la comprobación de hardware de
+Core Haptics) ni con Hápticos del sistema apagado.
+
+**macOS**: `NSHapticFeedbackManager.defaultPerformer`, que se siente en
+un trackpad Force Touch mientras el usuario lo toca. La selección usa el
+patrón *alignment*; los impactos fuertes y rígidos, advertencias y fallos
+el *level change*; el resto el *generic*. macOS no dice si hay un
+trackpad así conectado, así que `available` es `true`.
+
+## Conectar el backend
+
+En móvil, el `IstmoPluginRegistry` generado registra el backend.
+
+:::note[Paquete Android]
+El plugin declara `android_package = "dev.istmo.plugins.haptics"`, así
+que `istmo-build` genera `HapticsBackend`, `Feedback`, … en ese paquete,
+junto a las fuentes Kotlin del plugin, sea cual sea el
+`[app] android_package` de tu app.
+:::
+
+**Android**: nada que conectar. `HapticsBackendImpl` recibe la actividad
+(`android_backend_arg = "android.app.Activity"`, así que también sirven
+`NativeActivity` y `GameActivity`) y la guarda débilmente; el registro le
+pasa cada actividad nueva.
+
+**iOS**: nada que conectar: `IstmoApp.run()` (o
+`IstmoPluginRegistry.registerAll()`) registra `HapticsBackendImpl()`.
+
+**Escritorio y web**: registra `DesktopHaptics` (Linux, macOS, Windows)
+o `UnavailableHaptics` (la web, o cualquier target sin hápticos). Sin un
+host registrado, una llamada espera a un lado nativo que no existe.
+
+```rust
+use istmo_haptics::{DesktopHaptics, HapticsHost};
+
+runtime.register_host(HapticsHost::new(DesktopHaptics));
+```
+
+## Tipos del wire
+
+<PluginTypes />

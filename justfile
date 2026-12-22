@@ -240,6 +240,7 @@ check-generated-native:
     scripts/check-plugin-native.sh screen-capture dev.istmo.plugins.screencapture screen_capture
     scripts/check-plugin-native.sh vpn dev.istmo.plugins.vpn vpn dev.istmo.plugins.vpn.tunnel tunnel dev.istmo.plugins.vpn.system system_vpn dev.istmo.plugins.vpn.dnssettings dns_settings
     scripts/check-plugin-native.sh clipboard dev.istmo.plugins.clipboard clipboard
+    scripts/check-plugin-native.sh haptics dev.istmo.plugins.haptics haptics
     scripts/check-plugin-native.sh opener dev.istmo.plugins.opener opener
     plugins/notifications/tests/native/android/check.sh
 
@@ -292,6 +293,7 @@ docs-types:
         file-picker=plugins/file-picker/src/lib.rs \
         opener=plugins/opener/src/lib.rs \
         clipboard=plugins/clipboard/src/lib.rs \
+        haptics=plugins/haptics/src/lib.rs \
         launcher-actions=plugins/launcher-actions/src/lib.rs \
         pen=plugins/istmo-pen/src/lib.rs \
         webview=plugins/webview/src/lib.rs \

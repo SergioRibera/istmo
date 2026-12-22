@@ -11,6 +11,7 @@ open class Context {
     open val packageManager: android.content.pm.PackageManager get() = android.content.pm.PackageManager()
     open val applicationInfo: android.content.pm.ApplicationInfo get() = android.content.pm.ApplicationInfo()
     open val resources: android.content.res.Resources get() = android.content.res.Resources()
+    open val contentResolver: ContentResolver get() = ContentResolver()
     open fun getSystemService(name: String): Any? = null
     open fun <T> getSystemService(serviceClass: Class<T>): T = serviceClass.getDeclaredConstructor().newInstance()
     open fun checkSelfPermission(permission: String): Int = -1
@@ -34,12 +35,16 @@ open class Context {
         const val CONNECTIVITY_SERVICE: String = "connectivity"
         const val VPN_MANAGEMENT_SERVICE: String = "vpn_management"
         const val CLIPBOARD_SERVICE: String = "clipboard"
+        const val VIBRATOR_SERVICE: String = "vibrator"
+        const val VIBRATOR_MANAGER_SERVICE: String = "vibrator_manager"
         const val ACTIVITY_SERVICE: String = "activity"
         const val POWER_SERVICE: String = "power"
         const val KEYGUARD_SERVICE: String = "keyguard"
         const val DEVICE_POLICY_SERVICE: String = "device_policy"
     }
 }
+
+open class ContentResolver
 
 interface ServiceConnection {
     fun onServiceConnected(name: ComponentName?, service: android.os.IBinder?)

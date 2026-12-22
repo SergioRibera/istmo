@@ -56,6 +56,20 @@
 
 ### Added
 
+- `istmo-haptics` (`istmo.haptics`): `play(Feedback)` with
+  `Feedback::{Impact(ImpactStyle), Selection, Notification(NotificationType)}`,
+  `prepare`, `capabilities` (`available`, `enabled`), client sugar
+  `impact` / `selection_changed` / `notify`. Android
+  `View.performHapticFeedback` with constants per API level (`CONFIRM` /
+  `REJECT` 30+, `SEGMENT_TICK` 34+), `Vibrator` fallback with predefined
+  effects (29+) gated on the touch feedback setting, `VIBRATE`
+  declared; iOS UIKit feedback generators kept between calls so `prepare`
+  carries over, Core Haptics hardware check; macOS `DesktopHaptics` over
+  `NSHapticFeedbackManager`; Linux, Windows (`DesktopHaptics`) and the web
+  (`UnavailableHaptics`) report nothing available and accept calls as
+  no-ops. Shared Kotlin stubs gained `Activity.window`, `View`, `Window`,
+  `Context.contentResolver`; Swift stubs `CoreHaptics` and the UIKit
+  feedback generators.
 - `istmo-i18n` (new crate, not a plugin): Fluent catalogs under
   `locales/<language>/*.ftl` embedded by `build::emit` + `catalog!`, which
   fail the build on syntax errors, duplicate ids, bad language folders,

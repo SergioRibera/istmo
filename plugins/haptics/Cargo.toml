@@ -1,0 +1,33 @@
+[package]
+name = "istmo-haptics"
+version = "0.1.1-alpha.14"
+description = "Haptic feedback for the istmo framework: impacts, selection changes and notification feedback on Android and iOS, trackpad feedback on macOS, silent elsewhere."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src", "/build.rs", "/istmo.toml", "/native", "/README.md", "/LICENSE*"]
+keywords = ["istmo", "haptics", "vibration", "feedback", "mobile"]
+categories = ["os", "api-bindings"]
+links = "istmo_haptics"
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `NSHapticFeedbackManager`: Force Touch trackpad feedback.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSHapticFeedback"] }
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+pollster = { workspace = true }
+
+[lints]
+workspace = true

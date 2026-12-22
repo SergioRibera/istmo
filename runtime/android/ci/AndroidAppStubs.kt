@@ -24,6 +24,7 @@ open class Service : android.content.Context() {
 }
 
 open class Activity : android.content.Context() {
+    open val window: android.view.Window? get() = null
     val isFinishing: Boolean get() = false
     val isDestroyed: Boolean get() = false
     fun shouldShowRequestPermissionRationale(permission: String): Boolean = false
