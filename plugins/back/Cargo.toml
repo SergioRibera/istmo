@@ -1,0 +1,30 @@
+[package]
+name = "istmo-back"
+version = "0.1.1-alpha.14"
+description = "System back navigation for the istmo framework: Android back presses and predictive back gestures delivered to Rust, enabled only while the app can go back."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src", "/build.rs", "/istmo.toml", "/native", "/README.md", "/LICENSE*"]
+keywords = ["istmo", "back", "navigation", "predictive-back", "android"]
+categories = ["os", "api-bindings"]
+links = "istmo_back"
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+# The receiver `#[stream]` methods return.
+flume = { workspace = true }
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+pollster = { workspace = true }
+
+[lints]
+workspace = true

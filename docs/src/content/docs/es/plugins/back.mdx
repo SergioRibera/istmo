@@ -1,0 +1,153 @@
+---
+title: Navegación hacia atrás
+description: El botón y el gesto de volver de Android, con back predictivo, entregados a una UI en Rust y activos solo cuando la app puede volver; qué significa volver en iOS, escritorio y web.
+sidebar:
+  order: 18
+---
+
+import PluginTypes from '../../../../generated/plugins/back-types.mdx';
+
+`istmo-back` le pasa a una UI en Rust el "atrás" del sistema en Android
+(el botón, el gesto de volver y su animación predictiva).
+
+Con back predictivo el sistema tiene que saber **antes** de que empiece
+el gesto si la app lo va a tomar: si lo toma, la app anima su "pantalla
+anterior" mientras se mueve el dedo; si no, el sistema muestra la
+animación de volver al inicio y sale de la app. Por eso la UI le avisa
+al plugin, cada vez que cambia, si tiene adónde volver (un diálogo que
+cerrar, una pantalla que sacar), y recibe "atrás" solo mientras lo tenga.
+
+| Plataforma | Backend | Atrás del sistema |
+|---|---|---|
+| Android, `ComponentActivity` (`GameActivity`) | `OnBackPressedCallback` | todo nivel de API; progreso del gesto en API 34+ |
+| Android, otras actividades (`NativeActivity`) | `OnBackInvokedDispatcher` | API 33+; progreso en 34+ |
+| iOS | `BackNavigationBackendImpl` | no hay |
+| Escritorio, web | `NoSystemBack` | no hay |
+
+## Uso
+
+```toml
+[dependencies]
+istmo-back = "0.1.1-alpha.14"
+```
+
+```rust
+use istmo::StreamItem;
+use istmo_back::{BackEvent, BackNavigationClient};
+
+let back = BackNavigationClient::from_runtime(&runtime)?;
+// Suscribirse primero: los eventos que nadie escucha se pierden.
+let events = back.events()?;
+
+// Cada vez que cambian la pila de navegación o los diálogos abiertos:
+back.set_enabled(ui.can_go_back()).await?;
+
+while let Ok(StreamItem::Event(event)) = events.recv_async().await {
+    match event {
+        BackEvent::Started(p) | BackEvent::Progressed(p) => ui.preview_back(p.progress),
+        BackEvent::Cancelled => ui.cancel_preview(),
+        BackEvent::Invoked => {
+            if !ui.go_back() {
+                // Se cruzó con la pila vaciándose: que Android salga de la app.
+                back.default_back().await?;
+            }
+        }
+    }
+}
+```
+
+- `set_enabled(true)` mientras la app puede volver, `false` si no.
+  Empieza en `false`. Con `false`, "atrás" es del sistema: Android
+  termina la actividad o manda la tarea al fondo, y no llega ningún
+  evento.
+- `events()` entrega `Started`, `Progressed` (progreso de 0.0 a 1.0, la
+  posición del toque y el borde desde donde empezó el deslizamiento) y
+  `Cancelled` mientras corre un gesto predictivo (Android 14+), y después
+  `Invoked` cuando termina. Un botón, una tecla o un Android anterior solo
+  mandan `Invoked`. Cada suscriptor recibe todos los eventos.
+- `default_back()` hace lo que haría "atrás" sin la app: para un
+  `Invoked` que al final la app no pudo usar.
+- `capabilities()`: `system_back` (Android), `predictive` (Android 14+).
+
+Un framework de UI con una sola acción de "volver" (sacar del router,
+cerrar el modal de arriba) la llama para `Invoked` y para las entradas de
+escritorio de más abajo, y mantiene `set_enabled` igual a "esa acción
+haría algo".
+
+## Android
+
+El manifiesto del plugin pone `android:enableOnBackInvokedCallback="true"`
+en la aplicación: la app se suma al back predictivo. Desde ahí, Android
+13+ deja de llamar a `onBackPressed` y de mandar `KEYCODE_BACK` a la app;
+"atrás" va solo a los callbacks activos, es decir, a este plugin. Las
+animaciones del sistema (volver al inicio, entre actividades) vienen
+activadas desde Android 15; en 13 y 14 son una opción de desarrollador.
+
+En una `ComponentActivity` (`GameActivity` lo es) el backend agrega un
+`OnBackPressedCallback` (androidx.activity 1.8.1, que declara el plugin)
+y cambia su indicador de activo. En cualquier otra actividad
+(`NativeActivity`) registra un `OnBackInvokedCallback` en el
+`OnBackInvokedDispatcher` de la plataforma mientras está activo (un
+`OnBackAnimationCallback` en API 34+ para el progreso); por debajo de API
+33 esa actividad no tiene dónde registrarlo, y
+`capabilities().system_back` es `false`.
+
+`default_back` desactiva el callback un momento y corre lo que haría el
+dispatcher por defecto (`OnBackPressedDispatcher.onBackPressed`, o
+`Activity.onBackPressed` en otras actividades): terminar, o mandar al
+fondo una tarea raíz.
+
+:::caution[Atrás como tecla]
+winit informa la tecla atrás de Android como `NamedKey::BrowserBack`. Con
+este plugin, toma "atrás" solo del plugin: en Android 13+ la tecla ya no
+llega a la ventana, y en versiones anteriores algún glue de actividad
+todavía la entrega, y se volvería dos veces.
+:::
+
+El backend guarda la actividad débilmente (`android_backend_arg =
+"android.app.Activity"`, `IstmoActivityBound`): el registro le pasa cada
+actividad nueva y el callback se muda con su indicador de activo.
+
+## iOS
+
+iOS no tiene "atrás" del sistema. Los navigation controllers dibujan su
+propio gesto desde el borde izquierdo; una UI en Rust dibuja el suyo,
+con el reconocimiento de gestos de su toolkit. El backend Swift informa
+`system_back: false`, acepta `set_enabled` y `default_back`, y termina el
+stream de eventos enseguida, así el código compartido con Android corre
+sin cambios.
+
+## Escritorio y web
+
+Tampoco hay "atrás" del sistema: registra `NoSystemBack` (las mismas
+respuestas que iOS) y asocia las entradas habituales a la acción de
+"volver" de la app en el toolkit de UI:
+
+| Entrada | Dónde |
+|---|---|
+| `Escape` | cerrar el diálogo, panel o menú de arriba |
+| Botón atrás del ratón (botón 4, `MouseButton::Back` en winit) | en todas |
+| `Alt+Izquierda` | Windows, Linux |
+| `Cmd+[` y `Cmd+Izquierda` | macOS |
+| Atrás del navegador (`popstate`) | web: una entrada de historial por pantalla |
+
+```rust
+use istmo_back::{BackNavigationHost, NoSystemBack};
+
+runtime.register_host(BackNavigationHost::new(NoSystemBack));
+```
+
+## Conectar el backend
+
+En móvil, el `IstmoPluginRegistry` generado registra el backend.
+
+:::note[Paquete Android]
+El plugin declara `android_package = "dev.istmo.plugins.back"`, así que
+`istmo-build` genera `BackNavigationBackend`, `BackEvent`, … en ese
+paquete, junto a las fuentes Kotlin del plugin, sea cual sea el
+`[app] android_package` de tu app.
+:::
+
+## Tipos del wire
+
+<PluginTypes />

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  istmo.back - merged into every variant's manifest by the istmo Gradle
+  plugin `io.github.sergioribera.istmo`.
+
+  Opts the app into predictive back (Android 13+): back presses and
+  gestures reach the callbacks this plugin registers (and nothing else:
+  `onBackPressed` and `KEYCODE_BACK` stop being delivered), and the
+  system plays the back-to-home animation whenever the app has no
+  callback enabled, i.e. whenever Rust said it cannot go back.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:enableOnBackInvokedCallback="true" />
+</manifest>

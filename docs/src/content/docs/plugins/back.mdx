@@ -1,0 +1,149 @@
+---
+title: Back navigation
+description: Android back presses and predictive back gestures delivered to a Rust UI, enabled only while the app can go back; what back means on iOS, desktop and the web.
+sidebar:
+  order: 18
+---
+
+import PluginTypes from '../../../generated/plugins/back-types.mdx';
+
+`istmo-back` hands Android's system back (the back button, the back
+gesture and its predictive animation) to a Rust UI.
+
+With predictive back the system has to know **before** a gesture starts
+whether the app will take it: if it will, the app animates its own
+"previous screen" as the finger moves; if not, the system shows the
+back-to-home animation and leaves the app. So the UI tells the plugin,
+whenever it changes, whether it has somewhere to go back to (a dialog
+to close, a screen to pop), and receives back only while it has.
+
+| Platform | Backend | System back |
+|---|---|---|
+| Android, `ComponentActivity` (`GameActivity`) | `OnBackPressedCallback` | every API level; gesture progress on API 34+ |
+| Android, other activities (`NativeActivity`) | `OnBackInvokedDispatcher` | API 33+; progress on 34+ |
+| iOS | `BackNavigationBackendImpl` | none |
+| Desktop, web | `NoSystemBack` | none |
+
+## Use
+
+```toml
+[dependencies]
+istmo-back = "0.1.1-alpha.14"
+```
+
+```rust
+use istmo::StreamItem;
+use istmo_back::{BackEvent, BackNavigationClient};
+
+let back = BackNavigationClient::from_runtime(&runtime)?;
+// Subscribe first: events nobody listens to are lost.
+let events = back.events()?;
+
+// Whenever the navigation stack or the open dialogs change:
+back.set_enabled(ui.can_go_back()).await?;
+
+while let Ok(StreamItem::Event(event)) = events.recv_async().await {
+    match event {
+        BackEvent::Started(p) | BackEvent::Progressed(p) => ui.preview_back(p.progress),
+        BackEvent::Cancelled => ui.cancel_preview(),
+        BackEvent::Invoked => {
+            if !ui.go_back() {
+                // Raced with the stack emptying: let Android leave the app.
+                back.default_back().await?;
+            }
+        }
+    }
+}
+```
+
+- `set_enabled(true)` while the app can go back, `false` otherwise. It
+  starts `false`. While `false`, back is the system's: Android finishes
+  the activity or moves the task to the back, and no event comes.
+- `events()` delivers `Started`, `Progressed` (progress 0.0 to 1.0, the
+  touch position and the edge the swipe started from) and `Cancelled`
+  while a predictive gesture runs (Android 14+), then `Invoked` when it
+  completes. A button press, a key or an older Android only sends
+  `Invoked`. Every subscriber gets every event.
+- `default_back()` runs what back does without the app: for an
+  `Invoked` the app could not use after all.
+- `capabilities()`: `system_back` (Android), `predictive` (Android 14+).
+
+A UI framework with a single "go back" action (pop the router, close the
+top modal) calls it for `Invoked` and for the desktop inputs below, and
+keeps `set_enabled` equal to "that action would do something".
+
+## Android
+
+The plugin's manifest sets `android:enableOnBackInvokedCallback="true"`
+on the application: the app opts into predictive back. From then on,
+Android 13+ no longer calls `onBackPressed` or sends `KEYCODE_BACK` to
+the app; back goes to the enabled callbacks only, i.e. to this plugin.
+The system animations (back to home, cross-activity) are on by default
+from Android 15; on 13 and 14 they are a developer option.
+
+On a `ComponentActivity` (`GameActivity` extends one) the backend adds an
+`OnBackPressedCallback` (androidx.activity 1.8.1, declared by the plugin)
+and toggles its enabled flag. On any other activity (`NativeActivity`)
+it registers an `OnBackInvokedCallback` with the platform
+`OnBackInvokedDispatcher` while enabled (an `OnBackAnimationCallback` on
+API 34+ for the progress); below API 33 such an activity has no
+callback to register, and `capabilities().system_back` is `false`.
+
+`default_back` disables the callback for a moment and runs the
+dispatcher's default (`OnBackPressedDispatcher.onBackPressed`, or
+`Activity.onBackPressed` on other activities): finish, or move a root
+task to the back.
+
+:::caution[Back as a key]
+winit reports Android's back key as `NamedKey::BrowserBack`. With this
+plugin, take back from the plugin only: on Android 13+ the key no longer
+reaches the window, and on older versions some activity glue still
+delivers it, which would go back twice.
+:::
+
+The backend keeps the activity weakly (`android_backend_arg =
+"android.app.Activity"`, `IstmoActivityBound`): the registry hands it each
+new activity and the callback moves along with the enabled flag.
+
+## iOS
+
+iOS has no system back. Navigation controllers draw their own
+swipe-from-the-left-edge gesture; a Rust UI draws its own too, with
+whatever gesture recognition its toolkit has. The Swift backend reports
+`system_back: false`, accepts `set_enabled` and `default_back`, and ends
+the event stream at once, so code shared with Android runs unchanged.
+
+## Desktop and web
+
+There is no system back either: register `NoSystemBack` (same answers
+as iOS) and map the usual inputs to the app's "go back" action in the UI
+toolkit:
+
+| Input | Where |
+|---|---|
+| `Escape` | close the top dialog, sheet or menu |
+| Mouse back button (button 4, `MouseButton::Back` in winit) | everywhere |
+| `Alt+Left` | Windows, Linux |
+| `Cmd+[` and `Cmd+Left` | macOS |
+| Browser back (`popstate`) | web: push a history entry per screen |
+
+```rust
+use istmo_back::{BackNavigationHost, NoSystemBack};
+
+runtime.register_host(BackNavigationHost::new(NoSystemBack));
+```
+
+## Wire the backend
+
+On mobile the generated `IstmoPluginRegistry` registers the backend.
+
+:::note[Android package]
+The plugin declares `android_package = "dev.istmo.plugins.back"`, so
+`istmo-build` generates `BackNavigationBackend`, `BackEvent`, … into that
+package, next to the plugin's Kotlin sources, whatever
+`[app] android_package` your app uses.
+:::
+
+## Wire types
+
+<PluginTypes />

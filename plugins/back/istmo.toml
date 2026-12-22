@@ -1,0 +1,26 @@
+[plugin]
+id = "istmo.back"
+client_type = "::istmo_back::BackNavigationClient"
+android_package = "dev.istmo.plugins.back"
+default_deployment = "local"
+# Back callbacks live on the activity: the backend keeps it weakly (it
+# implements `IstmoActivityBound`) and moves its callback to each new
+# one. A `ComponentActivity` (GameActivity is one) gets an
+# `OnBackPressedCallback`; any other `Activity` (NativeActivity) the
+# platform `OnBackInvokedDispatcher` of API 33+.
+android_backend = "dev.istmo.plugins.back.BackNavigationBackendImpl"
+android_backend_arg = "android.app.Activity"
+
+[min_versions]
+# `OnBackPressedDispatcher` (androidx) works from the runtime's floor;
+# predictive back progress needs API 34 at run time.
+android = 21
+# iOS has no system back; the Swift backend only reports so.
+ios = "14.0"
+
+# `OnBackPressedCallback.handleOnBackProgressed` / `BackEventCompat`
+# (predictive back progress) arrived in androidx.activity 1.8.0.
+[[gradle]]
+group = "androidx.activity"
+artifact = "activity"
+version = "1.8.1"

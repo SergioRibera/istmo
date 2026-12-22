@@ -56,6 +56,20 @@
 
 ### Added
 
+- `istmo-back` (`istmo.back`): system back for a Rust UI.
+  `set_enabled(bool)` (on only while the app can go back, as predictive
+  back needs), `#[stream] events()` with `BackEvent::{Started,
+  Progressed, Cancelled, Invoked}` and `BackProgress` (progress, touch,
+  edge), `default_back()` for an `Invoked` the app cannot use,
+  `capabilities()` (`system_back`, `predictive`). Android:
+  `OnBackPressedCallback` on a `ComponentActivity` (androidx.activity
+  1.8.1), else the platform `OnBackInvokedDispatcher` (API 33+), with
+  progress on API 34+; the plugin's manifest sets
+  `android:enableOnBackInvokedCallback="true"`. iOS (Swift backend) and
+  desktop / web (`NoSystemBack`) report no system back and end the event
+  stream at once; the guide lists the desktop inputs that mean back.
+  Shared Kotlin stubs gained `android.window` back callbacks and
+  `Activity.onBackInvokedDispatcher` / `onBackPressed`.
 - `istmo-haptics` (`istmo.haptics`): `play(Feedback)` with
   `Feedback::{Impact(ImpactStyle), Selection, Notification(NotificationType)}`,
   `prepare`, `capabilities` (`available`, `enabled`), client sugar
