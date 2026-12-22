@@ -437,6 +437,92 @@ Opened documents arrive on the `istmo.documents` plugin
 (`Documents::stream()`); Android and iOS shells publish to the same
 channel from their intent / URL handlers.
 
+### `[[app.associated_domain]]` and `[app.site_association]`
+
+Verified `https` links into the app (Android App Links, Apple universal
+links) and, optionally, credentials shared with the website (Apple
+`webcredentials`, Android Credential Manager). Links that open the app
+arrive on the `istmo.deeplinks` queue like custom-scheme links:
+[`DeepLinks::stream()`](/istmo/plugins/built-in/#deep-links) yields
+`https://links.example.com/r/abc`.
+
+```toml
+[[app.associated_domain]]
+host            = { env = "MYAPP_LINK_HOST", default = "links.example.com" }
+paths           = ["/r/", "/invite/"]   # path prefixes; default: every path
+app_links       = true                  # default: true
+web_credentials = true                  # default: false
+# apple_mode    = "developer"           # `?mode=` on the Apple entries
+
+[app.site_association]
+apple_team_id  = { env = "MYAPP_APPLE_TEAM_ID" }
+android_sha256 = { env = "MYAPP_ANDROID_CERT_SHA256" }  # or ["AB:CD:…", …]
+```
+
+- `host` — a lowercase domain name (`links.example.com`), or
+  `*.example.com` for every subdomain. No scheme, port or path. Each
+  host is declared once.
+- `paths` — literal path prefixes starting with `/`. `*`, `?`, `#`,
+  quotes and spaces are refused (Android takes them as `pathPrefix`,
+  Apple as `"/": "<prefix>*"` components).
+- `app_links` — Android App Links and Apple universal links
+  (`applinks:`). At least one of `app_links` / `web_credentials` must be
+  on; `paths` needs `app_links`.
+- `web_credentials` — Apple `webcredentials:` and the Android
+  `delegate_permission/common.get_login_creds` relation, plus the
+  `asset_statements` `<meta-data>` and string resource Credential
+  Manager reads to share passwords and passkeys with the site.
+- `apple_mode` — `developer`, `managed` or `developer+managed`: Apple's
+  alternate modes (developer mode reaches a server the CDN cannot, with
+  any certificate; only development-signed builds).
+- `apple_team_id` — the 10-character Apple Team ID (the App ID prefix).
+- `android_sha256` — SHA-256 fingerprints of the signing certificates
+  (with Play App Signing, the one Play Console shows under *App
+  signing*; add the upload or debug certificate for local builds). `:`
+  is optional; an environment variable may hold several, separated by
+  commas or whitespace.
+
+**Values from the build environment.** `host`, `apple_team_id` and
+`android_sha256` take a string (a list for `android_sha256`) or a table
+`{ env = "VAR", default = "…" }`: the build script reads `VAR` (an empty
+value counts as unset), falls back to `default`, and fails the build
+when neither is set (`android_sha256` becomes an empty list). Changing
+the variable rebuilds the app, so one tree builds staging and production
+domains.
+
+**What the build writes.**
+
+- *Android* — one `<intent-filter android:autoVerify="true">` per
+  `app_links` domain (`VIEW`, `DEFAULT`, `BROWSABLE`, `http` + `https`,
+  the host, a `pathPrefix` per path) between the `istmo:documents`
+  markers of the launcher activity, next to the `[[app.url_scheme]]`
+  filters. With `web_credentials`, `<meta-data
+  android:name="asset_statements" android:resource="@string/istmo_asset_statements"/>`
+  goes between the `istmo:services` markers of `<application>` and the
+  string (an `include` of each domain's `assetlinks.json`) into
+  `android/.istmo/res/values/`.
+- *Apple* — `com.apple.developer.associated-domains` in the app's
+  entitlements (`applinks:<host>`, `webcredentials:<host>`, with
+  `?mode=` when set). Enable the *Associated Domains* capability for the
+  App ID in the Apple Developer portal, or signing fails.
+- *Server* — `.istmo/site-association/<host>/.well-known/assetlinks.json`
+  (needs `[app] id` and `android_sha256`) and
+  `.istmo/site-association/<host>/.well-known/apple-app-site-association`
+  (needs `[app] id` and `apple_team_id`), in the crate root, rewritten on
+  every app build and git-ignored. Copy them to the site so they are
+  served at `https://<host>/.well-known/…` with
+  `Content-Type: application/json`, over `https`, without redirects.
+  A missing input skips its file.
+
+For `*.example.com`, Android fetches `assetlinks.json` from
+`example.com`; Apple fetches `apple-app-site-association` from each
+subdomain the app opens. The server files name `[app] id` as both the
+Android package and the Apple bundle id: a build with an
+`applicationIdSuffix` needs its own entry in `assetlinks.json`.
+Android 11 and lower verify an app only when every host of its filters
+verifies; Android 12+ verifies each host on its own. Apple fetches the
+file through its CDN, which may lag up to a day.
+
 ### `[app.autostart]`
 
 Settings of the [`istmo-autostart`](/istmo/plugins/autostart/) plugin.

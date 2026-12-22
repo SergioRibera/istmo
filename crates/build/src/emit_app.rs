@@ -30,9 +30,11 @@ use std::path::{Path, PathBuf};
 use crate::android_project::{AndroidPlugin, AndroidProject};
 use crate::app_config::{AppConfig, AppMetadata, AppPluginOpts, CrateInfo, Platform, Role};
 use crate::app_icon::{AppIcon, IconError};
+use crate::associated_domains::ResolvedDomains;
 use crate::contract::Contract;
 use crate::doctor::Doctor;
 use crate::emit::ResolvedWiring;
+use crate::env_value::BuildEnv;
 use crate::handover::{
     NativePlatform, collect_dep_assets, collect_dep_contracts, collect_dep_manifests_by_links,
     collect_dep_native_deps, collect_dep_native_dirs,
@@ -178,6 +180,7 @@ pub(crate) fn emit_app_from(opts: &AppOpts, root: &Path, toml: &IstmoToml) {
         &pass.dep_manifests_by_links,
         &pass.root,
     );
+    emit_site_association(&pass.associated_domains, &pass.app, &pass.root);
     if !pass.android_active && !pass.ios_active {
         return;
     }
@@ -236,6 +239,28 @@ fn emit_desktop_services(services: &[crate::DesktopServiceContract], root: &Path
     }
 }
 
+/// Write the files the associated domains' sites serve under
+/// `/.well-known/` (see [`crate::associated_domains`]).
+fn emit_site_association(domains: &ResolvedDomains, app: &AppMetadata, root: &Path) {
+    let site_dir = root.join(crate::associated_domains::SITE_ASSOCIATION_DIR);
+    if domains.is_empty() {
+        if site_dir.join(".gitignore").is_file() {
+            let _ = fs::remove_dir_all(&site_dir);
+        }
+        return;
+    }
+    let Some(app_id) = app.id.as_ref() else {
+        crate::directive::warning(
+            "[[app.associated_domain]] needs [app] id (the Android package and Apple bundle id \
+             the server files name); assetlinks.json / apple-app-site-association skipped",
+        );
+        return;
+    };
+    if let Err(err) = domains.write_site_files(root, app_id.as_str()) {
+        crate::directive::warning(&format!("writing {}: {err}", site_dir.display()));
+    }
+}
+
 /// Everything one app-side run resolves up front, shared by its steps.
 struct AppPass<'a> {
     opts: &'a AppOpts,
@@ -254,6 +279,8 @@ struct AppPass<'a> {
     dep_manifests_by_links: Vec<(String, Manifest)>,
     /// `[app.notifications]` + channels with absolute paths.
     notifications: AppNotifications,
+    /// `[[app.associated_domain]]` with its environment values read.
+    associated_domains: ResolvedDomains,
 }
 
 /// Where one contract's Kotlin goes.
@@ -310,6 +337,10 @@ impl<'a> AppPass<'a> {
             ios_app_dir_detected,
             ios_plugins_subdir,
             notifications: config.notifications.rooted(&app.krate.manifest_dir),
+            associated_domains: config
+                .associated_domains
+                .resolve(&mut BuildEnv)
+                .unwrap_or_else(|err| panic!("istmo-build: {err}")),
             app,
             dep_manifests_by_links: collect_dep_manifests_by_links(),
         }
@@ -612,11 +643,14 @@ impl<'a> AppPass<'a> {
                 icon,
                 &self.dep_manifests_by_links,
                 self.app_manifest,
-                &self
-                    .config
-                    .launcher_actions
-                    .rooted(&self.app.krate.manifest_dir),
-                &self.notifications,
+                &AndroidAppTables {
+                    launcher_actions: &self
+                        .config
+                        .launcher_actions
+                        .rooted(&self.app.krate.manifest_dir),
+                    notifications: &self.notifications,
+                    associated_domains: &self.associated_domains,
+                },
             );
         }
     }
@@ -666,6 +700,7 @@ impl<'a> AppPass<'a> {
                 swift_packages: &swift_packages,
                 notifications: &self.notifications,
                 extensions: &extensions,
+                associated_domains: &self.associated_domains,
             },
         );
     }
@@ -795,6 +830,7 @@ impl<'a> AppPass<'a> {
                 ios_info_plist_overrides: &self.config.info_plist,
                 document_types: &self.config.document_types,
                 url_schemes: &self.config.url_schemes,
+                associated_domains: &self.associated_domains,
                 launcher_actions: &self.config.launcher_actions,
                 // Shortcuts target `[app] id`; without it no resources are written.
                 android_shortcuts: self.app.id.is_some(),
@@ -859,6 +895,14 @@ fn resolve_app_metadata(
     AppMetadata::resolve(&config.identity, &min_versions, krate)
 }
 
+/// The app's own `istmo.toml` tables that write Android resources.
+#[derive(Clone, Copy)]
+struct AndroidAppTables<'a> {
+    launcher_actions: &'a LauncherActions,
+    notifications: &'a AppNotifications,
+    associated_domains: &'a ResolvedDomains,
+}
+
 /// Write `android/.istmo/` for the `io.github.sergioribera.istmo` Gradle plugin.
 fn sync_android_project(
     android_root: &Path,
@@ -866,9 +910,13 @@ fn sync_android_project(
     icon: Option<&AppIcon>,
     dep_manifests_by_links: &[(String, Manifest)],
     app_manifest: Option<&Manifest>,
-    launcher_actions: &LauncherActions,
-    notifications: &AppNotifications,
+    tables: &AndroidAppTables<'_>,
 ) {
+    let AndroidAppTables {
+        launcher_actions,
+        notifications,
+        associated_domains,
+    } = *tables;
     let project = AndroidProject::new(android_root);
     let plugins = AndroidPlugin::link(
         &collect_dep_native_dirs(NativePlatform::Android),
@@ -916,7 +964,11 @@ fn sync_android_project(
              istmo-notifications: depend on it, or they have no effect",
         );
     }
-    let generated_res = !launcher_actions.is_empty() || !notifications.is_empty();
+    let generated_res = !launcher_actions.is_empty()
+        || !notifications.is_empty()
+        || associated_domains
+            .render_android_asset_statements()
+            .is_some();
     write_if_changed(
         &project.metadata_path(),
         &project.render_metadata(app, &plugins, &deps, generated_res),
@@ -931,6 +983,9 @@ fn sync_android_project(
         .as_ref()
         .and_then(|a| a.monochrome.as_ref());
     report_notifications(project.write_notifications(notifications, monochrome));
+    if let Err(err) = associated_domains.write_android_resources(&project.res_dir()) {
+        crate::directive::warning(&format!("writing the asset statements resource: {err}"));
+    }
 }
 
 /// Whether a linked crate declares the plugin `id`.
@@ -994,6 +1049,7 @@ struct IosSync<'a> {
     swift_packages: &'a [SwiftRepository],
     notifications: &'a AppNotifications,
     extensions: &'a [ResolvedExtension],
+    associated_domains: &'a ResolvedDomains,
 }
 
 /// Write the iOS side: plugin registry, `IstmoApp.run()` entry,
@@ -1050,10 +1106,18 @@ fn sync_ios_project(project: &IosProject, sync: &IosSync<'_>) {
     );
 }
 
-/// The app's own entitlements: `[app.notifications]` plus the App Groups
-/// its extensions share with it.
+/// The app's own entitlements: `[app.notifications]`, the
+/// `[[app.associated_domain]]` entries and the App Groups its extensions
+/// share with it.
 fn app_entitlements(sync: &IosSync<'_>) -> plist::Dictionary {
     let mut out = sync.notifications.entitlements();
+    let domains = sync.associated_domains.apple_entitlement_entries();
+    if !domains.is_empty() {
+        out.insert(
+            crate::associated_domains::ASSOCIATED_DOMAINS_ENTITLEMENT.into(),
+            plist::Value::Array(domains.into_iter().map(Into::into).collect()),
+        );
+    }
     let mut groups: Vec<&str> = Vec::new();
     for group in sync.extensions.iter().flat_map(|e| &e.app_groups) {
         if !groups.contains(&group.as_str()) {

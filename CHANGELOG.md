@@ -69,6 +69,24 @@
   without depending on a UI toolkit. `publishesSoftKeyboard = false`
   keeps `GameActivity`'s native text input events.
 
+- `istmo-build`: `[[app.associated_domain]]` + `[app.site_association]`
+  for verified `https` links into the app. Android gets an
+  `android:autoVerify="true"` intent filter per domain (`http` + `https`,
+  host, `pathPrefix` per path) next to the `[[app.url_scheme]]` filters;
+  Apple gets `com.apple.developer.associated-domains` (`applinks:`,
+  optional `webcredentials:` and `?mode=`) in the app's entitlements.
+  `web_credentials` also adds the Android `get_login_creds` relation and
+  the `asset_statements` `<meta-data>` + string resource for Credential
+  Manager. Every build writes the files the site serves,
+  `.istmo/site-association/<host>/.well-known/assetlinks.json` (package
+  + SHA-256 certificate fingerprints) and `apple-app-site-association`
+  (`<team id>.<bundle id>`, path components). Hosts, the team id and the
+  fingerprints take `{ env = "VAR", default = "…" }` (new
+  `istmo_build::env_value`, tracked with `rerun-if-env-changed`), so one
+  tree builds for several domains. Links that open the app arrive on
+  `istmo.deeplinks` as before. `ManifestError::EnvUnset` added. The
+  `istmo:services` block of `AndroidManifest.xml` is now cleared when no
+  fragment is left (a stale entry used to stay).
 - `istmo-health` (`istmo.health`): health and fitness data through
   Android Health Connect (connect-client 1.1.0, minSdk 26) and Apple
   HealthKit. Record kinds: workouts (activity type, energy, distance,

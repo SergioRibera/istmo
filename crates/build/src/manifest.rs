@@ -551,6 +551,13 @@ pub enum ManifestError {
         value: String,
         expected: &'static str,
     },
+
+    /// A key reads an environment variable (`{ env = "VAR" }`) that is
+    /// unset and has no `default`.
+    EnvUnset {
+        key: String,
+        var: String,
+    },
 }
 
 impl std::fmt::Display for ManifestError {
@@ -594,6 +601,10 @@ impl std::fmt::Display for ManifestError {
             } => write!(
                 f,
                 "istmo.toml key `{key}` = `{value}` (expected {expected})"
+            ),
+            Self::EnvUnset { key, var } => write!(
+                f,
+                "istmo.toml key `{key}` reads `{var}`, which is unset, and has no `default`"
             ),
         }
     }

@@ -142,6 +142,16 @@ while let Ok(link) = links.recv_async().await {
 }
 ```
 
+Links that open the app come from `[[app.url_scheme]]` (custom schemes)
+and `[[app.associated_domain]]` (verified `https` links: Android App
+Links, Apple universal links; see the
+[istmo.toml reference](/istmo/build-scripts/istmo-toml-reference/#appassociated_domain-and-appsite_association)).
+`source` tells where a link came from: `intent` (Android), `open-url`
+(an iOS custom scheme) or `universal-link` (an iOS `https` link). On
+iOS the runtime adds the URL callbacks to the application delegate; a
+scene-based app forwards `scene(_:openURLContexts:)` and
+`scene(_:continue:)` to `IstmoDeepLinks.publish(url:source:)` itself.
+
 ## Documents
 
 `Documents` delivers files the OS asks the app to open, as

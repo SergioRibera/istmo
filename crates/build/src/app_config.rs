@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
 use crate::app_icon::IconConfig;
+use crate::associated_domains::AssociatedDomains;
 use crate::autostart::AutostartConfig;
 use crate::document_types::DocumentTypes;
 use crate::launcher_actions::LauncherActions;
@@ -52,6 +53,8 @@ const KNOWN_APP_KEYS: &[&str] = &[
     "assets_dir",
     "document_type",
     "url_scheme",
+    "associated_domain",
+    "site_association",
     "launcher_action",
     "single_instance",
     "autostart",
@@ -194,6 +197,10 @@ pub struct AppConfig {
     pub document_types: DocumentTypes,
     /// `[[app.url_scheme]]`: the custom URL schemes the app answers.
     pub url_schemes: UrlSchemes,
+    /// `[[app.associated_domain]]` + `[app.site_association]`: verified
+    /// `https` links and shared credentials (values may come from the
+    /// build environment; resolved when the build script runs).
+    pub associated_domains: AssociatedDomains,
     /// `[[app.launcher_action]]`: the static launcher actions (icon
     /// paths relative to the crate).
     pub launcher_actions: LauncherActions,
@@ -311,6 +318,10 @@ impl AppConfig {
                 .map(UrlSchemes::parse)
                 .transpose()?
                 .unwrap_or_default(),
+            associated_domains: AssociatedDomains::parse(
+                table.get("associated_domain"),
+                table.get("site_association"),
+            )?,
             launcher_actions: table
                 .get("launcher_action")
                 .map(LauncherActions::parse)

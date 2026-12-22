@@ -175,6 +175,12 @@ impl AndroidProject {
         json
     }
 
+    /// [`ANDROID_RES_DIR`], the resource directory the Gradle plugin adds.
+    #[must_use]
+    pub fn res_dir(&self) -> PathBuf {
+        self.root.join(ANDROID_RES_DIR)
+    }
+
     /// Write the launcher icon under [`ANDROID_RES_DIR`]: the legacy
     /// mipmaps from the decoded `[app.icon] image`, and the adaptive
     /// icon from `icon.android` (or remove a stale one).
