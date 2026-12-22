@@ -81,6 +81,8 @@ pub mod permissions;
 pub mod power_devices;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod power_devices_publisher;
+#[cfg(any(unix, target_os = "windows"))]
+pub mod private_files;
 pub mod safe_area;
 pub mod service;
 pub mod storage_info;

@@ -56,6 +56,12 @@
 
 ### Added
 
+- `istmo-plugins`: `private_files` creates, restricts and checks files and
+  directories only their owner and the system can open: `0600`/`0700` on
+  Unix; on Windows a protected DACL granting `SYSTEM`, `Administrators`
+  and the process's user (inherited inside directories), and `exposure`
+  reports any allow entry for someone else (or no DACL at all).
+
 - `istmo-autostart`: keep-alive. `AutostartOptions::keep_alive`
   (`KeepAlive::{Off, OnFailure, Always}`) makes a supervisor of the
   user's session start the app at login and again after it exits, and
