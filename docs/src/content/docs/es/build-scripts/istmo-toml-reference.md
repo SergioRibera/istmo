@@ -620,6 +620,13 @@ live_updates = false                # POST_PROMOTED_NOTIFICATIONS (Android 16)
 apple = { time_sensitive = false, communication = false, critical = false }
 web_service_worker = true           # prepara el service worker del plugin en builds web
 
+[app.notifications.push]            # con las features push-* de istmo-notifications
+apns_environment = "development"    # aps-environment: development (por defecto) | production
+apple_background = false            # UIBackgroundModes remote-notification (push silenciosos)
+# push-fcm: los valores de la app Android de Firebase, cada uno un string o { env = "VAR", default = "…" }
+fcm = { project_id = "myos-prod", application_id = { env = "MYOS_FCM_APP_ID" },
+        api_key = { env = "MYOS_FCM_API_KEY" }, sender_id = "123456789012" }
+
 [[app.notification_channel]]
 id          = "messages"            # obligatorio: 1..=64 de [A-Za-z0-9._:-], único
 name        = "Mensajes"            # obligatorio: como mucho 256 caracteres
@@ -707,6 +714,14 @@ el build. Lo que recibe cada plataforma:
     `command_arguments = ["-c", "cp .istmo/web/istmo-notifications-sw.js \"$TRUNK_STAGING_DIR/\""]`);
     con wasm-pack, cópialo junto a la página después de `wasm-pack build`.
     `web_service_worker = false` no prepara nada.
+
+  `[app.notifications.push]` escribe el entitlement `aps-environment` (y
+  `remote-notification` con `apple_background`) y, con `fcm`,
+  `values/istmo_notifications_firebase.xml` con `google_app_id`,
+  `google_api_key`, `project_id` y `gcm_defaultSenderId` (lo que generaría
+  el plugin google-services; no combines los dos). Valores fuera de
+  `[A-Za-z0-9:._-]` hacen fallar el build. UnifiedPush no necesita nada
+  aquí.
 
   Los flags `apple` no tienen salida de escritorio: istmo-build no
   escribe entitlements de macOS; una app de macOS firma con ellos en su
