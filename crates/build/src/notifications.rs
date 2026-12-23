@@ -12,6 +12,15 @@
 //! apple = { time_sensitive = false, communication = false, critical = false }
 //! web_service_worker = true
 //!
+//! [app.notifications.push]            # with the plugin's `push` features
+//! apns_environment = "development"    # aps-environment: "development" | "production"
+//! apple_background = false            # UIBackgroundModes remote-notification
+//! # FCM (`push-fcm`): the four values of the Firebase Android app, each
+//! # a string or `{ env = "VAR", default = "…" }`. Generated as the string
+//! # resources `FirebaseInitProvider` reads (no google-services.json).
+//! fcm = { project_id = "myos-prod", application_id = { env = "MYOS_FCM_APP_ID" },
+//!         api_key = { env = "MYOS_FCM_API_KEY" }, sender_id = "123456789012" }
+//!
 //! [[app.notification_channel]]
 //! id = "messages"
 //! name = "Messages"
@@ -52,10 +61,15 @@ use wincode::len::BincodeLen;
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::app_icon::IconLayer;
+use crate::env_value::{BuildEnv, EnvLookup, EnvValue};
 use crate::manifest::{AndroidPermission, ManifestError, expect_bool, expect_string, expect_table};
 
 /// Plugin id of `istmo-notifications`.
 pub const PLUGIN_ID: &str = "istmo.notifications";
+/// Plugin id of its push contract (cargo feature `push`).
+pub const PUSH_PLUGIN_ID: &str = "istmo.notifications.push";
+/// `values/` file holding the Firebase string resources (`push.fcm`).
+const ANDROID_FIREBASE_FILE: &str = "istmo_notifications_firebase.xml";
 
 /// `Info.plist` key of the intents communication notifications need.
 const ACTIVITY_TYPES_KEY: &str = "NSUserActivityTypes";
@@ -80,7 +94,8 @@ const ANDROID_VALUES_FILE: &str = "istmo_notifications.xml";
 const ANDROID_KEEP_FILE: &str = "istmo_notifications_keep.xml";
 /// `tools:keep` of [`ANDROID_KEEP_FILE`].
 const ANDROID_KEEP: &str = "@raw/istmo_notification_*,@drawable/istmo_notification_icon,\
-    @color/istmo_notification_accent,@bool/istmo_notifications_*,@string/istmo_notifications_*";
+    @color/istmo_notification_accent,@bool/istmo_notifications_*,@string/istmo_notifications_*,\
+    @string/google_app_id,@string/google_api_key,@string/project_id,@string/gcm_defaultSenderId";
 
 /// `Info.plist` dictionary the Swift backend reads.
 pub const IOS_INFO_KEY: &str = "IstmoNotifications";
@@ -118,8 +133,11 @@ const KNOWN_KEYS: &[&str] = &[
     "live_updates",
     "apple",
     "web_service_worker",
+    "push",
 ];
 const KNOWN_APPLE_KEYS: &[&str] = &["time_sensitive", "communication", "critical"];
+const KNOWN_PUSH_KEYS: &[&str] = &["apns_environment", "apple_background", "fcm"];
+const KNOWN_FCM_KEYS: &[&str] = &["project_id", "application_id", "api_key", "sender_id"];
 const KNOWN_CHANNEL_KEYS: &[&str] = &[
     "id",
     "name",
@@ -184,6 +202,9 @@ pub enum NotificationsError {
         path: PathBuf,
         missing: Vec<&'static str>,
     },
+    /// A `push.fcm` value: its variable is unset, or it has characters a
+    /// Firebase id never has.
+    Firebase(ManifestError),
 }
 
 impl NotificationsError {
@@ -213,6 +234,7 @@ impl fmt::Display for NotificationsError {
                 path.display()
             ),
             Self::Write { path, source } => write!(f, "writing {}: {source}", path.display()),
+            Self::Firebase(err) => write!(f, "`[app.notifications.push] fcm`: {err}"),
             Self::ActivityTypes { path, missing } => write!(
                 f,
                 "`[app.notifications] apple.communication` needs {} in `NSUserActivityTypes`; {} \
@@ -229,6 +251,7 @@ impl std::error::Error for NotificationsError {
         match self {
             Self::Read { source, .. } | Self::Write { source, .. } => Some(source),
             Self::Image { source, .. } => Some(source),
+            Self::Firebase(err) => Some(err),
             Self::OpaqueIcon { .. } | Self::ActivityTypes { .. } => None,
         }
     }
@@ -258,6 +281,52 @@ pub struct AppleNotifications {
     /// `com.apple.developer.usernotifications.critical-alerts` (Apple
     /// grants it on request).
     pub critical: bool,
+}
+
+/// `push.apns_environment`: the `aps-environment` entitlement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ApnsEnvironment {
+    /// `development` (Xcode writes the distribution profile's value when
+    /// it exports for the App Store or `TestFlight`).
+    #[default]
+    Development,
+    /// `production`, for builds signed outside Xcode's export.
+    Production,
+}
+
+impl ApnsEnvironment {
+    /// The entitlement value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Development => "development",
+            Self::Production => "production",
+        }
+    }
+}
+
+/// `push.fcm`: the Firebase Android app's values (Firebase console,
+/// Project settings > Your apps), unresolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FcmValues {
+    /// `project_id` → `@string/project_id`.
+    pub project_id: EnvValue,
+    /// `mobilesdk_app_id` → `@string/google_app_id`.
+    pub application_id: EnvValue,
+    /// `current_key` → `@string/google_api_key`.
+    pub api_key: EnvValue,
+    /// `project_number` → `@string/gcm_defaultSenderId`.
+    pub sender_id: EnvValue,
+}
+
+/// `[app.notifications.push]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushSettings {
+    pub apns_environment: ApnsEnvironment,
+    /// `UIBackgroundModes` gets `remote-notification`: data messages wake
+    /// the app (only needed for silent pushes).
+    pub apple_background: bool,
+    pub fcm: Option<FcmValues>,
 }
 
 /// Container of a bundled sound.
@@ -365,6 +434,8 @@ pub struct NotificationsConfig {
     pub apple: AppleNotifications,
     /// Stage the plugin's service worker for web builds (default on).
     pub web_service_worker: bool,
+    /// `[app.notifications.push]`.
+    pub push: Option<PushSettings>,
 }
 
 impl Default for NotificationsConfig {
@@ -378,6 +449,7 @@ impl Default for NotificationsConfig {
             live_updates: false,
             apple: AppleNotifications::default(),
             web_service_worker: true,
+            push: None,
         }
     }
 }
@@ -451,6 +523,7 @@ impl NotificationsConfig {
                 "app.notifications.web_service_worker",
             )?
             .unwrap_or(true),
+            push: table.get("push").map(parse_push).transpose()?,
         })
     }
 }
@@ -503,6 +576,102 @@ fn parse_apple(item: &Item) -> Result<AppleNotifications, ManifestError> {
         communication: flag("communication", "app.notifications.apple.communication")?,
         critical: flag("critical", "app.notifications.apple.critical")?,
     })
+}
+
+fn parse_push(item: &Item) -> Result<PushSettings, ManifestError> {
+    let table = expect_table(item, "app.notifications.push")?;
+    reject_unknown(table, KNOWN_PUSH_KEYS, "app.notifications.push")?;
+    let apns_environment = match table
+        .get("apns_environment")
+        .map(|item| expect_string(item, "app.notifications.push.apns_environment"))
+        .transpose()?
+    {
+        None | Some("development") => ApnsEnvironment::Development,
+        Some("production") => ApnsEnvironment::Production,
+        Some(other) => {
+            return Err(ManifestError::InvalidValue {
+                key: "app.notifications.push.apns_environment".to_owned(),
+                value: other.to_owned(),
+                expected: "`development` or `production`",
+            });
+        }
+    };
+    let apple_background = table
+        .get("apple_background")
+        .map(|item| expect_bool(item, "app.notifications.push.apple_background"))
+        .transpose()?
+        .unwrap_or(false);
+    let fcm = table
+        .get("fcm")
+        .map(|item| {
+            let fcm = expect_table(item, "app.notifications.push.fcm")?;
+            reject_unknown(fcm, KNOWN_FCM_KEYS, "app.notifications.push.fcm")?;
+            let value = |key: &'static str, full: &'static str| {
+                fcm.get(key)
+                    .ok_or(ManifestError::Missing { key: full })
+                    .and_then(|item| EnvValue::parse(item, full))
+            };
+            Ok::<_, ManifestError>(FcmValues {
+                project_id: value("project_id", "app.notifications.push.fcm.project_id")?,
+                application_id: value(
+                    "application_id",
+                    "app.notifications.push.fcm.application_id",
+                )?,
+                api_key: value("api_key", "app.notifications.push.fcm.api_key")?,
+                sender_id: value("sender_id", "app.notifications.push.fcm.sender_id")?,
+            })
+        })
+        .transpose()?;
+    Ok(PushSettings {
+        apns_environment,
+        apple_background,
+        fcm,
+    })
+}
+
+impl FcmValues {
+    /// `values/istmo_notifications_firebase.xml`: the string resources
+    /// the google-services Gradle plugin would generate, read by
+    /// `FirebaseInitProvider`.
+    ///
+    /// # Errors
+    ///
+    /// An unset variable without a default, or a value outside
+    /// `[A-Za-z0-9:._-]` (Firebase ids never leave it; nothing to escape).
+    pub fn render_android(&self, env: &mut dyn EnvLookup) -> Result<String, ManifestError> {
+        let mut out = String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+             <!-- GENERATED by istmo-build from [app.notifications.push] fcm - DO NOT EDIT. -->\n\
+             <resources>\n",
+        );
+        for (resource, key, value) in [
+            ("google_app_id", "application_id", &self.application_id),
+            ("google_api_key", "api_key", &self.api_key),
+            ("project_id", "project_id", &self.project_id),
+            ("gcm_defaultSenderId", "sender_id", &self.sender_id),
+        ] {
+            let full = format!("app.notifications.push.fcm.{key}");
+            let resolved = value.resolve(&full, env)?;
+            let valid = !resolved.is_empty()
+                && resolved.len() <= 256
+                && resolved
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'));
+            if !valid {
+                return Err(ManifestError::InvalidValue {
+                    key: full,
+                    value: resolved,
+                    expected: "a Firebase value: 1..=256 characters of [A-Za-z0-9:._-]",
+                });
+            }
+            let _ = writeln!(
+                out,
+                "    <string name=\"{resource}\" translatable=\"false\">{resolved}</string>"
+            );
+        }
+        out.push_str("</resources>\n");
+        Ok(out)
+    }
 }
 
 /// Default interruption of a channel; same variant order as the
@@ -769,6 +938,12 @@ impl AppNotifications {
         Ok(Self { config, channels })
     }
 
+    /// `[app.notifications.push]`, when the app has it.
+    #[must_use]
+    pub fn push(&self) -> Option<&PushSettings> {
+        self.config.as_ref().and_then(|c| c.push.as_ref())
+    }
+
     /// Whether the app declares nothing for notifications.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -925,6 +1100,14 @@ impl AppNotifications {
             if let Some((icon, adaptive_layer)) = icon {
                 written.extend(write_small_icon(res_dir, icon, adaptive_layer)?);
             }
+            if let Some(fcm) = config.push.as_ref().and_then(|p| p.fcm.as_ref()) {
+                let xml = fcm
+                    .render_android(&mut BuildEnv)
+                    .map_err(NotificationsError::Firebase)?;
+                let dest = res_dir.join("values").join(ANDROID_FIREBASE_FILE);
+                write(&dest, xml.as_bytes())?;
+                written.push(dest);
+            }
             for sound in config.sounds.iter().filter(|s| s.format.android()) {
                 let dest = res_dir
                     .join("raw")
@@ -973,6 +1156,12 @@ impl AppNotifications {
         }
         ours.insert("Sounds".into(), PlistValue::Dictionary(sounds));
         out.insert(IOS_INFO_KEY.into(), PlistValue::Dictionary(ours));
+        if config.push.as_ref().is_some_and(|p| p.apple_background) {
+            out.insert(
+                "UIBackgroundModes".into(),
+                PlistValue::Array(vec!["remote-notification".into()]),
+            );
+        }
         if apple.communication {
             out.insert(
                 ACTIVITY_TYPES_KEY.into(),
@@ -1032,9 +1221,16 @@ impl AppNotifications {
     #[must_use]
     pub fn entitlements(&self) -> Dictionary {
         let mut out = Dictionary::new();
-        let Some(apple) = self.config.as_ref().map(|c| c.apple) else {
+        let Some(config) = self.config.as_ref() else {
             return out;
         };
+        if let Some(push) = &config.push {
+            out.insert(
+                "aps-environment".into(),
+                push.apns_environment.as_str().into(),
+            );
+        }
+        let apple = config.apple;
         for (set, key) in [
             (
                 apple.time_sensitive,

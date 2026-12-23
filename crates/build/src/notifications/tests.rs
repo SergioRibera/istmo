@@ -682,3 +682,77 @@ fn app_activity_types_must_list_the_intents() {
     let plain = parse("[app.notifications]\n").unwrap();
     assert!(plain.check_app_info_plist(path, &own).is_ok());
 }
+
+const PUSH: &str = r#"
+[app.notifications.push]
+apns_environment = "production"
+apple_background = true
+fcm = { project_id = "myos-prod", application_id = "1:123456789012:android:abcdef", api_key = { env = "MYOS_FCM_API_KEY" }, sender_id = "123456789012" }
+"#;
+
+#[test]
+fn push_settings_reach_apple_and_android_outputs() {
+    let notifications = parse(PUSH).unwrap();
+    let push = notifications.push().unwrap();
+    assert_eq!(push.apns_environment, ApnsEnvironment::Production);
+    assert!(push.apple_background);
+    assert_eq!(
+        notifications.entitlements().get("aps-environment"),
+        Some(&PlistValue::from("production"))
+    );
+    assert_eq!(
+        notifications.info_plist().get("UIBackgroundModes"),
+        Some(&PlistValue::Array(vec!["remote-notification".into()]))
+    );
+    let fcm = push.fcm.as_ref().unwrap();
+    let mut env = |name: &str| (name == "MYOS_FCM_API_KEY").then(|| "AIzaTest_key-1".to_owned());
+    let xml = fcm.render_android(&mut env).unwrap();
+    assert!(xml.contains(
+        r#"<string name="google_app_id" translatable="false">1:123456789012:android:abcdef</string>"#
+    ));
+    assert!(
+        xml.contains(
+            r#"<string name="google_api_key" translatable="false">AIzaTest_key-1</string>"#
+        )
+    );
+    assert!(xml.contains(r#"<string name="project_id" translatable="false">myos-prod</string>"#));
+    assert!(xml.contains(
+        r#"<string name="gcm_defaultSenderId" translatable="false">123456789012</string>"#
+    ));
+    let mut unset = |_: &str| None;
+    assert!(matches!(
+        fcm.render_android(&mut unset),
+        Err(ManifestError::EnvUnset { .. })
+    ));
+    let mut hostile = |_: &str| Some("<script>".to_owned());
+    assert!(matches!(
+        fcm.render_android(&mut hostile),
+        Err(ManifestError::InvalidValue { .. })
+    ));
+}
+
+#[test]
+fn push_defaults_and_rejections() {
+    let notifications = parse("[app.notifications.push]\n").unwrap();
+    assert_eq!(
+        notifications.entitlements().get("aps-environment"),
+        Some(&PlistValue::from("development"))
+    );
+    assert!(
+        notifications
+            .info_plist()
+            .get("UIBackgroundModes")
+            .is_none()
+    );
+    assert!(parse("[app.notifications.push]\napns_environment = \"staging\"\n").is_err());
+    assert!(parse("[app.notifications.push]\nfcm = { project_id = \"p\" }\n").is_err());
+    assert!(parse("[app.notifications.push]\nbogus = 1\n").is_err());
+    // Without the table, no aps-environment.
+    assert!(
+        parse("[app.notifications]\n")
+            .unwrap()
+            .entitlements()
+            .get("aps-environment")
+            .is_none()
+    );
+}

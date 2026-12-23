@@ -45,7 +45,7 @@ use crate::launcher_actions::LauncherActions;
 use crate::manifest::{IstmoToml, Manifest, PluginEntry};
 use crate::native_deps::{NativeDeps, SwiftRepository};
 use crate::notifications::{
-    AppNotifications, NotificationsError, PLUGIN_ID as NOTIFICATIONS_PLUGIN_ID,
+    AppNotifications, NotificationsError, PLUGIN_ID as NOTIFICATIONS_PLUGIN_ID, PUSH_PLUGIN_ID,
 };
 use crate::plugin_registry::{
     KOTLIN_REGISTRY_PACKAGE, RegistryEntry, generate_swift_app_entry,
@@ -958,6 +958,23 @@ fn sync_android_project(
             conflict.discarded.join(", "),
         );
     }
+    let fcm_linked = dep_manifests_by_links.iter().any(|(_, manifest)| {
+        manifest
+            .native_deps
+            .gradle_entries()
+            .any(|dep| dep.coord.artifact == "firebase-messaging")
+            && manifest.plugins.iter().any(|p| p.id == PUSH_PLUGIN_ID)
+    });
+    warn_push_setup(
+        links_plugin(dep_manifests_by_links, PUSH_PLUGIN_ID),
+        notifications,
+    );
+    if fcm_linked && notifications.push().is_none_or(|p| p.fcm.is_none()) {
+        crate::directive::warning(
+            "istmo-notifications `push-fcm` is on but [app.notifications.push] fcm is missing: \
+             Firebase never starts and `register` fails with NotConfigured",
+        );
+    }
     if !notifications.is_empty() && !links_plugin(dep_manifests_by_links, NOTIFICATIONS_PLUGIN_ID) {
         crate::directive::warning(
             "[app.notifications] / [[app.notification_channel]] are read by \
@@ -985,6 +1002,22 @@ fn sync_android_project(
     report_notifications(project.write_notifications(notifications, monochrome));
     if let Err(err) = associated_domains.write_android_resources(&project.res_dir()) {
         crate::directive::warning(&format!("writing the asset statements resource: {err}"));
+    }
+}
+
+/// `[app.notifications.push]` without the push contract, or the push
+/// contract without the table (Apple needs its `aps-environment`).
+fn warn_push_setup(push_linked: bool, notifications: &AppNotifications) {
+    match (push_linked, notifications.push().is_some()) {
+        (false, true) => crate::directive::warning(
+            "[app.notifications.push] is read by istmo-notifications' `push` feature: \
+             enable it, or the table has no effect",
+        ),
+        (true, false) => crate::directive::warning(
+            "istmo-notifications `push` is on without [app.notifications.push]: Apple builds \
+             get no aps-environment entitlement and APNs registration fails",
+        ),
+        _ => {}
     }
 }
 
@@ -1087,6 +1120,12 @@ fn sync_ios_project(project: &IosProject, sync: &IosSync<'_>) {
             swift_packages: sync.swift_packages,
             extensions: sync.extensions,
         },
+    );
+    warn_push_setup(
+        sync.dep_manifests
+            .iter()
+            .any(|m| m.plugins.iter().any(|p| p.id == PUSH_PLUGIN_ID)),
+        sync.notifications,
     );
     let info_plist = project.root().join(project.app_dir()).join("Info.plist");
     if let Ok(source) = fs::read_to_string(&info_plist) {
