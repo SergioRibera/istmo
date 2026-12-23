@@ -493,6 +493,13 @@ Android or iOS):
   (`SocketBypassConfig::loosen_rp_filter`): a strict IPv4 reverse path
   filter, which drops the replies, goes loose for the bypass's lifetime,
   journaled and restored.
+- `desktop::RouteGuard` (opt-in): while the tunnel holds the default route, only
+  the ranges listed (the private ones, or none) may use the local
+  network's routes; a hostile access point that hands out a public range
+  or pushes routes over DHCP takes nothing out of the tunnel. Policy
+  rules by destination on Linux (journaled); more specific routes that
+  follow the host's on macOS and Windows, where single-address routes are
+  not covered.
 - `desktop::SystemDns`: split DNS and the default resolver through
   systemd-resolved, NetworkManager, openresolv, Debian resolvconf or
   `/etc/resolv.conf` on Linux, `/etc/resolver` and the dynamic store on

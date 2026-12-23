@@ -92,6 +92,24 @@ impl IpPrefix {
         }
     }
 
+    /// Whether `addr` is in the prefix; never across families.
+    #[must_use]
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        self.is_ipv6() == addr.is_ipv6()
+            && Self {
+                addr,
+                len: self.len,
+            }
+            .network()
+                == self.network()
+    }
+
+    /// Whether every address of `other` is in the prefix.
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        self.len <= other.len && self.contains(other.addr)
+    }
+
     /// The prefix with the host bits cleared.
     #[must_use]
     pub fn truncated(&self) -> Self {
@@ -189,6 +207,11 @@ mod tests {
         let all: IpPrefix = "::/0".parse().unwrap();
         assert!(all.is_default());
         assert_eq!(all.mask(), "::".parse::<IpAddr>().unwrap());
+        assert!(p.contains("100.127.0.1".parse().unwrap()));
+        assert!(!p.contains("100.128.0.1".parse().unwrap()));
+        assert!(!all.contains("10.0.0.1".parse().unwrap()));
+        assert!(p.covers(&"100.64.8.0/24".parse().unwrap()));
+        assert!(!p.covers(&"100.0.0.0/8".parse().unwrap()));
         assert!(matches!(
             "10.0.0.0/33".parse::<IpPrefix>(),
             Err(PrefixError::TooLong { len: 33, .. })

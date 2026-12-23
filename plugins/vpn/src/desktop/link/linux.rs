@@ -18,29 +18,36 @@ use netlink_packet_route::link::LinkMessage;
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
-use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
+use netlink_packet_route::rule::{RuleAction as KernelAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::tc::{TcAttribute, TcHandle, TcMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::protocols::NETLINK_ROUTE;
 use netlink_sys::{Socket, SocketAddr};
 
-use super::DefaultRoute;
+use super::{DefaultRoute, LinkError};
 pub(super) use crate::desktop::tun::unix::set_up as link_up;
 use crate::desktop::{Interface, IpPrefix};
 
-/// A policy routing rule for packets carrying a firewall mark
-/// (`ip rule add fwmark <mark> …`), matched on the whole mark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MarkRule {
-    pub(crate) ipv6: bool,
+/// A policy routing rule (`ip rule add …`), ordered as the kernel tries
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PolicyRule {
     pub(crate) priority: u32,
-    pub(crate) mark: u32,
-    pub(crate) action: MarkAction,
+    pub(crate) ipv6: bool,
+    /// Only packets carrying this firewall mark, matched on the whole mark.
+    pub(crate) mark: Option<u32>,
+    /// Only packets to this prefix, of the rule's family.
+    pub(crate) to: Option<IpPrefix>,
+    pub(crate) action: RuleAction,
 }
 
-/// What a [`MarkRule`] does with the packets it matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MarkAction {
+/// A removal of a rule that keeps succeeding stops after this many: the
+/// kernel keeps duplicate rules, and a crashed run may have left a few.
+const MAX_DUPLICATES: usize = 16;
+
+/// What a [`PolicyRule`] does with the packets it matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RuleAction {
     /// Looks `table` up, ignoring the routes whose prefix is
     /// `suppress_prefix_len` bits long or shorter.
     Lookup {
@@ -186,7 +193,7 @@ impl Backend {
 
     /// Adds `rule`. The kernel keeps duplicates, so callers remove an
     /// identical rule first.
-    pub(crate) fn add_rule(&mut self, rule: &MarkRule) -> io::Result<()> {
+    pub(crate) fn add_rule(&mut self, rule: &PolicyRule) -> io::Result<()> {
         self.request(
             RouteNetlinkMessage::NewRule(rule_message(rule)),
             NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
@@ -194,11 +201,25 @@ impl Backend {
     }
 
     /// Removes one rule identical to `rule`; `NotFound` when there is none.
-    pub(crate) fn remove_rule(&mut self, rule: &MarkRule) -> io::Result<()> {
+    pub(crate) fn remove_rule(&mut self, rule: &PolicyRule) -> io::Result<()> {
         self.request(
             RouteNetlinkMessage::DelRule(rule_message(rule)),
             NLM_F_REQUEST | NLM_F_ACK,
         )
+    }
+
+    /// Removes `rule` and its duplicates; fine when there is none.
+    pub(crate) fn remove_every_rule(&mut self, rule: &PolicyRule) -> Result<(), LinkError> {
+        for _ in 0..MAX_DUPLICATES {
+            match self.remove_rule(rule) {
+                Ok(()) => {}
+                Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(source) => {
+                    return Err(LinkError::os("remove routing rule", rule.priority, source));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Default routes of the main table for one family.
@@ -475,7 +496,7 @@ fn route_message_in(
 }
 
 /// `RTM_NEWRULE` / `RTM_DELRULE` body for `rule`.
-fn rule_message(rule: &MarkRule) -> RuleMessage {
+fn rule_message(rule: &PolicyRule) -> RuleMessage {
     let mut message = RuleMessage::default();
     message.header.family = if rule.ipv6 {
         AddressFamily::Inet6
@@ -485,14 +506,22 @@ fn rule_message(rule: &MarkRule) -> RuleMessage {
     message
         .attributes
         .push(RuleAttribute::Priority(rule.priority));
-    message.attributes.push(RuleAttribute::FwMark(rule.mark));
-    message.attributes.push(RuleAttribute::FwMask(u32::MAX));
+    if let Some(mark) = rule.mark {
+        message.attributes.push(RuleAttribute::FwMark(mark));
+        message.attributes.push(RuleAttribute::FwMask(u32::MAX));
+    }
+    if let Some(to) = rule.to {
+        message.header.dst_len = to.prefix_len();
+        message
+            .attributes
+            .push(RuleAttribute::Destination(to.network()));
+    }
     match rule.action {
-        MarkAction::Lookup {
+        RuleAction::Lookup {
             table,
             suppress_prefix_len,
         } => {
-            message.header.action = RuleAction::ToTable;
+            message.header.action = KernelAction::ToTable;
             message.header.table = table_byte(table);
             message.attributes.push(RuleAttribute::Table(table));
             if let Some(len) = suppress_prefix_len {
@@ -501,7 +530,7 @@ fn rule_message(rule: &MarkRule) -> RuleMessage {
                     .push(RuleAttribute::SuppressPrefixLen(len));
             }
         }
-        MarkAction::Unreachable => message.header.action = RuleAction::Unreachable,
+        RuleAction::Unreachable => message.header.action = KernelAction::Unreachable,
     }
     message
 }
@@ -592,18 +621,19 @@ mod tests {
     }
 
     #[test]
-    fn builds_mark_rules() {
-        let lookup = rule_message(&MarkRule {
+    fn builds_policy_rules() {
+        let lookup = rule_message(&PolicyRule {
             ipv6: true,
             priority: 5100,
-            mark: 0x6973_7670,
-            action: MarkAction::Lookup {
+            mark: Some(0x6973_7670),
+            to: None,
+            action: RuleAction::Lookup {
                 table: MAIN_TABLE,
                 suppress_prefix_len: Some(1),
             },
         });
         assert_eq!(lookup.header.family, AddressFamily::Inet6);
-        assert_eq!(lookup.header.action, RuleAction::ToTable);
+        assert_eq!(lookup.header.action, KernelAction::ToTable);
         assert_eq!(lookup.header.table, RouteHeader::RT_TABLE_MAIN);
         for attribute in [
             RuleAttribute::Priority(5100),
@@ -614,14 +644,21 @@ mod tests {
         ] {
             assert!(lookup.attributes.contains(&attribute), "{attribute:?}");
         }
-        let unreachable = rule_message(&MarkRule {
+        let unreachable = rule_message(&PolicyRule {
             ipv6: false,
             priority: 5102,
-            mark: 7,
-            action: MarkAction::Unreachable,
+            mark: None,
+            to: Some("10.9.8.7/8".parse().unwrap()),
+            action: RuleAction::Unreachable,
         });
         assert_eq!(unreachable.header.family, AddressFamily::Inet);
-        assert_eq!(unreachable.header.action, RuleAction::Unreachable);
+        assert_eq!(unreachable.header.action, KernelAction::Unreachable);
+        assert_eq!(unreachable.header.dst_len, 8);
+        assert!(
+            unreachable
+                .attributes
+                .contains(&RuleAttribute::Destination("10.0.0.0".parse().unwrap()))
+        );
         assert!(
             !unreachable
                 .attributes

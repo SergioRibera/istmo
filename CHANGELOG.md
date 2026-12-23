@@ -56,6 +56,10 @@
 
 ### Added
 
+- `istmo-vpn` `desktop::RouteGuard` / `RouteGuardConfig`: keeps every
+  destination but the listed ranges in a tunnel that holds the default
+  route, whatever routes the local network gave the host. Also
+  `IpPrefix::contains` and `IpPrefix::covers`.
 - `istmo.soft_keyboard`: text typed on Android's on-screen keyboard.
   winit drops `GameActivity`'s text input state, through which keyboards
   such as Gboard deliver letters; `IstmoGameActivity` now publishes every

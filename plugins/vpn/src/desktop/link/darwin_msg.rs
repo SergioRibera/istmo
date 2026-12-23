@@ -42,6 +42,10 @@ const RTF_UP: i32 = 0x1;
 const RTF_GATEWAY: i32 = 0x2;
 const RTF_HOST: i32 = 0x4;
 const RTF_STATIC: i32 = 0x800;
+/// Flags of routes the kernel made for one neighbor or bound to one
+/// interface's sockets, which take no other traffic: `RTF_HOST`,
+/// `RTF_LLINFO`, `RTF_WASCLONED`, `RTF_IFSCOPE`.
+const RTF_NOT_SHARED: i32 = RTF_HOST | 0x400 | 0x2_0000 | 0x100_0000;
 const RTA_DST: i32 = 0x1;
 const RTA_GATEWAY: i32 = 0x2;
 const RTA_NETMASK: i32 = 0x4;
@@ -290,6 +294,63 @@ pub(crate) fn parse_reply(bytes: &[u8]) -> Option<RouteReply> {
     })
 }
 
+/// The interface index and destination of each network route in a
+/// `NET_RT_DUMP`; damaged messages end it.
+pub(crate) fn parse_dump(mut bytes: &[u8]) -> impl Iterator<Item = (u16, IpPrefix)> {
+    std::iter::from_fn(move || {
+        let len = usize::from(u16::from_ne_bytes([*bytes.first()?, *bytes.get(1)?]));
+        if len < RT_MSGHDR {
+            return None;
+        }
+        let (message, rest) = bytes.split_at_checked(len)?;
+        bytes = rest;
+        Some(network_route(message))
+    })
+    .flatten()
+}
+
+/// The interface index and destination of one routing message, `None` for
+/// a single address or a route that only some sockets use.
+fn network_route(message: &[u8]) -> Option<(u16, IpPrefix)> {
+    let index = u16::from_ne_bytes([message[4], message[5]]);
+    let addrs = i32_at(message, 12)?;
+    if i32_at(message, 8)? & RTF_NOT_SHARED != 0 || addrs & RTA_DST == 0 {
+        return None;
+    }
+    let destination = message.get(RT_MSGHDR..)?;
+    let mut offset = 0;
+    let mut mask: &[u8] = &[];
+    for bit in 0..3 {
+        if addrs & (1 << bit) == 0 {
+            continue;
+        }
+        let sockaddr = destination.get(offset..)?;
+        let len = usize::from(*sockaddr.first()?);
+        if 1 << bit == RTA_NETMASK {
+            mask = sockaddr.get(..len)?;
+        }
+        offset += roundup(len);
+    }
+    // The kernel cuts a netmask after its last byte that is not zero.
+    let ones = |from: usize| -> u8 {
+        let bits: u32 = mask.iter().skip(from).map(|byte| byte.count_ones()).sum();
+        u8::try_from(bits).unwrap_or(u8::MAX)
+    };
+    let (addr, len) = match *destination.get(1)? {
+        AF_INET => {
+            let octets: [u8; 4] = destination.get(4..8)?.try_into().ok()?;
+            (IpAddr::V4(octets.into()), ones(4))
+        }
+        AF_INET6 => {
+            let octets: [u8; 16] = destination.get(8..24)?.try_into().ok()?;
+            (IpAddr::V6(octets.into()), ones(8))
+        }
+        _ => return None,
+    };
+    let route = IpPrefix::new(addr, len).ok()?;
+    Some((index, route.truncated()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +363,35 @@ mod tests {
         assert_eq!(size(SIOCDIFADDR), IFREQ);
         assert_eq!(size(SIOCAIFADDR_IN6), IN6_ALIASREQ);
         assert_eq!(size(SIOCDIFADDR_IN6), IN6_IFREQ);
+    }
+
+    #[test]
+    fn dumps_list_network_routes() {
+        let route =
+            |index, text: &str| route_message(RTM_GET, 1, 2, index, text.parse().unwrap(), None);
+        let mut dump = route(4, "203.0.113.0/24");
+        // As the kernel writes it: the mask cut after its last byte.
+        let mut cut = route(5, "10.0.0.0/8");
+        let mask = cut.len() - SOCKADDR_IN;
+        cut.truncate(mask + 8);
+        cut[mask] = 5;
+        let len = u16::try_from(cut.len()).unwrap();
+        cut[..2].copy_from_slice(&len.to_ne_bytes());
+        dump.extend(cut);
+        dump.extend(route(4, "203.0.113.9/32"));
+        dump.extend(route(6, "2001:db8::/64"));
+        let routes: Vec<_> = parse_dump(&dump)
+            .map(|(index, route)| (index, route.to_string()))
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                (4, "203.0.113.0/24".to_owned()),
+                (5, "10.0.0.0/8".to_owned()),
+                (6, "2001:db8::/64".to_owned()),
+            ]
+        );
+        assert_eq!(parse_dump(&dump[..RT_MSGHDR]).count(), 0);
     }
 
     #[test]

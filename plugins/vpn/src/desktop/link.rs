@@ -30,8 +30,10 @@ use macos as imp;
 #[cfg(target_os = "windows")]
 use windows as imp;
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) use imp::Backend as Routes;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Backend as Rtnetlink, MarkAction, MarkRule};
+pub(crate) use linux::{Backend as Rtnetlink, PolicyRule, RuleAction};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::route_socket;
 

@@ -24,7 +24,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 use super::{Gateways, Record, RpFilterChange, SocketBypassConfig};
-use crate::desktop::link::{LinkError, MarkAction, MarkRule, Rtnetlink};
+use crate::desktop::link::{LinkError, PolicyRule, Rtnetlink, RuleAction};
 use crate::desktop::{Interface, IpPrefix, Journal};
 
 /// Linux binds no socket to an interface: the mark follows the table.
@@ -36,10 +36,6 @@ const MAIN_TABLE: u32 = 254;
 /// The rule that hides routes this short or shorter: the default routes
 /// and the tunnel's `/1` halves.
 const SUPPRESS_PREFIX_LEN: u32 = 1;
-
-/// A removal of a rule that keeps succeeding stops after this many: the
-/// kernel keeps duplicate rules, and a crashed run may have left a few.
-const MAX_DUPLICATES: usize = 16;
 
 /// The IPv4 per-interface switches; `rp_filter` lives in each.
 const IPV4_CONF: &str = "/proc/sys/net/ipv4/conf";
@@ -82,32 +78,33 @@ impl TableRoute {
 }
 
 /// The rules of `config`, both families, in the order they are added.
-fn rules(config: &SocketBypassConfig) -> Vec<MarkRule> {
+fn rules(config: &SocketBypassConfig) -> Vec<PolicyRule> {
     let mark = config.mark.get();
     [false, true]
         .into_iter()
         .flat_map(|ipv6| {
             [
-                (config.priority + 2, MarkAction::Unreachable),
+                (config.priority + 2, RuleAction::Unreachable),
                 (
                     config.priority + 1,
-                    MarkAction::Lookup {
+                    RuleAction::Lookup {
                         table: config.table,
                         suppress_prefix_len: None,
                     },
                 ),
                 (
                     config.priority,
-                    MarkAction::Lookup {
+                    RuleAction::Lookup {
                         table: MAIN_TABLE,
                         suppress_prefix_len: Some(SUPPRESS_PREFIX_LEN),
                     },
                 ),
             ]
-            .map(|(priority, action)| MarkRule {
+            .map(|(priority, action)| PolicyRule {
                 ipv6,
                 priority,
-                mark,
+                mark: Some(mark),
+                to: None,
                 action,
             })
         })
@@ -159,8 +156,8 @@ impl Bypass {
     }
 
     /// Adds `rule` once, removing copies a previous run left first.
-    fn add_rule(&mut self, rule: &MarkRule) -> Result<(), LinkError> {
-        remove_all(&mut self.backend, rule)?;
+    fn add_rule(&mut self, rule: &PolicyRule) -> Result<(), LinkError> {
+        self.backend.remove_every_rule(rule)?;
         self.backend
             .add_rule(rule)
             .map_err(|source| LinkError::os("add socket bypass rule", rule.priority, source))
@@ -409,7 +406,7 @@ fn remove_everything(
 ) -> Result<(), LinkError> {
     let mut first = None;
     for rule in rules(config).iter().rev() {
-        if let Err(error) = remove_all(backend, rule) {
+        if let Err(error) = backend.remove_every_rule(rule) {
             tracing::warn!(%error, "cannot remove a socket bypass rule");
             first.get_or_insert(error);
         }
@@ -420,24 +417,6 @@ fn remove_everything(
         first.get_or_insert(error);
     }
     first.map_or(Ok(()), Err)
-}
-
-/// Removes `rule` and its duplicates.
-fn remove_all(backend: &mut Rtnetlink, rule: &MarkRule) -> Result<(), LinkError> {
-    for _ in 0..MAX_DUPLICATES {
-        match backend.remove_rule(rule) {
-            Ok(()) => {}
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(source) => {
-                return Err(LinkError::os(
-                    "remove socket bypass rule",
-                    rule.priority,
-                    source,
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// `size_of::<T>()` as a `socklen_t`.
@@ -466,17 +445,17 @@ mod tests {
                 family.iter().map(|rule| rule.priority).collect::<Vec<_>>(),
                 [302, 301, 300]
             );
-            assert_eq!(family[0].action, MarkAction::Unreachable);
+            assert_eq!(family[0].action, RuleAction::Unreachable);
             assert_eq!(
                 family[1].action,
-                MarkAction::Lookup {
+                RuleAction::Lookup {
                     table: 1000,
                     suppress_prefix_len: None
                 }
             );
             assert_eq!(
                 family[2].action,
-                MarkAction::Lookup {
+                RuleAction::Lookup {
                     table: MAIN_TABLE,
                     suppress_prefix_len: Some(1)
                 }
@@ -485,7 +464,7 @@ mod tests {
         assert!(
             rules
                 .iter()
-                .all(|rule| rule.mark == config.firewall_mark().get())
+                .all(|rule| rule.mark == Some(config.firewall_mark().get()))
         );
     }
 }

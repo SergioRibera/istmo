@@ -16,6 +16,7 @@
 //! | [`Tun`] | `/dev/net/tun`, `IFF_VNET_HDR` offloads (TSO4/6, USO4/6, checksum), multi-queue | `utun` kernel control | Wintun (`wintun.dll`) ring buffers |
 //! | [`LinkSetup`] | rtnetlink | `ioctl` (`SIOCAIFADDR`, `SIOCAIFADDR_IN6`), routing socket | IP Helper |
 //! | [`SocketBypass`] | `SO_MARK`, policy routing rules and a table of its own | `IP_BOUND_IF` / `IPV6_BOUND_IF` | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` |
+//! | [`RouteGuard`] | policy routing rules by destination and a table of its own | more specific routes | more specific routes |
 //! | [`Forwarding`] | sysctls, nftables or iptables (NAT and guards) | sysctls, `pf` anchor | interface forwarding, Windows NAT |
 //! | [`SystemDns`] | systemd-resolved, `NetworkManager`, resolvconf (openresolv / Debian), static `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT, interface name servers |
 //! | [`NetworkInterfaces`] | rtnetlink `RTM_GETLINK` / `RTM_GETADDR` dumps | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
@@ -85,6 +86,7 @@
 mod bypass;
 mod dns;
 mod forward;
+mod guard;
 mod interfaces;
 mod journal;
 mod link;
@@ -102,6 +104,7 @@ pub use dns::{
     DnsBackend, DnsError, DnsRouting, DnsWatcher, Enforcement, SplitFallback, SystemDns,
 };
 pub use forward::{Forwarding, ForwardingBackend, ForwardingConfig, ForwardingError};
+pub use guard::{RouteGuard, RouteGuardConfig};
 pub use interfaces::{
     AddressScope, CandidateFilter, EndpointCandidate, InterfaceAddress, InterfacesError,
     NetworkInterface, NetworkInterfaces,

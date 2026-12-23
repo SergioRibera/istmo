@@ -3,6 +3,7 @@
 //! on-link through the adapter), keyed by the adapter's LUID. A Wintun
 //! adapter is always up.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -24,7 +25,7 @@ use crate::desktop::{Interface, IpPrefix};
 
 /// Stateless: every call goes straight to IP Helper.
 #[derive(Debug)]
-pub(super) struct Backend;
+pub(crate) struct Backend;
 
 /// A Wintun adapter is up from creation.
 #[expect(clippy::unnecessary_wraps, reason = "same signature on every platform")]
@@ -120,7 +121,7 @@ fn route_row(
 )]
 impl Backend {
     #[expect(clippy::unnecessary_wraps, reason = "same signature on every platform")]
-    pub(super) const fn open() -> io::Result<Self> {
+    pub(crate) const fn open() -> io::Result<Self> {
         Ok(Self)
     }
 
@@ -147,7 +148,7 @@ impl Backend {
         win32(unsafe { DeleteUnicastIpAddressEntry(&raw const row) })
     }
 
-    pub(super) fn add_route(
+    pub(crate) fn add_route(
         &mut self,
         interface: &Interface,
         route: IpPrefix,
@@ -161,7 +162,7 @@ impl Backend {
         }
     }
 
-    pub(super) fn remove_route(
+    pub(crate) fn remove_route(
         &mut self,
         interface: &Interface,
         route: IpPrefix,
@@ -172,35 +173,64 @@ impl Backend {
         win32(unsafe { DeleteIpForwardEntry2(&raw const row) })
     }
 
+    /// The destinations of every other interface's routes, both families.
+    /// Single addresses are left out: Windows keeps one for each of the
+    /// host's own addresses.
+    pub(crate) fn routes_outside(&mut self, tunnel: &Interface) -> io::Result<BTreeSet<IpPrefix>> {
+        let mut routes = BTreeSet::new();
+        for family in [AF_INET, AF_INET6] {
+            each_route(family, |row| {
+                // SAFETY: a LUID is plain data; `Value` views all of it.
+                let luid = unsafe { row.InterfaceLuid.Value };
+                if luid == tunnel.luid() {
+                    return;
+                }
+                let prefix = &row.DestinationPrefix;
+                let route = ip_of(&prefix.Prefix)
+                    .and_then(|ip| IpPrefix::new(ip, prefix.PrefixLength).ok())
+                    .filter(|route| *route != IpPrefix::host(route.addr()));
+                routes.extend(route.map(|route| route.truncated()));
+            })?;
+        }
+        Ok(routes)
+    }
+
     /// Every default route of one family, with its effective metric
     /// (route metric plus interface metric).
     pub(super) fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>> {
         let family = if ipv6 { AF_INET6 } else { AF_INET };
-        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-        // SAFETY: `table` receives a table the call allocates.
-        win32(unsafe { GetIpForwardTable2(family, &raw mut table) })?;
         let mut routes = Vec::new();
-        // SAFETY: on success `table` points to `NumEntries` rows, valid
-        // until FreeMibTable.
-        unsafe {
-            let count = usize::try_from((*table).NumEntries).unwrap_or(0);
-            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
-            for row in rows {
-                if row.DestinationPrefix.PrefixLength != 0 {
-                    continue;
-                }
-                routes.push(DefaultRoute {
-                    index: row.InterfaceIndex,
-                    gateway: next_hop(&row.NextHop),
-                    metric: row
-                        .Metric
-                        .saturating_add(interface_metric(row.InterfaceLuid, family)),
-                });
+        each_route(family, |row| {
+            if row.DestinationPrefix.PrefixLength != 0 {
+                return;
             }
-            FreeMibTable(table.cast());
-        }
+            routes.push(DefaultRoute {
+                index: row.InterfaceIndex,
+                gateway: next_hop(&row.NextHop),
+                metric: row
+                    .Metric
+                    .saturating_add(interface_metric(row.InterfaceLuid, family)),
+            });
+        })?;
         Ok(routes)
     }
+}
+
+/// Runs `visit` on every route of `family`.
+fn each_route(family: ADDRESS_FAMILY, visit: impl FnMut(&MIB_IPFORWARD_ROW2)) -> io::Result<()> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: `table` receives a table the call allocates.
+    win32(unsafe { GetIpForwardTable2(family, &raw mut table) })?;
+    // SAFETY: on success `table` points to `NumEntries` rows, valid until
+    // FreeMibTable.
+    unsafe {
+        let count = usize::try_from((*table).NumEntries).unwrap_or(0);
+        std::slice::from_raw_parts((*table).Table.as_ptr(), count)
+            .iter()
+            .for_each(visit);
+        FreeMibTable(table.cast());
+    }
+    Ok(())
 }
 
 /// The interface metric of `luid` for `family` (0 when unknown).
@@ -220,18 +250,24 @@ fn interface_metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> u32 {
 
 /// The gateway in a next hop, `None` when unspecified (on-link).
 fn next_hop(hop: &SOCKADDR_INET) -> Option<IpAddr> {
+    ip_of(hop).filter(|ip| !ip.is_unspecified())
+}
+
+/// The address in `hop`, `None` for another family.
+fn ip_of(hop: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: `si_family` is the shared first field of every variant.
     let family = unsafe { hop.si_family };
-    let ip = if family == AF_INET {
+    if family == AF_INET {
         // SAFETY: an AF_INET next hop is the Ipv4 variant.
-        IpAddr::V4(Ipv4Addr::from(
+        Some(IpAddr::V4(Ipv4Addr::from(
             unsafe { hop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes(),
-        ))
+        )))
     } else if family == AF_INET6 {
         // SAFETY: an AF_INET6 next hop is the Ipv6 variant.
-        IpAddr::V6(Ipv6Addr::from(unsafe { hop.Ipv6.sin6_addr.u.Byte }))
+        Some(IpAddr::V6(Ipv6Addr::from(unsafe {
+            hop.Ipv6.sin6_addr.u.Byte
+        })))
     } else {
-        return None;
-    };
-    (!ip.is_unspecified()).then_some(ip)
+        None
+    }
 }

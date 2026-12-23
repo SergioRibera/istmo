@@ -32,7 +32,8 @@ use istmo_vpn::desktop::packet::{Coalescer, GsoKind, IpHeader, VNET_HDR_LEN, Vir
 use istmo_vpn::desktop::{
     AddressScope, BypassChange, CandidateFilter, FrameFormat, Gateway, Interface, InterfaceAddress,
     IpPrefix, Journal, LinkConfig, LinkSetup, NetworkInterfaces, NetworkMonitor, QueueDiscipline,
-    Recovered, SocketBypass, SocketBypassConfig, Tun, TunConfig, TunQueue,
+    Recovered, RouteGuard, RouteGuardConfig, SocketBypass, SocketBypassConfig, Tun, TunConfig,
+    TunQueue,
 };
 
 const ENV: &str = "ISTMO_VPN_IN_NETNS";
@@ -976,6 +977,153 @@ fn marked_sockets_bypass_a_full_tunnel() {
     assert!(!tunneled(&mut queue, outside4, b"marked-2"));
 
     socket_bypass_cleanup_and_recovery(bypass, &interface, &config, &journal);
+    async_io::block_on(link.cleanup()).unwrap();
+}
+
+/// `ip [-6] rule show` lines of the guard's priorities.
+fn guard_rules(config: &RouteGuardConfig) -> usize {
+    ["-4", "-6"]
+        .into_iter()
+        .map(|family| {
+            let out = Command::new("ip")
+                .args([family, "rule", "show"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| {
+                    (config.rule_priority()..config.rule_priority() + 3)
+                        .any(|priority| line.starts_with(&format!("{priority}:")))
+                })
+                .count()
+        })
+        .sum()
+}
+
+/// Whether the route to each destination goes through `device`.
+fn all_through(device: &str, destinations: &[&str]) {
+    for destination in destinations {
+        let route = route_get(destination);
+        assert!(
+            route.contains(&format!("dev {device} ")),
+            "{destination} should use {device}: {route}"
+        );
+    }
+}
+
+#[test]
+fn a_hostile_local_network_takes_nothing_out_of_the_tunnel() {
+    if !in_netns("a_hostile_local_network_takes_nothing_out_of_the_tunnel") {
+        return;
+    }
+    ip("link set lo up");
+    // An access point that hands out public addresses, pushes routes to
+    // others and to the mesh, and also has a private subnet.
+    underlay_with_gateway("phys0", "phys0p", 1, "192.0.2.1", "2001:db8:1::1");
+    ip("route add default via 192.0.2.1 dev phys0");
+    ip("-6 route add default via 2001:db8:1::1 dev phys0");
+    ip("addr add 192.168.1.20/24 dev phys0");
+    ip("-6 addr add fd99::20/64 dev phys0 nodad");
+    ip("route add 198.51.100.0/24 via 192.0.2.1 dev phys0");
+    ip("route add 203.0.113.9/32 via 192.0.2.1 dev phys0");
+    ip("route add 10.77.0.128/25 via 192.0.2.1 dev phys0");
+    ip("-6 route add 2001:db8:bad::/48 via 2001:db8:1::1 dev phys0");
+    let public = [
+        "192.0.2.77",
+        "198.51.100.7",
+        "203.0.113.9",
+        "2001:db8:1::77",
+        "2001:db8:bad::7",
+        "9.9.9.9",
+    ];
+    let lan = ["192.168.1.1", "fd99::1"];
+
+    let tun = Tun::create(&TunConfig::default().name("guard%d").offload(false)).unwrap();
+    let (interface, mut queues) = tun.into_parts();
+    let mut queue = queues.pop().unwrap();
+    let full = config()
+        .route("0.0.0.0/0".parse().unwrap())
+        .route("::/0".parse().unwrap());
+    let link =
+        async_io::block_on(LinkSetup::apply(&interface, &full, journal("guard-link"))).unwrap();
+    let bypass_config = SocketBypassConfig::default();
+    let bypass = async_io::block_on(SocketBypass::new(
+        &interface,
+        &bypass_config,
+        journal("guard-bypass"),
+    ))
+    .unwrap();
+    // Without the guard the access point gets what it claimed.
+    all_through("phys0", &public[..5]);
+    all_through("phys0", &["10.77.0.200"]);
+
+    let mesh = RouteGuardConfig::default()
+        .tunnel("10.77.0.0/24".parse().unwrap())
+        .tunnel("fd77::/64".parse().unwrap());
+    let private = mesh.clone().private_direct();
+    let journal = journal("guard");
+    let mut guard = async_io::block_on(RouteGuard::new(
+        &interface,
+        private.clone(),
+        journal.clone(),
+    ))
+    .unwrap();
+    all_through(interface.name(), &public);
+    all_through(interface.name(), &["10.77.0.200", "fd77::9", "10.1.2.3"]);
+    all_through("phys0", &lan);
+    let mark = bypass_config.firewall_mark().get();
+    all_through(
+        "phys0",
+        &[
+            &format!("198.51.100.7 mark {mark:#x}"),
+            &format!("192.0.2.77 mark {mark:#x}"),
+            // A socket bound to the interface, as a DHCP client's is.
+            "192.0.2.1 oif phys0",
+            "fe80::1 oif phys0",
+        ],
+    );
+
+    // Real datagrams, to an address the access point claims as its own.
+    let phys0 = capture("phys0p");
+    let claimed: IpAddr = "198.51.100.7".parse().unwrap();
+    let plain = UdpSocket::bind("0.0.0.0:0").unwrap();
+    plain.send_to(b"plain", (claimed, 9)).unwrap();
+    assert!(tunneled(&mut queue, claimed, b"plain"));
+    assert_eq!(captured(&phys0, claimed, b"plain"), None);
+
+    // Access to the local network off, and on again.
+    async_io::block_on(guard.update(mesh)).unwrap();
+    all_through(interface.name(), &public);
+    all_through(interface.name(), &lan);
+    assert!(!async_io::block_on(guard.refresh()).unwrap());
+    async_io::block_on(guard.update(private.clone())).unwrap();
+    all_through("phys0", &lan);
+    let rules = guard_rules(&private);
+    assert_eq!(rules, 2 + 6 + 2);
+
+    async_io::block_on(guard.cleanup()).unwrap();
+    assert_eq!(guard_rules(&private), 0);
+    assert!(!journal.path().exists());
+    all_through("phys0", &public[..5]);
+
+    // Crash: the next start replaces what was left; `recover` removes it.
+    for _ in 0..2 {
+        let crashed = async_io::block_on(RouteGuard::new(
+            &interface,
+            private.clone(),
+            journal.clone(),
+        ))
+        .unwrap();
+        std::mem::forget(crashed);
+        assert_eq!(guard_rules(&private), rules);
+    }
+    async_io::block_on(RouteGuard::recover(&journal)).unwrap();
+    assert_eq!(guard_rules(&private), 0);
+    assert_eq!(table_routes(false, private.routing_table()), "");
+    assert_eq!(table_routes(true, private.routing_table()), "");
+    assert!(!journal.path().exists());
+
+    async_io::block_on(bypass.cleanup()).unwrap();
     async_io::block_on(link.cleanup()).unwrap();
 }
 

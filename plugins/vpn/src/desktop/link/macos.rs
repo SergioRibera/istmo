@@ -3,6 +3,7 @@
 //! routes over a `PF_ROUTE` socket, with the interface's link address or a
 //! router as gateway.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -18,7 +19,7 @@ pub(super) use crate::desktop::tun::unix::set_up as link_up;
 
 /// A routing socket (write only) and a sequence counter.
 #[derive(Debug)]
-pub(super) struct Backend {
+pub(crate) struct Backend {
     routes: OwnedFd,
     sequence: i32,
 }
@@ -51,7 +52,7 @@ fn ioctl_bytes(family: libc::c_int, request: u64, bytes: &mut [u8]) -> io::Resul
 }
 
 impl Backend {
-    pub(super) fn open() -> io::Result<Self> {
+    pub(crate) fn open() -> io::Result<Self> {
         let routes = route_socket()?;
         // Replies and other processes' routing messages are not read.
         // SAFETY: `routes` is an open socket.
@@ -108,7 +109,7 @@ impl Backend {
         }
     }
 
-    pub(super) fn add_route(
+    pub(crate) fn add_route(
         &mut self,
         interface: &Interface,
         route: IpPrefix,
@@ -124,7 +125,7 @@ impl Backend {
         }
     }
 
-    pub(super) fn remove_route(
+    pub(crate) fn remove_route(
         &mut self,
         interface: &Interface,
         route: IpPrefix,
@@ -132,6 +133,26 @@ impl Backend {
     ) -> io::Result<()> {
         self.send(RTM_DELETE, interface, route, gateway)
             .map_err(gone)
+    }
+
+    /// The destinations of every other interface's routes, both families
+    /// (a `NET_RT_DUMP` of the kernel's table). Single addresses are left
+    /// out: the kernel makes one for each neighbor it talks to.
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "same signature on every platform"
+    )]
+    pub(crate) fn routes_outside(&mut self, tunnel: &Interface) -> io::Result<BTreeSet<IpPrefix>> {
+        let mut routes = BTreeSet::new();
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            routes.extend(
+                darwin_msg::parse_dump(&route_dump(family)?)
+                    .filter(|(index, _)| u32::from(*index) != tunnel.index())
+                    .map(|(_, route)| route),
+            );
+        }
+        Ok(routes)
     }
 
     /// The exact default route of one family (`RTM_GET` with a zero
@@ -220,6 +241,52 @@ impl Backend {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// The routing messages of every route of `family`.
+fn route_dump(family: libc::c_int) -> io::Result<Vec<u8>> {
+    let mut name = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        family,
+        libc::NET_RT_DUMP,
+        0,
+    ];
+    let mut query = |out: *mut libc::c_void, len: &mut usize| {
+        // SAFETY: `name` holds six elements; `out` is null (only the size
+        // is asked) or writable for `len` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                6,
+                out,
+                std::ptr::from_mut(len),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    loop {
+        let mut len = 0;
+        query(std::ptr::null_mut(), &mut len)?;
+        // Room for routes added between the two calls.
+        len += len / 2 + 1024;
+        let mut dump = vec![0u8; len];
+        match query(dump.as_mut_ptr().cast(), &mut len) {
+            Ok(()) => {
+                dump.truncate(len);
+                return Ok(dump);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
