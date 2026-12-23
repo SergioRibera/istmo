@@ -9,6 +9,10 @@
 #    android.jar (API 34, the compileSdk apps use) plus the AndroidX jars
 #    the plugin's istmo.toml declares (fetched from Google Maven once).
 #    Real SDK classes, not the JVM stubs of check-plugin-native.sh.
+# 3. Android, push features: native/features/push*/android/*.kt with the
+#    push contract's generated Kotlin, against the same jars plus
+#    firebase-messaging and the UnifiedPush connector (and what their
+#    public types extend), every push feature on.
 #
 # usage: plugins/notifications/tests/native/android/check.sh
 #   KOTLINC / KOTLIN    compiler / runner (default `kotlinc` / `kotlin`)
@@ -30,8 +34,10 @@ kotlinc=${KOTLINC:-kotlinc}
 cp=${KOTLIN_CLASSPATH:-}
 
 mkdir "$work/gen"
+mkdir "$work/push-gen"
 for part in types codecs host; do
     cp "$golden/app_notifications_$part.kt.expected" "$work/gen/notifications_$part.kt"
+    cp "$golden/app_push_$part.kt.expected" "$work/push-gen/push_$part.kt"
 done
 
 echo "jvm: calendar rule vectors, coalescer cases, schedule engine and store"
@@ -64,7 +70,15 @@ androidx/lifecycle/lifecycle-viewmodel/2.6.1/aar
 androidx/savedstate/savedstate/1.2.1/aar
 androidx/annotation/annotation-jvm/1.6.0/jar
 androidx/versionedparcelable/versionedparcelable/1.1.1/aar
+com/google/firebase/firebase-messaging/26.0.3/aar
+com/google/firebase/firebase-common/23.0.0/aar
+com/google/firebase/firebase-components/20.0.0/aar
+com/google/android/gms/play-services-tasks/18.4.1/aar
+com/google/android/gms/play-services-basement/18.9.0/aar
+com/google/android/gms/play-services-base/18.9.0/aar
+org/unifiedpush/android/connector/3.3.6/aar
 "
+central=https://repo1.maven.org/maven2
 classpath=$android_jar
 for dep in $deps; do
     path=${dep%/*}
@@ -73,14 +87,16 @@ for dep in $deps; do
     artifact=${path%/*}
     artifact=${artifact##*/}
     jar="$cache/$artifact-$version.jar"
+    repo=$maven
+    case $path in org/unifiedpush/*) repo=$central ;; esac
     if [ ! -f "$jar" ]; then
         echo "fetching $artifact $version"
         if [ "$kind" = aar ]; then
-            curl -fsSL -o "$cache/$artifact-$version.aar" "$maven/$path/$artifact-$version.aar"
+            curl -fsSL -o "$cache/$artifact-$version.aar" "$repo/$path/$artifact-$version.aar"
             unzip -p "$cache/$artifact-$version.aar" classes.jar > "$jar.tmp"
             rm "$cache/$artifact-$version.aar"
         else
-            curl -fsSL -o "$jar.tmp" "$maven/$path/$artifact-$version.jar"
+            curl -fsSL -o "$jar.tmp" "$repo/$path/$artifact-$version.jar"
         fi
         mv "$jar.tmp" "$jar"
     fi
@@ -92,9 +108,20 @@ echo "android: native/android against android.jar $(basename "$(dirname "$androi
 # IstmoActivities.kt needs the games SDK and is left out), then the
 # generated code and the backend against it with warnings as errors.
 runtime_sources=$(find "$runtime" -name "*.kt" ! -name IstmoActivities.kt | sort)
+# IstmoHost.kt names `ExitOnDestroy`, declared in IstmoActivities.kt: the
+# enum alone is copied out of it.
+{
+    echo "package dev.istmo.runtime"
+    sed -n '/^enum class ExitOnDestroy/,/^}/p' "$runtime/IstmoActivities.kt"
+} > "$work/ExitOnDestroy.kt"
 # shellcheck disable=SC2086
-$kotlinc -nowarn -no-jdk -jvm-target 17 -classpath "$classpath${cp:+:$cp}" -d "$work/runtime" $runtime_sources
+$kotlinc -nowarn -no-jdk -jvm-target 17 -classpath "$classpath${cp:+:$cp}" -d "$work/runtime" $runtime_sources "$work/ExitOnDestroy.kt"
 # shellcheck disable=SC2086
 $kotlinc -Werror -no-jdk -jvm-target 17 -classpath "$classpath:$work/runtime${cp:+:$cp}" -d "$work/android" \
     "$work/gen"/*.kt "$native"/*.kt
+echo "android: push features against firebase-messaging and the UnifiedPush connector"
+push_sources=$(find "$plugin/native/features" -path "*/push*/android/*.kt" | sort)
+# shellcheck disable=SC2086
+$kotlinc -Werror -no-jdk -jvm-target 17 -classpath "$classpath:$work/runtime${cp:+:$cp}" -d "$work/push" \
+    "$work/gen"/*.kt "$native"/*.kt "$work/push-gen"/*.kt $push_sources
 echo "istmo.notifications android backend checks pass"

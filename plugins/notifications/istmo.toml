@@ -1,4 +1,4 @@
-[plugin]
+[[plugin]]
 id = "istmo.notifications"
 client_type = "::istmo_notifications::NotificationsClient"
 android_package = "dev.istmo.plugins.notifications"
@@ -33,6 +33,43 @@ version = "1.13.1"
 group = "androidx.activity"
 artifact = "activity"
 version = "1.8.1"
+
+# ---- push: remote push (`istmo.notifications.push`) -----------------------
+# Cargo features `push` (APNs, Web Push, desktop unavailable),
+# `push-fcm` and `push-unifiedpush` (Android providers). Native sources,
+# manifest pieces and the APNs entitlement live in
+# `native/features/<feature>/`.
+[[plugin]]
+id = "istmo.notifications.push"
+client_type = "::istmo_notifications::push::PushNotificationsClient"
+features = ["push"]
+# Its own package: every message type of the crate is generated into
+# each contract's package.
+android_package = "dev.istmo.plugins.notifications.push"
+default_deployment = "local"
+auto_register = true
+# Context-bound like the notifications backend; the UnifiedPush
+# distributor picker goes through the current istmo activity.
+android_backend = "dev.istmo.plugins.notifications.push.PushNotificationsBackendImpl"
+android_backend_arg = "context"
+
+# FCM client only (no Analytics, no other Firebase product). The
+# Firebase values come from the app's `[app.notifications.push.fcm]`,
+# generated as the string resources `FirebaseInitProvider` reads, so
+# neither google-services.json nor the google-services Gradle plugin is
+# needed. Requires minSdk 24.
+[[gradle]]
+features = ["push-fcm"]
+group = "com.google.firebase"
+artifact = "firebase-messaging"
+version = "26.0.3"
+
+# UnifiedPush connector (decrypts RFC 8291 messages itself, through Tink).
+[[gradle]]
+features = ["push-unifiedpush"]
+group = "org.unifiedpush.android"
+artifact = "connector"
+version = "3.3.6"
 
 [min_versions]
 # NotificationCompat covers API 21; newer features (channels 26, promoted

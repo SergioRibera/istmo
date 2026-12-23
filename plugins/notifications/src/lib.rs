@@ -15,6 +15,9 @@
 //!   ([`NotificationImage`]).
 //! * Scheduling once, on an interval or on a calendar rule ([`Trigger`],
 //!   [`CalendarRule`]), with a policy for missed deliveries.
+//! * Remote push, also with the app closed (feature `push`, module
+//!   `push`): APNs, FCM (`push-fcm`), `UnifiedPush` (`push-unifiedpush`)
+//!   and Web Push, shown through the same channels and responses.
 //!
 //! # Hosts
 //!
@@ -60,6 +63,8 @@ pub mod desktop;
 mod fake;
 mod ids;
 mod live;
+#[cfg(feature = "push")]
+pub mod push;
 pub mod render;
 mod responses;
 pub mod schedule;

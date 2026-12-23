@@ -8,14 +8,29 @@
 
 use std::path::PathBuf;
 
+use istmo_build::features::FeatureSet;
 use istmo_build::{
-    Contract, extract_contract, generate_kotlin_codecs, generate_kotlin_host,
+    Contract, extract_contract_with_features, generate_kotlin_codecs, generate_kotlin_host,
     generate_kotlin_types, generate_swift_codecs, generate_swift_host, generate_swift_types,
 };
 
+/// The contract an app without the push features receives.
 fn contract() -> Contract {
     let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs");
-    extract_contract(src, "Notifications").expect("extract Notifications contract")
+    extract_contract_with_features(src, "Notifications", &[], Some(&FeatureSet::only([])))
+        .expect("extract Notifications contract")
+}
+
+/// The push contract, as its gated entry is extracted (only `push` on).
+fn push_contract() -> Contract {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs");
+    extract_contract_with_features(
+        src,
+        "PushNotifications",
+        &[],
+        Some(&FeatureSet::only(["push"])),
+    )
+    .expect("extract PushNotifications contract")
 }
 
 fn assert_golden(file: &str, actual: &str) {
@@ -80,6 +95,56 @@ fn swift_codecs() {
     );
 }
 
+#[test]
+fn push_kotlin_types() {
+    assert_golden("push_types.kt", &generate_kotlin_types(&push_contract()));
+}
+
+#[test]
+fn push_kotlin_host() {
+    assert_golden("push_host.kt", &generate_kotlin_host(&push_contract()));
+}
+
+#[test]
+fn push_kotlin_codecs() {
+    assert_golden("push_codecs.kt", &generate_kotlin_codecs(&push_contract()));
+}
+
+#[test]
+fn push_swift_types() {
+    assert_golden("push_types.swift", &generate_swift_types(&push_contract()));
+}
+
+#[test]
+fn push_swift_host() {
+    assert_golden("push_host.swift", &generate_swift_host(&push_contract()));
+}
+
+#[test]
+fn push_swift_codecs() {
+    assert_golden(
+        "push_codecs.swift",
+        &generate_swift_codecs(&push_contract()),
+    );
+}
+
+/// The push types stay out of an app built without the `push` feature.
+#[test]
+fn push_types_are_gated() {
+    assert!(
+        !contract()
+            .types
+            .iter()
+            .any(|ty| ty.name() == "PushRegistration")
+    );
+    assert!(
+        push_contract()
+            .types
+            .iter()
+            .any(|ty| ty.name() == "PushRegistration")
+    );
+}
+
 /// The Kotlin an app receives (package line and imports included), which
 /// `scripts/check-plugin-native.sh` compiles the natives against.
 #[test]
@@ -97,7 +162,7 @@ fn kotlin_app_files() {
         ios: Some(false),
         auto_register: Some(false),
         extra_manifests: vec![manifest],
-        extra_contracts: vec![contract()],
+        extra_contracts: vec![contract(), push_contract()],
         ..istmo_build::AppOpts::default()
     });
     let package = java.join("dev/istmo/plugins/notifications");
@@ -105,6 +170,17 @@ fn kotlin_app_files() {
         ("NotificationsTypes.kt", "app_notifications_types.kt"),
         ("NotificationsCodecsImpl.kt", "app_notifications_codecs.kt"),
         ("NotificationsDispatcher.kt", "app_notifications_host.kt"),
+    ] {
+        let path = package.join(file);
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        assert_golden(golden, &source);
+    }
+    let package = java.join("dev/istmo/plugins/notifications/push");
+    for (file, golden) in [
+        ("PushNotificationsTypes.kt", "app_push_types.kt"),
+        ("PushNotificationsCodecsImpl.kt", "app_push_codecs.kt"),
+        ("PushNotificationsDispatcher.kt", "app_push_host.kt"),
     ] {
         let path = package.join(file);
         let source = std::fs::read_to_string(&path)
@@ -120,7 +196,8 @@ fn kotlin_app_files() {
 #[test]
 fn swift_namespace_is_clean() {
     let contract = contract();
-    istmo_build::check_swift_namespaces(&[&contract]).expect("no Swift namespace clash");
+    let push = push_contract();
+    istmo_build::check_swift_namespaces(&[&contract, &push]).expect("no Swift namespace clash");
 }
 
 /// Every message type reaches the contract, including the ones only the

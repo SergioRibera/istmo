@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  istmo.notifications.push, feature `push-unifiedpush`: merged by the
+  istmo Gradle plugin when the app enables that cargo feature.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <!-- Endpoints, messages and failures from the distributor (through the connector). -->
+        <service
+            android:name="dev.istmo.plugins.notifications.push.IstmoUnifiedPushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

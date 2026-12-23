@@ -16,6 +16,15 @@ links = "istmo_notifications"
 [features]
 # `FakeNotifications`: an in-memory host that records calls, for app tests.
 testing = []
+# Remote push (`istmo.notifications.push`): APNs on Apple, Web Push on the
+# web, `UnavailablePush` on desktop. Android needs a provider below.
+push = []
+# Android: Firebase Cloud Messaging (`firebase-messaging` only), the one
+# path that wakes a closed app on Google Play devices. minSdk 24.
+push-fcm = ["push"]
+# Android: UnifiedPush through a distributor app (devices without Google
+# services). Both providers may be on; `register` tries them in order.
+push-unifiedpush = ["push"]
 
 [dependencies]
 istmo-core = { workspace = true }
@@ -139,6 +148,8 @@ istmo-build = { workspace = true }
 [dev-dependencies]
 istmo-build = { workspace = true }
 pollster = { workspace = true }
+# tests/push_payload.rs: what the server crate writes, read by this one.
+istmo-push-sender = { path = "../../crates/push-sender", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A fake notification server on a private bus (tests/linux_dbus.rs).
@@ -149,6 +160,10 @@ rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 # `tests/web.rs` runs under `wasm-bindgen-test-runner` (Node).
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+
+[[test]]
+name = "push_payload"
+required-features = ["push"]
 
 [lints.rust]
 # The workspace lints, except `unsafe_code`: denied crate-wide so the
