@@ -25,7 +25,7 @@
 //!
 //! | | Linux | macOS | Windows |
 //! |---|---|---|---|
-//! | Forwarding | `net.ipv4.ip_forward`, `net.ipv6.conf.all.forwarding` (interfaces taking router advertisements keep them: `accept_ra` 1 → 2) | `net.inet.ip.forwarding`, `net.inet6.ip6.forwarding` | per interface (`Set-NetIPInterface -Forwarding`) |
+//! | Forwarding | `net.ipv4.ip_forward`, `net.ipv6.conf.all.forwarding` (when it was off, interfaces taking router advertisements keep them: `accept_ra` 1 → 2) | `net.inet.ip.forwarding`, `net.inet6.ip6.forwarding` | per interface (`Set-NetIPInterface -Forwarding`) |
 //! | NAT and guards | nftables (`nft`), else iptables / ip6tables | `pf` anchor under `com.apple/` | `WinNAT` (`New-NetNat`, IPv4, one prefix) |
 //! | Connection cap | `ct count` (nftables), `connlimit` (iptables; measured ineffective through iptables-nft's compatibility layer) | not enforced | not enforced |
 //! | Host guard | `fib daddr . iif` / `addrtype --limit-iface-in` | `block in on <tunnel> to (self)` | not enforced |

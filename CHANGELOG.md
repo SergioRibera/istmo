@@ -902,6 +902,9 @@
 - `istmo-vpn` (Linux): the system resolver is configured when
   `/etc/resolv.conf` is a mount point, as container engines make it: the
   file is rewritten in place where a rename fails with `EBUSY`.
+- `istmo-vpn` (Linux): forwarding is set up where `/proc/sys` is read-only
+  (containers) when IPv4 and IPv6 forwarding are on already: `accept_ra` is
+  only changed when the plugin itself turns IPv6 forwarding on.
 - Gradle plugin, AGP before 8.3: the combined plugin manifest merges
   components two plugin directories declare under one name (as the
   manifest merger does across files) instead of declaring them twice.

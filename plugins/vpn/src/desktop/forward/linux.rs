@@ -55,10 +55,14 @@ pub(super) async fn apply(
         turned_on.v4 = switch_on(forwarding, IPV4_FORWARD)?;
     }
     if config.uses(true) {
-        // Forwarding stops the kernel from taking router advertisements on
-        // interfaces with `accept_ra = 1`; `2` keeps them, so the host does
-        // not lose its IPv6 default route.
-        keep_router_advertisements(forwarding)?;
+        // Turning forwarding on stops the kernel from taking router
+        // advertisements on interfaces with `accept_ra = 1`; `2` keeps them,
+        // so the host does not lose its IPv6 default route. A host that
+        // forwards already lives without them, and may not let its switches
+        // be written (containers mount `/proc/sys` read-only).
+        if read_switch(IPV6_FORWARD)? != "1" {
+            keep_router_advertisements(forwarding)?;
+        }
         turned_on.v6 = switch_on(forwarding, IPV6_FORWARD)?;
     }
     let rules = Rules {
