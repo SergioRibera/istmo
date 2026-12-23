@@ -25,8 +25,8 @@ pub enum Priority {
 pub enum Visibility {
     /// Everything.
     Public,
-    /// That there is a notification, not its content (Android public
-    /// version, Apple hidden previews with an empty placeholder).
+    /// That there is a notification, not its content (Android shows the
+    /// app name, Apple hidden previews with an empty placeholder).
     #[default]
     Private,
     /// Nothing on a locked screen (Android `VISIBILITY_SECRET`; Apple
@@ -56,7 +56,6 @@ pub struct Alert {
     pub(crate) group: Option<String>,
     pub(crate) url: Option<String>,
     pub(crate) visibility: Visibility,
-    pub(crate) lock_title: Option<String>,
     pub(crate) sound: bool,
     pub(crate) badge: Option<u32>,
 }
@@ -73,7 +72,6 @@ impl Alert {
             group: None,
             url: None,
             visibility: Visibility::default(),
-            lock_title: None,
             sound: true,
             badge: None,
         }
@@ -119,14 +117,6 @@ impl Alert {
     #[must_use]
     pub const fn with_visibility(mut self, visibility: Visibility) -> Self {
         self.visibility = visibility;
-        self
-    }
-
-    /// Title a locked screen shows for [`Visibility::Private`] (Android
-    /// public version); the platform's "content hidden" text otherwise.
-    #[must_use]
-    pub fn with_lock_title(mut self, title: impl Into<String>) -> Self {
-        self.lock_title = Some(title.into());
         self
     }
 

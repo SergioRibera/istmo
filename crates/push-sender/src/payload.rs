@@ -18,7 +18,6 @@
 //! | [`URL`] | deep link opened on tap |
 //! | [`USER_DATA`] | handed back in the tap response |
 //! | [`VISIBILITY`] | `public`, `private`, `secret` |
-//! | [`LOCK_TITLE`] | title of the lock-screen version |
 //! | [`SILENT`] | `"1"`: no sound |
 //!
 //! The device side ports (`native/features/push/` in the plugin and its
@@ -51,8 +50,6 @@ pub const URL: &str = "istmo.url";
 pub const USER_DATA: &str = "istmo.ud";
 /// Lock-screen visibility.
 pub const VISIBILITY: &str = "istmo.vis";
-/// Lock-screen title.
-pub const LOCK_TITLE: &str = "istmo.lock_title";
 /// No sound.
 pub const SILENT: &str = "istmo.silent";
 /// Prefix of every convention key.
@@ -117,9 +114,6 @@ pub fn data_map(message: &Message, id: Option<&str>) -> BTreeMap<String, String>
             put(URL, v);
         }
         put(VISIBILITY, alert.visibility.as_str());
-        if let Some(v) = &alert.lock_title {
-            put(LOCK_TITLE, v);
-        }
         if !alert.sound {
             put(SILENT, "1");
         }
