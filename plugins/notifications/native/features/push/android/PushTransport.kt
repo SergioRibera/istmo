@@ -18,13 +18,19 @@ internal interface PushTransport {
     suspend fun register(context: Context, request: PushRequest): PushRegistration
 
     suspend fun unregister(context: Context)
+
+    /** UnifiedPush: the distributor apps installed. */
+    fun distributors(context: Context): List<String> = emptyList()
 }
 
 internal object PushTransports {
-    /** Default order: FCM reaches Google Play devices, UnifiedPush the rest. */
+    /**
+     * Default order: UnifiedPush first (a user with a distributor chose
+     * it; no Google services needed), then FCM.
+     */
     private val names = listOf(
-        PushProvider.Fcm to "dev.istmo.plugins.notifications.push.FcmTransport",
         PushProvider.UnifiedPush to "dev.istmo.plugins.notifications.push.UnifiedPushTransport",
+        PushProvider.Fcm to "dev.istmo.plugins.notifications.push.FcmTransport",
     )
 
     /** Every provider Android has, with its transport when compiled in. */

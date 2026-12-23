@@ -7,11 +7,26 @@
 //!
 //! | Target | Provider | Cargo feature |
 //! |---|---|---|
-//! | iOS, iPadOS | APNs (`registerForRemoteNotifications`) | `push` |
-//! | Android | FCM (`firebase-messaging` only, no other Firebase product) | `push-fcm` |
 //! | Android | UnifiedPush (a distributor app, no Google services) | `push-unifiedpush` |
-//! | Web | Web Push (`PushManager`, VAPID) through the plugin's service worker | `push` |
+//! | Android | FCM (`firebase-messaging` only, no other Firebase product) | `push-fcm` |
+//! | iOS, iPadOS | APNs (`registerForRemoteNotifications`) | `push-apns` |
+//! | Web | Web Push (`PushManager`, VAPID) through the plugin's service worker | `push-web` |
 //! | Desktop | none: [`PushUnavailable::Desktop`] | `push` |
+//!
+//! Every provider is opt-in; `push` alone is the contract with no
+//! provider. With both Android providers, `register` tries UnifiedPush
+//! first (a user with a distributor chose it), then FCM.
+//!
+//! # UnifiedPush without a distributor
+//!
+//! UnifiedPush delivers through a distributor app the user installs
+//! ([`KNOWN_DISTRIBUTORS`]); its server may be the public one or the app
+//! owner's self-hosted ntfy. Without one, [`PushCapabilities`] reports
+//! [`PushAvailability::NoDistributor`] (and an empty `distributors`)
+//! and `register` fails with [`PushUnavailable::NoDistributor`]: show
+//! the user what to install, and keep receiving over the app's own
+//! connection while it is open. Nothing arrives while the app is closed
+//! until a distributor is installed and `register` runs again.
 //!
 //! * Permission: ask with [`crate::NotificationsClient::request_permission`]
 //!   (the same prompt); registering does not prompt.
@@ -46,12 +61,44 @@ pub mod keys;
 mod payload;
 mod types;
 mod unavailable;
-#[cfg(target_arch = "wasm32")]
-mod web;
 
 pub use payload::PushPayload;
 pub use types::*;
 pub use unavailable::UnavailablePush;
+
+/// A UnifiedPush distributor app to suggest when none is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownDistributor {
+    /// Display name.
+    pub name: &'static str,
+    /// Android application id.
+    pub android_package: &'static str,
+    /// F-Droid page.
+    pub f_droid: &'static str,
+    /// Google Play page, when it is published there.
+    pub google_play: Option<&'static str>,
+    /// Its server can be self-hosted.
+    pub self_hostable: bool,
+}
+
+/// Distributors listed by unifiedpush.org with an install page; others
+/// (NextPush, Conversations, gCompat-UP) work the same once installed.
+pub const KNOWN_DISTRIBUTORS: &[KnownDistributor] = &[
+    KnownDistributor {
+        name: "ntfy",
+        android_package: "io.heckel.ntfy",
+        f_droid: "https://f-droid.org/en/packages/io.heckel.ntfy/",
+        google_play: Some("https://play.google.com/store/apps/details?id=io.heckel.ntfy"),
+        self_hostable: true,
+    },
+    KnownDistributor {
+        name: "Sunup",
+        android_package: "org.unifiedpush.distributor.sunup",
+        f_droid: "https://f-droid.org/en/packages/org.unifiedpush.distributor.sunup/",
+        google_play: None,
+        self_hostable: true,
+    },
+];
 
 /// Wire identifier of the push contract.
 pub const PUSH_PLUGIN_ID: &str = "istmo.notifications.push";

@@ -201,11 +201,13 @@ extension PushNotifications {
         public let backend: String
         public let providers: [PushProviderStatus]
         public let backgroundDelivery: Bool
+        public let distributors: [String]
 
-        public init(backend: String, providers: [PushProviderStatus], backgroundDelivery: Bool) {
+        public init(backend: String, providers: [PushProviderStatus], backgroundDelivery: Bool, distributors: [String]) {
             self.backend = backend
             self.providers = providers
             self.backgroundDelivery = backgroundDelivery
+            self.distributors = distributors
         }
     }
 

@@ -35,6 +35,9 @@ use super::lease::{Lease, Message, Step};
 use super::payload::{self, DATA_VERSION, Options, Payload, Urls};
 use super::state::{Activated, Post, State, decode_records};
 use super::timer::Timeout;
+
+#[cfg(feature = "push-web")]
+mod push;
 use super::{idb, js};
 use crate::coalesce::Urgency;
 use crate::render::Labels;
@@ -162,6 +165,8 @@ impl WebNotificationsBuilder {
                     open_url: self.open_url,
                     store: self.store,
                 },
+                #[cfg(feature = "push-web")]
+                push: push::PushHub::new(now()),
             }
         });
         let worker = Arc::downgrade(&inner);
@@ -383,6 +388,9 @@ pub(crate) struct Inner {
     js: SendWrapper<RefCell<JsState>>,
     ops: flume::Sender<Op>,
     config: Config,
+    /// Web Push streams (feature `push`).
+    #[cfg(feature = "push-web")]
+    push: push::PushHub,
 }
 
 impl std::fmt::Debug for Inner {
@@ -951,6 +959,11 @@ impl Inner {
         };
         for entry in entries {
             let text = |key| js::get(&entry, key).and_then(|v| v.as_string());
+            #[cfg(feature = "push-web")]
+            if let Some(kind @ ("push" | "pushsubscriptionchange")) = text("kind").as_deref() {
+                self.push_entry(kind, &entry);
+                continue;
+            }
             let Some(id) = text("id").and_then(|id| NotificationId::try_from(id.as_str()).ok())
             else {
                 continue;
@@ -958,6 +971,9 @@ impl Inner {
             let record = js::get(&entry, "record")
                 .filter(JsValue::is_object)
                 .and_then(|bytes| payload::read_record(&Uint8Array::new(&bytes).to_vec()));
+            // A pushed notification the worker showed: no wire bytes.
+            #[cfg(feature = "push-web")]
+            let record = record.or_else(|| push::push_record(&entry, &id));
             match text("kind").as_deref() {
                 Some("click") => {
                     let action = text("action").filter(|a| !a.is_empty());

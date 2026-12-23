@@ -16,6 +16,13 @@
  * no such window. The page drains the queue when it loads too, so a tap
  * that opened the app reaches it, and with several tabs open each entry
  * reaches exactly one.
+ *
+ * Push (feature `push-web`): a `push` event carrying the plugin's payload
+ * (`istmo.v`, written by istmo-push-sender) is shown when it has a title
+ * and queued as a `push` entry for the page's `messages` stream; other
+ * pushes are left to the app's listeners. A `pushsubscriptionchange`
+ * re-subscribes with the old options and is queued so the page reports
+ * the new endpoint.
  */
 (function () {
   "use strict";
@@ -28,6 +35,10 @@
   /* The previous layout's store, dropped on upgrade. */
   const OLD_SCHEDULE = "schedule";
   const MESSAGE = "istmo.notifications";
+  /* Queue entries beyond which push messages are dropped (an app that
+   * never opens must not fill the disk). */
+  const MAX_QUEUED = 256;
+  const ID = /^[A-Za-z0-9._:-]{1,64}$/;
 
   function ours(notification) {
     const data = notification && notification.data;
@@ -152,6 +163,7 @@
           action: action,
           launched: launched,
           record: data.record,
+          push: data.push,
           time: Date.now(),
         }).catch(function (err) {
           console.warn("istmo-notifications: click not queued", err);
@@ -173,6 +185,116 @@
         }
         await drain(target);
       })()
+    );
+  });
+
+  /* Adds `entry` unless the queue holds MAX_QUEUED entries already. */
+  async function enqueueBounded(entry) {
+    const db = await openDb();
+    try {
+      await new Promise(function (resolve, reject) {
+        const tx = db.transaction(QUEUE, "readwrite");
+        const store = tx.objectStore(QUEUE);
+        const counted = store.count();
+        counted.onsuccess = function () {
+          if (counted.result < MAX_QUEUED) {
+            store.add(entry);
+          } else {
+            console.warn("istmo-notifications: push queue full, message dropped");
+          }
+        };
+        tx.oncomplete = resolve;
+        tx.onerror = function () {
+          reject(tx.error);
+        };
+        tx.onabort = function () {
+          reject(tx.error);
+        };
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  /* The flat string map of a push, or null when it is not the plugin's. */
+  function pushMap(event) {
+    let map = null;
+    try {
+      map = event.data ? event.data.json() : null;
+    } catch (_err) {
+      return null;
+    }
+    if (!map || typeof map !== "object" || typeof map["istmo.v"] !== "string") {
+      return null;
+    }
+    const out = {};
+    for (const key of Object.keys(map)) {
+      if (typeof map[key] === "string") {
+        out[key] = map[key];
+      }
+    }
+    return out;
+  }
+
+  self.addEventListener("push", function (event) {
+    const map = pushMap(event);
+    if (!map) {
+      return;
+    }
+    event.waitUntil(
+      (async function () {
+        const title = (map["istmo.title"] || "").trim();
+        const id = ID.test(map["istmo.id"] || "") ? map["istmo.id"] : "push-" + Date.now();
+        let shown = false;
+        if (title) {
+          const body = [map["istmo.subtitle"], map["istmo.body"]].filter(Boolean).join("\n");
+          const url = map["istmo.url"] || null;
+          try {
+            await self.registration.showNotification(title, {
+              body: body,
+              tag: id,
+              silent: map["istmo.silent"] === "1",
+              data: {
+                istmo: DATA_VERSION,
+                id: id,
+                push: { title: title, url: url, ud: map["istmo.ud"] || null },
+                open: url,
+              },
+            });
+            shown = true;
+          } catch (err) {
+            console.warn("istmo-notifications: pushed notification not shown", err);
+          }
+        }
+        await enqueueBounded({ kind: "push", id: id, map: map, shown: shown, time: Date.now() }).catch(
+          function (err) {
+            console.warn("istmo-notifications: push not queued", err);
+          }
+        );
+        const shownWindow = (await windows()).find(function (c) {
+          return c.focused || c.visibilityState === "visible";
+        });
+        await drain(shownWindow || null);
+      })()
+    );
+  });
+
+  self.addEventListener("pushsubscriptionchange", function (event) {
+    event.waitUntil(
+      (async function () {
+        const old = event.oldSubscription;
+        if (old && old.options && !event.newSubscription) {
+          try {
+            await self.registration.pushManager.subscribe(old.options);
+          } catch (err) {
+            console.warn("istmo-notifications: re-subscribe failed", err);
+          }
+        }
+        await enqueueBounded({ kind: "pushsubscriptionchange", time: Date.now() });
+        await drain(null);
+      })().catch(function (err) {
+        console.warn("istmo-notifications: subscription change not queued", err);
+      })
     );
   });
 

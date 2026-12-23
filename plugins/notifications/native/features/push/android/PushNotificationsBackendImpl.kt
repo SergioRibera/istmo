@@ -9,11 +9,13 @@ import kotlinx.coroutines.withContext
 /**
  * Android backend of `istmo.notifications.push`.
  *
- * Providers come from the cargo features the app enables: `push-fcm`
- * (Firebase Cloud Messaging, the path that wakes a closed app on Google
- * Play devices) and `push-unifiedpush` (a distributor app). With both,
- * `register` tries them in the request's order (default FCM first) and
- * returns the first registration; the stored one is the provider in use.
+ * Providers come from the cargo features the app enables:
+ * `push-unifiedpush` (a distributor app such as ntfy; no Google
+ * services) and `push-fcm` (Firebase Cloud Messaging). With both,
+ * `register` tries them in the request's order (default UnifiedPush
+ * first) and returns the first registration; the stored one is the
+ * provider in use. Without a distributor, UnifiedPush reports
+ * `NoDistributor` and nothing arrives while the app is closed.
  *
  * Context-bound: built once per process with the application context.
  * The notification permission is the notifications plugin's prompt.
@@ -32,6 +34,7 @@ class PushNotificationsBackendImpl(context: Context) : PushNotificationsBackend 
                 PushProviderStatus(provider, transport?.availability(app) ?: PushAvailability.NotCompiled)
             },
             backgroundDelivery = PushTransports.known.any { it.second != null },
+            distributors = PushTransports.known.flatMap { it.second?.distributors(app) ?: emptyList() },
         )
     }
 

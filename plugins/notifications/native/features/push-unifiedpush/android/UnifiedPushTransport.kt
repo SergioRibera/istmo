@@ -38,6 +38,8 @@ internal object UnifiedPushTransport : PushTransport {
         }
     }
 
+    override fun distributors(context: Context): List<String> = UnifiedPush.getDistributors(context)
+
     override suspend fun unregister(context: Context) {
         UnifiedPush.unregister(context, INSTANCE)
     }

@@ -345,13 +345,16 @@ class PushNotificationsCodecsImpl : PushNotificationsCodecs {
         val providers = d_providers.value
         val d_backgroundDelivery = Bincode.readBool(bytes, cursor); cursor = d_backgroundDelivery.consumed
         val backgroundDelivery = d_backgroundDelivery.value
-        return Bincode.Decoded(PushCapabilities(backend = backend, providers = providers, backgroundDelivery = backgroundDelivery), cursor)
+        val d_distributors = Bincode.readVec(bytes, cursor) { b1, c1 -> Bincode.readString(b1, c1) }; cursor = d_distributors.consumed
+        val distributors = d_distributors.value
+        return Bincode.Decoded(PushCapabilities(backend = backend, providers = providers, backgroundDelivery = backgroundDelivery, distributors = distributors), cursor)
     }
 
     override fun writePushCapabilities(out: ByteArrayOutputStream, value: PushCapabilities) {
         Bincode.writeString(out, value.backend)
         Bincode.writeVec(out, value.providers) { s1, v1 -> writePushProviderStatus(s1, v1) }
         Bincode.writeBool(out, value.backgroundDelivery)
+        Bincode.writeVec(out, value.distributors) { s1, v1 -> Bincode.writeString(s1, v1) }
     }
 
     override fun readPushUnavailable(bytes: ByteArray, offset: Int): Bincode.Decoded<PushUnavailable> {

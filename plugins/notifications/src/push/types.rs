@@ -259,6 +259,9 @@ pub struct PushCapabilities {
     pub providers: Vec<PushProviderStatus>,
     /// Shown messages arrive while the app is closed.
     pub background_delivery: bool,
+    /// Android: the UnifiedPush distributors installed (package names);
+    /// empty means the user has none (see [`super::KNOWN_DISTRIBUTORS`]).
+    pub distributors: Vec<String>,
 }
 
 impl PushCapabilities {

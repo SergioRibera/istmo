@@ -40,6 +40,7 @@ impl PushNotifications for UnavailablePush {
             backend: "unavailable".to_owned(),
             providers: Vec::new(),
             background_delivery: false,
+            distributors: Vec::new(),
         }
     }
 

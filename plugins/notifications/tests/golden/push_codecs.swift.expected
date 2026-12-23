@@ -291,13 +291,15 @@ public final class PushNotificationsCodecsImpl: PushNotificationsCodecs {
         let backend = try Bincode.readString(&c)
         let providers = try Bincode.readVec(&c) { c1 in try self.readPushProviderStatus(&c1) }
         let backgroundDelivery = try Bincode.readBool(&c)
-        return PushNotifications.PushCapabilities(backend: backend, providers: providers, backgroundDelivery: backgroundDelivery)
+        let distributors = try Bincode.readVec(&c) { c1 in try Bincode.readString(&c1) }
+        return PushNotifications.PushCapabilities(backend: backend, providers: providers, backgroundDelivery: backgroundDelivery, distributors: distributors)
     }
 
     public func writePushCapabilities(_ out: inout Data, _ value: PushNotifications.PushCapabilities) {
         Bincode.writeString(&out, value.backend)
         Bincode.writeVec(&out, value.providers) { o1, v1 in self.writePushProviderStatus(&o1, v1) }
         Bincode.writeBool(&out, value.backgroundDelivery)
+        Bincode.writeVec(&out, value.distributors) { o1, v1 in Bincode.writeString(&o1, v1) }
     }
 
     public func readPushUnavailable(_ c: inout Bincode.Cursor) throws -> PushNotifications.PushUnavailable {

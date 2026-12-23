@@ -147,7 +147,8 @@ data class PushProviderStatus(
 data class PushCapabilities(
     val backend: String,
     val providers: List<PushProviderStatus>,
-    val backgroundDelivery: Boolean
+    val backgroundDelivery: Boolean,
+    val distributors: List<String>
 )
 
 sealed class PushUnavailable {

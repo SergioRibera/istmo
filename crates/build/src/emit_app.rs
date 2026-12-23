@@ -1005,19 +1005,13 @@ fn sync_android_project(
     }
 }
 
-/// `[app.notifications.push]` without the push contract, or the push
-/// contract without the table (Apple needs its `aps-environment`).
+/// `[app.notifications.push]` without the push contract linked.
 fn warn_push_setup(push_linked: bool, notifications: &AppNotifications) {
-    match (push_linked, notifications.push().is_some()) {
-        (false, true) => crate::directive::warning(
-            "[app.notifications.push] is read by istmo-notifications' `push` feature: \
-             enable it, or the table has no effect",
-        ),
-        (true, false) => crate::directive::warning(
-            "istmo-notifications `push` is on without [app.notifications.push]: Apple builds \
-             get no aps-environment entitlement and APNs registration fails",
-        ),
-        _ => {}
+    if !push_linked && notifications.push().is_some() {
+        crate::directive::warning(
+            "[app.notifications.push] is read by istmo-notifications' push features: \
+             enable one, or the table has no effect",
+        );
     }
 }
 
@@ -1127,6 +1121,17 @@ fn sync_ios_project(project: &IosProject, sync: &IosSync<'_>) {
             .any(|m| m.plugins.iter().any(|p| p.id == PUSH_PLUGIN_ID)),
         sync.notifications,
     );
+    // `push-apns` ships its sources in that feature directory.
+    let apns_linked = sync
+        .native_dirs
+        .iter()
+        .any(|(_, dir)| dir.ends_with("features/push-apns/ios"));
+    if apns_linked && sync.notifications.push().is_none() {
+        crate::directive::warning(
+            "istmo-notifications `push-apns` is on without [app.notifications.push]: the app \
+             gets no aps-environment entitlement and APNs registration fails",
+        );
+    }
     let info_plist = project.root().join(project.app_dir()).join("Info.plist");
     if let Ok(source) = fs::read_to_string(&info_plist) {
         report_notifications(

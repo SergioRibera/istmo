@@ -66,6 +66,14 @@ enum NotificationsLanes {
     }
 }
 
+/// Set by the push backend (cargo feature `push`, which compiles its
+/// sources into the app): a pushed notification arriving while the app
+/// is in the foreground, for its `messages` stream. Set once, before
+/// launch finishes.
+enum NotificationsPushHook {
+    nonisolated(unsafe) static var presented: (([AnyHashable: Any]) -> Void)?
+}
+
 extension NSLock {
     /// `withLock` for iOS 14 (`NSLocking.withLock` is iOS 16+).
     func guarded<R>(_ body: () throws -> R) rethrows -> R {
@@ -338,6 +346,9 @@ final class NotificationsCore: @unchecked Sendable {
         _ notification: UNNotification,
         completion: @escaping (UNNotificationPresentationOptions) -> Void
     ) -> Bool {
+        if notification.request.trigger is UNPushNotificationTrigger {
+            NotificationsPushHook.presented?(notification.request.content.userInfo)
+        }
         let info = notification.request.content.userInfo
         guard let id = info[NotificationsKeys.id] as? String else { return false }
         let bits = (info[NotificationsKeys.present] as? Int) ?? (ForegroundBits.banner | ForegroundBits.list)

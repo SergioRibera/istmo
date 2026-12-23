@@ -16,15 +16,22 @@ links = "istmo_notifications"
 [features]
 # `FakeNotifications`: an in-memory host that records calls, for app tests.
 testing = []
-# Remote push (`istmo.notifications.push`): APNs on Apple, Web Push on the
-# web, `UnavailablePush` on desktop. Android needs a provider below.
+# Remote push (`istmo.notifications.push`): the contract alone. Every
+# provider is its own feature below, so an app enables exactly the ones
+# it uses; without any, `register` fails with `NoProviderCompiled`.
 push = []
-# Android: Firebase Cloud Messaging (`firebase-messaging` only), the one
-# path that wakes a closed app on Google Play devices. minSdk 24.
-push-fcm = ["push"]
-# Android: UnifiedPush through a distributor app (devices without Google
-# services). Both providers may be on; `register` tries them in order.
+# Android: UnifiedPush through a distributor app (ntfy, Sunup, ...; no
+# Google services, the server may be self-hosted). First in the default
+# order.
 push-unifiedpush = ["push"]
+# Android: Firebase Cloud Messaging (`firebase-messaging` only, no other
+# Firebase product). minSdk 24; needs a Firebase project.
+push-fcm = ["push"]
+# iOS: APNs (`registerForRemoteNotifications`, `aps-environment`).
+push-apns = ["push"]
+# Web (wasm32): Web Push through `PushManager` and the plugin's service
+# worker, with the app server's VAPID key.
+push-web = ["push"]
 
 [dependencies]
 istmo-core = { workspace = true }
