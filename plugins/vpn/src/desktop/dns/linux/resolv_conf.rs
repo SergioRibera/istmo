@@ -208,6 +208,9 @@ pub(crate) fn recover(root: &Path, record: &Record, journal: &Journal) -> Result
 
 /// Writes `text` to `path` through a temporary file and a rename, so
 /// readers never see a partial file; mode 0644 like the original.
+///
+/// Container engines bind-mount `/etc/resolv.conf`, and nothing can be
+/// renamed over a mount point: the mounted file is rewritten in place.
 fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension("istmo-vpn.tmp");
@@ -221,7 +224,23 @@ fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    match fs::rename(&tmp, path) {
+        Err(source) if source.kind() == io::ErrorKind::ResourceBusy => {
+            let _ = fs::remove_file(&tmp);
+            overwrite(path, text)
+        }
+        renamed => renamed,
+    }
+}
+
+/// Replaces the contents of the file at `path`, keeping the file itself.
+fn overwrite(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 /// A private file written durably (the backup).
@@ -329,6 +348,39 @@ mod tests {
         applied.revert().unwrap();
         assert_eq!(fs::read_to_string(root.resolv()).unwrap(), ORIGINAL);
         assert!(!journal.sibling(".resolv.conf").exists());
+    }
+
+    /// Whether this process may mount: root in a mount namespace of its
+    /// own (`unshare -rm`).
+    fn bind_mount(source: &Path, target: &Path) -> bool {
+        std::process::Command::new("mount")
+            .arg("--bind")
+            .args([source, target])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    #[ignore = "needs a mount namespace: unshare -rm cargo test -- --ignored bind_mounted"]
+    fn rewrites_and_restores_a_bind_mounted_file() {
+        let root = TempRoot::new("mounted");
+        let host = root.0.join("run/resolv.conf");
+        fs::write(&host, ORIGINAL).unwrap();
+        fs::write(root.resolv(), "").unwrap();
+        assert!(bind_mount(&host, &root.resolv()), "no right to mount");
+        let journal = root.journal();
+        let mut record = record();
+        let applied =
+            ResolvConfFile::configure(&root.0, &interface(), &routing(), &journal, &mut record)
+                .unwrap();
+        assert!(fs::read_to_string(&host).unwrap().starts_with(MARKER));
+        assert!(!root.0.join("etc/resolv.istmo-vpn.tmp").exists());
+        applied.revert().unwrap();
+        assert_eq!(fs::read_to_string(&host).unwrap(), ORIGINAL);
+        std::process::Command::new("umount")
+            .arg(root.resolv())
+            .status()
+            .unwrap();
     }
 
     #[test]

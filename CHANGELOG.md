@@ -899,6 +899,9 @@
 
 ### Fixed
 
+- `istmo-vpn` (Linux): the system resolver is configured when
+  `/etc/resolv.conf` is a mount point, as container engines make it: the
+  file is rewritten in place where a rename fails with `EBUSY`.
 - Gradle plugin, AGP before 8.3: the combined plugin manifest merges
   components two plugin directories declare under one name (as the
   manifest merger does across files) instead of declaring them twice.
