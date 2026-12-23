@@ -128,6 +128,12 @@ notification's) is also published as a `DeepLink` with source
 (`Action::background`) carry an `AckToken`: call `complete(ack)` when
 done, so the OS may suspend the app again.
 
+## Remote push
+
+Push from a server, also with the app closed, comes from this plugin's
+`push-*` cargo features (UnifiedPush, FCM, APNs, Web Push): see
+[Push notifications](/istmo/plugins/push/).
+
 ## Scheduling
 
 ```rust

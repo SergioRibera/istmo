@@ -246,6 +246,7 @@ check-generated-native:
     scripts/check-plugin-native.sh back dev.istmo.plugins.back back
     scripts/check-plugin-native.sh opener dev.istmo.plugins.opener opener
     SKIP_KOTLIN=1 scripts/check-plugin-native.sh apple-sign-in
+    SKIP_KOTLIN=1 scripts/check-plugin-native.sh notifications
     plugins/notifications/tests/native/android/check.sh
 
 # ---- Cross clippy (desktop targets from Linux) ---------------------

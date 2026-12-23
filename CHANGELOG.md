@@ -60,6 +60,33 @@
   destination but the listed ranges in a tunnel that holds the default
   route, whatever routes the local network gave the host. Also
   `IpPrefix::contains` and `IpPrefix::covers`.
+- `istmo-notifications`: remote push, also with the app closed, behind
+  cargo features: `push` (the `istmo.notifications.push` contract,
+  `PushNotificationsClient`), and one feature per provider:
+  `push-unifiedpush` (Android, UnifiedPush connector 3.3.6; no Google
+  services, first in the default order), `push-fcm` (Android,
+  `firebase-messaging` 26.0.3 only, minSdk 24), `push-apns` (iOS) and
+  `push-web` (Web Push through the plugin's service worker). Pushed
+  alerts are shown through the app's channels and lock-screen
+  visibility; taps arrive on the responses lane. `register` /
+  `registration` / `unregister`, `registrations()` (token rotations),
+  `messages()` (data messages received while closed are kept and
+  replayed), `capabilities()` with the installed UnifiedPush
+  distributors, `KNOWN_DISTRIBUTORS`. Desktop: `UnavailablePush`
+  (`PushUnavailable::Desktop`).
+- `istmo-build`: `[app.notifications.push]` (`apns_environment`,
+  `apple_background`, `fcm` values as strings or environment variables)
+  writes the `aps-environment` entitlement, the `remote-notification`
+  background mode and the Firebase string resources (no
+  google-services.json, no google-services Gradle plugin).
+- `istmo-push-sender`: a new crate for app servers. APNs over HTTP/2
+  with token auth (ES256), FCM HTTP v1 with a service account (RS256,
+  cached access token), Web Push and UnifiedPush (RFC 8030, RFC 8291
+  encryption, RFC 8292 VAPID). Typed `SendError` with `drop_token()`,
+  `is_retryable()` and `retry_after()`; a `Transport` seam with a
+  `reqwest` (rustls, ring) default; no logging, no tokens or payload
+  text in errors.
+
 - `istmo.soft_keyboard`: text typed on Android's on-screen keyboard.
   winit drops `GameActivity`'s text input state, through which keyboards
   such as Gboard deliver letters; `IstmoGameActivity` now publishes every

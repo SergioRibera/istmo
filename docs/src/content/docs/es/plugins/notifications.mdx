@@ -131,6 +131,12 @@ Las acciones en segundo plano (`Action::background`) llevan un
 `AckToken`: llama a `complete(ack)` al terminar para que el sistema pueda
 suspender la app.
 
+## Push remoto
+
+El push desde un servidor, también con la app cerrada, viene de las
+features de cargo `push-*` de este plugin (UnifiedPush, FCM, APNs, Web
+Push): ver [Notificaciones push](/istmo/es/plugins/push/).
+
 ## Programación
 
 ```rust

@@ -1,0 +1,239 @@
+---
+title: Notificaciones push
+description: Push remoto que llega con la app cerrada, con las features push de istmo-notifications (UnifiedPush, FCM, APNs, Web Push), y el crate istmo-push-sender para el servidor de la app.
+sidebar:
+  order: 15
+---
+
+El push remoto vive en `istmo-notifications`, detrás de features de
+cargo: un contrato (`istmo.notifications.push`,
+`PushNotificationsClient`) y una feature por proveedor. Un mensaje con
+título lo muestra el plugin por los canales de notificación de la app
+(así se aplican la visibilidad en la pantalla de bloqueo y los ajustes
+del canal), también con la app cerrada; los toques llegan por
+`NotificationResponses` como los de cualquier notificación. El servidor
+de la app envía con el crate `istmo-push-sender`.
+
+| Target | Proveedor | Feature | Qué necesita quien publica la app |
+|---|---|---|---|
+| Android | UnifiedPush | `push-unifiedpush` | Nada; el usuario instala un distribuidor (ntfy, Sunup). El servidor puede ser propio. |
+| Android | FCM | `push-fcm` | Un proyecto de Firebase (cuatro valores, ver abajo), minSdk 24. |
+| iOS | APNs | `push-apns` | Una clave de APNs (`.p8`), la capability Push Notifications. |
+| Web | Web Push | `push-web` | Un par de claves VAPID. |
+| Escritorio | ninguno | `push` | `PushUnavailable::Desktop`: las apps de escritorio reciben por su propia conexión mientras corren. |
+
+Cada proveedor es opcional. `push` solo es el contrato sin proveedor
+(`register` falla con `PushUnavailable::NoProviderCompiled`).
+
+## Instalación
+
+```toml
+[dependencies]
+istmo-notifications = { version = "0.1.1-alpha.14", features = ["push-unifiedpush"] }
+```
+
+Añade `push-fcm`, `push-apns` o `push-web` solo si la app los usa. Con
+los dos proveedores de Android, `register` prueba primero UnifiedPush
+(un usuario con distribuidor lo eligió) y luego FCM.
+
+## Registro
+
+```rust
+use istmo_notifications::push::{
+    KNOWN_DISTRIBUTORS, PushError, PushNotificationsClient, PushRequest, PushUnavailable,
+};
+use istmo_notifications::{NotificationsClient, PermissionRequest};
+
+// El permiso de notificaciones: el mismo diálogo que las locales.
+NotificationsClient::acquire()?
+    .request_permission(PermissionRequest::default())
+    .await?;
+
+let push = PushNotificationsClient::acquire()?;
+match push.register(PushRequest::default()).await.map_err(PushError::from) {
+    Ok(registration) => server.save_push_target(&registration).await?,
+    Err(PushError::Unavailable(PushUnavailable::NoDistributor)) => {
+        ui.suggest_distributors(KNOWN_DISTRIBUTORS);
+    }
+    Err(err) => return Err(err.into()),
+}
+```
+
+`PushRegistration` trae lo que necesita el servidor: `provider`,
+`token` (el token del dispositivo de APNs en hex, el token de registro
+de FCM, o la URL del endpoint de Web Push / UnifiedPush), `environment`
+(sandbox o producción de APNs) y `keys` (claves de cifrado de Web Push /
+UnifiedPush). El token es una credencial: envíalo solo al servidor de la
+app.
+
+Los tokens rotan. Escucha `registrations()` y envía al servidor cada
+`PushRegistrationEvent::Changed`; al arrancar, compara `registration()`
+(que también refleja un cambio ocurrido con la app cerrada) con lo que
+tiene el servidor. `unregister()` borra el token en el proveedor.
+
+## Recepción
+
+```rust
+let messages = push.messages()?;
+while let Ok(istmo::StreamItem::Event(message)) = messages.recv_async().await {
+    if message.alert.is_none() {
+        // Un mensaje de datos: sincronizar, refrescar un contador, ...
+        sync.run(message.get("kind")).await;
+    }
+}
+```
+
+- Un mensaje con título lo muestra el plugin (Android, web) o el
+  sistema (Apple) antes de llegar al stream (`shown`).
+- Los mensajes de datos recibidos con la app cerrada se guardan (los
+  últimos 32) y se entregan al primer suscriptor con `while_closed`.
+- Tocar una notificación push publica una `NotificationResponse` (y su
+  URL como deep link), igual que con una local.
+
+## UnifiedPush (Android, sin servicios de Google)
+
+UnifiedPush entrega a través de una app distribuidora que instala el
+usuario. El distribuidor mantiene una sola conexión con su servidor
+para todas las apps del dispositivo; la app recibe una URL de endpoint
+y claves, y el conector descifra cada mensaje.
+
+- **Distribuidores**: `KNOWN_DISTRIBUTORS` incluye ntfy
+  (`io.heckel.ntfy`, F-Droid y Google Play) y Sunup
+  (`org.unifiedpush.distributor.sunup`, F-Droid). NextPush (una app de
+  Nextcloud), Conversations y gCompat-UP funcionan igual una vez
+  instalados.
+- **Servidor propio**: quien publica la app puede montar su propio
+  servidor ntfy. El usuario configura la app ntfy en Ajustes (URL del
+  servidor; usuario y contraseña si el acceso está restringido). El
+  servidor de la app publica en el endpoint que reporte el dispositivo,
+  así que en el servidor no cambia nada.
+- **Sin distribuidor**: `capabilities()` reporta el proveedor como
+  `PushAvailability::NoDistributor` y `distributors` vacío; `register`
+  falla con `PushUnavailable::NoDistributor`. Muéstrale al usuario qué
+  instalar (de `KNOWN_DISTRIBUTORS`) y vuelve a llamar a `register`
+  cuando la app regrese al primer plano. Hasta entonces no llega nada
+  con la app cerrada; con la app abierta sigue recibiendo por su propia
+  conexión (polling o un socket a su servidor).
+- **Varios distribuidores**: `PushRequest::pick_distributor = true` deja
+  elegir al usuario (necesita una activity visible); si no, se usa el
+  guardado, el predeterminado del sistema o el primero instalado.
+- **VAPID**: pasa la clave pública del servidor en
+  `PushRequest::vapid_key`. Algunos distribuidores la exigen (`register`
+  falla con `NotConfigured("vapid_key")` sin ella).
+
+## FCM (Android con Google Play services)
+
+Solo se añade `firebase-messaging`: sin Analytics, sin otros productos
+de Firebase, sin google-services.json y sin el plugin de Gradle
+google-services. Los cuatro valores de la app Android de Firebase
+(consola de Firebase, Configuración del proyecto, Tus apps) van en el
+`istmo.toml` de la app; istmo-build los escribe como los recursos de
+texto que Firebase lee al arrancar:
+
+```toml
+[app.notifications.push]
+fcm = { project_id = "myos-prod", sender_id = "123456789012",
+        application_id = { env = "MYOS_FCM_APP_ID" }, api_key = { env = "MYOS_FCM_API_KEY" } }
+```
+
+El auto-init está apagado: no existe token hasta que la app llama a
+`register`. El servidor envía mensajes de datos con prioridad alta, que
+despiertan el servicio de mensajería de la app en segundo plano y con la
+app cerrada (no tras forzar la detención: Android no entrega nada hasta
+que se vuelve a abrir la app). La app necesita minSdk 24.
+
+## APNs (iOS)
+
+```toml
+[app.notifications.push]
+apns_environment = "development"   # "production" para builds firmados fuera de la exportación de Xcode
+apple_background = false           # true solo para push silenciosos (de datos)
+```
+
+- El App ID necesita la capability Push Notifications; istmo-build añade
+  el entitlement `aps-environment` (Xcode escribe el valor del perfil de
+  distribución al exportar para App Store o TestFlight).
+- El registro reporta el entorno según el perfil de aprovisionamiento
+  embebido (los builds de App Store usan producción, el simulador el
+  sandbox): envíalo con el token.
+- El plugin registra tres categorías, `istmo.push.public`,
+  `istmo.push.private` e `istmo.push.secret`; el servidor elige una por
+  mensaje. Privada y secreta ocultan el texto con la pantalla bloqueada.
+- `apple_background = true` añade el modo de segundo plano
+  `remote-notification`: los mensajes de datos despiertan la app (Apple
+  entrega unos pocos por hora).
+- Cada alerta lleva `mutable-content`, así que la app puede añadir su
+  propia notification service extension; el plugin no necesita ninguna.
+
+## Web Push
+
+`push-web` añade `PushNotifications` a `WebNotifications`, a través del
+service worker del plugin. `PushRequest::vapid_key` es obligatorio.
+Chrome muestra una notificación por cada push (`userVisibleOnly`); los
+mensajes de datos llegan al stream de la página si está abierta, o la
+próxima vez que cargue.
+
+## El servidor de la app: istmo-push-sender
+
+```rust
+use istmo_push_sender::{Alert, Message, Sender, Subscription, Target, VapidKey, Visibility,
+    WebPushClient};
+
+let vapid = VapidKey::from_pkcs8_pem(&std::env::var("VAPID_KEY_PEM")?)?;
+let sender = Sender::default()
+    .with_web_push(WebPushClient::new()?.with_vapid(vapid, "mailto:ops@example.com")?);
+
+let message = Message::alert(
+    Alert::new("Nuevo mensaje de tu entrenador")
+        .with_body("La sesión pasa a las 18:00")
+        .with_channel("messages")
+        .with_visibility(Visibility::Private),
+)
+.with_id("msg-42")
+.with_user_data(r#"{"thread":7}"#);
+
+let target = Subscription::new(endpoint, &p256dh, &auth)?;
+match sender.send(Target::UnifiedPush(&target), &message).await {
+    Ok(_) => {}
+    Err(err) if err.drop_token() => db.delete_push_target(id).await?,
+    Err(err) if err.is_retryable() => queue.retry_later(err.retry_after()),
+    Err(err) => return Err(err.into()),
+}
+```
+
+- `ApnsClient` (HTTP/2, clave `.p8` firmada como JWT ES256, reutilizado
+  40 minutos), `FcmClient` (cuenta de servicio, token de acceso OAuth2
+  en caché), `WebPushClient` (cifrado RFC 8291, VAPID; también endpoints
+  de UnifiedPush).
+- `drop_token()` es true para APNs 410 / `BadDeviceToken` /
+  `DeviceTokenNotForTopic`, FCM `UNREGISTERED` / `SENDER_ID_MISMATCH`, y
+  Web Push / UnifiedPush 404 / 410.
+- Los endpoints vienen de los dispositivos: por defecto solo se publica
+  en hosts `https` que no sean `localhost` ni IPs privadas literales.
+  Comprueba también las direcciones resueltas en el transporte.
+- No se registra nada, y ningún error lleva un token, un endpoint ni
+  texto del payload.
+
+**Privacidad.** APNs y FCM transportan el texto que envíes; los cuerpos
+de Web Push y UnifiedPush van cifrados hasta el dispositivo. Para
+contenido que Apple o Google no deban leer, envía una alerta neutra y
+deja que la app pida los detalles.
+
+## Convención del payload
+
+Todos los proveedores llevan un mismo mapa plano de strings (`data` de
+FCM, el JSON cifrado de Web Push y UnifiedPush, las claves de APNs junto
+a `aps`):
+
+| Clave | Significado |
+|---|---|
+| `istmo.v` | `"1"` |
+| `istmo.id` | id de la notificación (un mensaje posterior con él la reemplaza) |
+| `istmo.title`, `istmo.subtitle`, `istmo.body` | texto; con título se muestra |
+| `istmo.channel`, `istmo.group` | ids de canal y grupo |
+| `istmo.url` | deep link que se abre al tocar |
+| `istmo.ud` | user data que vuelve en la respuesta |
+| `istmo.vis` | `public`, `private` (por defecto), `secret` |
+| `istmo.silent` | `"1"`: sin sonido |
+
+Las demás claves son datos de la app (`PushMessage::data`).

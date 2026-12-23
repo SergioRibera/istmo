@@ -114,6 +114,31 @@ call), `UnavailableNotifications` where there is no backend.
 `capabilities()` reports every feature as `Native`, `Simulated`,
 `WhileRunning` or `Unsupported` for the running backend.
 
+## Remote push
+
+Cargo features add remote push (`istmo.notifications.push`,
+`PushNotificationsClient`), each provider opt-in:
+
+```toml
+istmo-notifications = { version = "0.1.1-alpha.14", features = ["push-unifiedpush"] }
+```
+
+| Feature | Provider |
+|---|---|
+| `push-unifiedpush` | Android, UnifiedPush: the user installs a distributor (ntfy, Sunup; see `push::KNOWN_DISTRIBUTORS`), the server may be self-hosted. Without one, `register` fails with `PushUnavailable::NoDistributor` and nothing arrives while the app is closed. |
+| `push-fcm` | Android, Firebase Cloud Messaging (`firebase-messaging` only); the Firebase values go in `[app.notifications.push] fcm`, no google-services.json. minSdk 24. |
+| `push-apns` | iOS, APNs; `[app.notifications.push] apns_environment` writes `aps-environment`. |
+| `push-web` | Web Push through the plugin's service worker, with the server's VAPID key. |
+
+`register` returns the provider, token or endpoint and what the server
+needs with it; `registrations()` reports rotations, `messages()` every
+message (data messages received while closed are replayed). Pushed
+alerts are shown through the app's channels and lock-screen visibility,
+and taps arrive on the responses lane. Desktop registers
+`UnavailablePush` (`PushUnavailable::Desktop`). The app server sends
+with the `istmo-push-sender` crate. Full guide: the "Push notifications"
+page of the docs.
+
 ## Platform notes
 
 - **macOS needs an `.app` bundle.** `UNUserNotificationCenter` only works

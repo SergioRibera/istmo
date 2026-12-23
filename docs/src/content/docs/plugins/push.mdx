@@ -1,0 +1,233 @@
+---
+title: Push notifications
+description: Remote push that reaches a closed app, from istmo-notifications' push features (UnifiedPush, FCM, APNs, Web Push), and the istmo-push-sender crate for the app server.
+sidebar:
+  order: 15
+---
+
+Remote push lives in `istmo-notifications`, behind cargo features: one
+contract (`istmo.notifications.push`, `PushNotificationsClient`) and
+one feature per provider. A message with a title is shown by the
+plugin through the app's notification channels (so lock-screen
+visibility and channel settings apply), also when the app is closed;
+taps arrive on `NotificationResponses` like any notification's. The
+app server sends with the `istmo-push-sender` crate.
+
+| Target | Provider | Feature | What the app owner needs |
+|---|---|---|---|
+| Android | UnifiedPush | `push-unifiedpush` | Nothing; the user installs a distributor (ntfy, Sunup). The server may be self-hosted. |
+| Android | FCM | `push-fcm` | A Firebase project (four values, see below), minSdk 24. |
+| iOS | APNs | `push-apns` | An APNs key (`.p8`), the Push Notifications capability. |
+| Web | Web Push | `push-web` | A VAPID key pair. |
+| Desktop | none | `push` | `PushUnavailable::Desktop`: desktop apps receive over their own connection while running. |
+
+Every provider is opt-in. `push` alone is the contract without any
+provider (`register` fails with `PushUnavailable::NoProviderCompiled`).
+
+## Install
+
+```toml
+[dependencies]
+istmo-notifications = { version = "0.1.1-alpha.14", features = ["push-unifiedpush"] }
+```
+
+Add `push-fcm`, `push-apns` or `push-web` only when the app uses them.
+With both Android providers, `register` tries UnifiedPush first (a user
+with a distributor chose it), then FCM.
+
+## Register
+
+```rust
+use istmo_notifications::push::{
+    KNOWN_DISTRIBUTORS, PushError, PushNotificationsClient, PushRequest, PushUnavailable,
+};
+use istmo_notifications::{NotificationsClient, PermissionRequest};
+
+// The notification permission: the same prompt as local notifications.
+NotificationsClient::acquire()?
+    .request_permission(PermissionRequest::default())
+    .await?;
+
+let push = PushNotificationsClient::acquire()?;
+match push.register(PushRequest::default()).await.map_err(PushError::from) {
+    Ok(registration) => server.save_push_target(&registration).await?,
+    Err(PushError::Unavailable(PushUnavailable::NoDistributor)) => {
+        ui.suggest_distributors(KNOWN_DISTRIBUTORS);
+    }
+    Err(err) => return Err(err.into()),
+}
+```
+
+`PushRegistration` holds what the server needs: `provider`, `token`
+(APNs device token in hex, FCM registration token, or the Web Push /
+UnifiedPush endpoint URL), `environment` (APNs sandbox or production)
+and `keys` (Web Push / UnifiedPush encryption keys). The token is a
+credential: send it to the app server only.
+
+Tokens rotate. Watch `registrations()` and send every
+`PushRegistrationEvent::Changed` to the server; on start, compare
+`registration()` (which also reflects a change made while the app was
+closed) with what the server has. `unregister()` deletes the token at
+the provider.
+
+## Receive
+
+```rust
+let messages = push.messages()?;
+while let Ok(istmo::StreamItem::Event(message)) = messages.recv_async().await {
+    if message.alert.is_none() {
+        // A data message: sync, refresh a badge, ...
+        sync.run(message.get("kind")).await;
+    }
+}
+```
+
+- A message with a title is shown by the plugin (Android, web) or by
+  the system (Apple) before it reaches the stream (`shown`).
+- Data messages received while the app was closed are kept (the last
+  32) and replayed to the first subscriber with `while_closed`.
+- Tapping a pushed notification publishes a `NotificationResponse`
+  (and its URL as a deep link), exactly as for a local one.
+
+## UnifiedPush (Android, no Google services)
+
+UnifiedPush delivers through a distributor app the user installs. The
+distributor keeps one connection to its server for every app on the
+device; the app gets an endpoint URL and keys, and the connector
+decrypts each message.
+
+- **Distributors**: `KNOWN_DISTRIBUTORS` lists ntfy (`io.heckel.ntfy`,
+  F-Droid and Google Play) and Sunup
+  (`org.unifiedpush.distributor.sunup`, F-Droid). NextPush (a Nextcloud
+  app), Conversations and gCompat-UP work the same once installed.
+- **Self-hosting**: the app owner may run their own ntfy server. Users
+  point the ntfy app at it in Settings (server URL; a user and password
+  when access is restricted). The app server posts to whatever
+  endpoint the device reports, so nothing changes on the server side.
+- **No distributor installed**: `capabilities()` reports the provider
+  as `PushAvailability::NoDistributor` and `distributors` empty;
+  `register` fails with `PushUnavailable::NoDistributor`. Show the user
+  what to install (from `KNOWN_DISTRIBUTORS`), and call `register`
+  again when the app returns to the foreground. Until then nothing
+  arrives while the app is closed; while it is open the app keeps
+  receiving over its own connection (polling or a socket to its
+  server).
+- **Several distributors**: `PushRequest::pick_distributor = true` lets
+  the user pick (needs a visible activity); otherwise the saved one,
+  the system default, or the first installed is used.
+- **VAPID**: pass the server's public key in `PushRequest::vapid_key`.
+  Some distributors require it (`register` fails with
+  `NotConfigured("vapid_key")` without it).
+
+## FCM (Android with Google Play services)
+
+Only `firebase-messaging` is added: no Analytics, no other Firebase
+product, no google-services.json and no google-services Gradle plugin.
+The four values of the Firebase Android app (Firebase console, Project
+settings, Your apps) go into the app's `istmo.toml`; istmo-build writes
+them as the string resources Firebase reads at start:
+
+```toml
+[app.notifications.push]
+fcm = { project_id = "myos-prod", sender_id = "123456789012",
+        application_id = { env = "MYOS_FCM_APP_ID" }, api_key = { env = "MYOS_FCM_API_KEY" } }
+```
+
+Auto-init is off: no token exists until the app calls `register`. The
+server sends data messages at high priority, which wake the app's
+messaging service in the background and when the app is closed (not
+after the user force-stops it: Android then delivers nothing until the
+app is opened again). The app needs minSdk 24.
+
+## APNs (iOS)
+
+```toml
+[app.notifications.push]
+apns_environment = "development"   # "production" for builds signed outside Xcode's export
+apple_background = false           # true only for silent (data) pushes
+```
+
+- The App ID needs the Push Notifications capability; istmo-build adds
+  the `aps-environment` entitlement (Xcode writes the distribution
+  profile's value when it exports for the App Store or TestFlight).
+- The registration reports the environment from the embedded
+  provisioning profile (App Store builds use production, the simulator
+  the sandbox): send it with the token.
+- The plugin registers three categories, `istmo.push.public`,
+  `istmo.push.private` and `istmo.push.secret`; the server picks one
+  per message. Private and secret hide the text on a locked screen.
+- `apple_background = true` adds the `remote-notification` background
+  mode: data messages then wake the app (Apple delivers a few per hour).
+- Every alert carries `mutable-content`, so an app may add its own
+  notification service extension; the plugin needs none.
+
+## Web Push
+
+`push-web` adds `PushNotifications` to `WebNotifications`, through the
+plugin's service worker. `PushRequest::vapid_key` is required. Chrome
+shows a notification for every push (`userVisibleOnly`); data messages
+reach the page's stream when it is open, or the next time it loads.
+
+## The app server: istmo-push-sender
+
+```rust
+use istmo_push_sender::{Alert, Message, Sender, Subscription, Target, VapidKey, Visibility,
+    WebPushClient};
+
+let vapid = VapidKey::from_pkcs8_pem(&std::env::var("VAPID_KEY_PEM")?)?;
+let sender = Sender::default()
+    .with_web_push(WebPushClient::new()?.with_vapid(vapid, "mailto:ops@example.com")?);
+
+let message = Message::alert(
+    Alert::new("New message from your coach")
+        .with_body("Session moved to 18:00")
+        .with_channel("messages")
+        .with_visibility(Visibility::Private),
+)
+.with_id("msg-42")
+.with_user_data(r#"{"thread":7}"#);
+
+let target = Subscription::new(endpoint, &p256dh, &auth)?;
+match sender.send(Target::UnifiedPush(&target), &message).await {
+    Ok(_) => {}
+    Err(err) if err.drop_token() => db.delete_push_target(id).await?,
+    Err(err) if err.is_retryable() => queue.retry_later(err.retry_after()),
+    Err(err) => return Err(err.into()),
+}
+```
+
+- `ApnsClient` (HTTP/2, `.p8` key signed as an ES256 JWT, reused for
+  40 minutes), `FcmClient` (service account, cached OAuth2 access
+  token), `WebPushClient` (RFC 8291 encryption, VAPID; also UnifiedPush
+  endpoints).
+- `drop_token()` is true for APNs 410 / `BadDeviceToken` /
+  `DeviceTokenNotForTopic`, FCM `UNREGISTERED` / `SENDER_ID_MISMATCH`,
+  and Web Push / UnifiedPush 404 / 410.
+- Endpoints come from devices: by default only `https` hosts that are
+  not `localhost` or private IP literals are posted to. Check resolved
+  addresses in the transport as well.
+- Nothing is logged, and no error carries a token, an endpoint or
+  payload text.
+
+**Privacy.** APNs and FCM carry the text you send; Web Push and
+UnifiedPush bodies are encrypted to the device. For content Apple or
+Google must not read, send a neutral alert and let the app fetch the
+details.
+
+## Payload convention
+
+Every provider carries one flat string map (FCM `data`, the encrypted
+JSON of Web Push and UnifiedPush, APNs keys next to `aps`):
+
+| Key | Meaning |
+|---|---|
+| `istmo.v` | `"1"` |
+| `istmo.id` | notification id (a later message with it replaces it) |
+| `istmo.title`, `istmo.subtitle`, `istmo.body` | text; a title means "show it" |
+| `istmo.channel`, `istmo.group` | channel and group ids |
+| `istmo.url` | deep link opened on tap |
+| `istmo.ud` | user data handed back in the response |
+| `istmo.vis` | `public`, `private` (default), `secret` |
+| `istmo.silent` | `"1"`: no sound |
+
+Other keys are app data (`PushMessage::data`).
