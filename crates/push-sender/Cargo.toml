@@ -1,0 +1,45 @@
+[package]
+name = "istmo-push-sender"
+version = "0.1.1-alpha.14"
+description = "Server-side push sender for APNs (token auth over HTTP/2), FCM HTTP v1, Web Push and UnifiedPush (RFC 8030 / 8291 / 8292), with typed errors that say when to drop a token."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["push", "apns", "fcm", "webpush", "unifiedpush"]
+categories = ["web-programming::http-client", "network-programming"]
+
+[features]
+default = ["reqwest"]
+# `ReqwestTransport`: HTTP/2 over rustls (ring). Without it, bring a
+# `Transport` (any executor).
+reqwest = ["dep:reqwest"]
+
+[dependencies]
+base64 = "0.22"
+# Request / response types of the `Transport` seam.
+http = "1.4"
+# 0.12, not 0.13: 0.13's rustls feature pulls aws-lc-rs, while 0.12's
+# `rustls-tls` uses ring, the crypto this crate signs and encrypts with.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
+# ES256 (APNs, VAPID), RS256 (Google service accounts), ECDH P-256,
+# HKDF and AES-128-GCM (RFC 8291): one constant-time library for all.
+ring = "0.17"
+# Provider JSON (no derives: payloads are built and read as `Value`).
+serde_json = "1.0"
+
+[lints]
+workspace = true
+
+# Local fake APNs (HTTP/2), token endpoint, FCM and push endpoints.
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1.8", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http2", "http1"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net"] }
+
+[[test]]
+name = "fake_servers"
+required-features = ["reqwest"]

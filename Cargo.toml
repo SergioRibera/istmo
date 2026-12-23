@@ -13,6 +13,7 @@ members = [
     "crates/i18n",
     "crates/window",
     "crates/lint-check",
+    "crates/push-sender",
     "examples/android-demo",
     "examples/bench-android",
     "examples/android-multi/crates/app",
