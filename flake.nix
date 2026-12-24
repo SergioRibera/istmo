@@ -237,7 +237,7 @@
         # ------ `nix develop .#<name>` --------------------------------
         devShells = {
           default = pkgs.mkShell {
-            buildInputs = with pkgs; [ claude-code ] ++ runtimeLibs;
+            buildInputs = runtimeLibs;
 
             nativeBuildInputs = with pkgs; [
               pkg-config
