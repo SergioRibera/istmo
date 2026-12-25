@@ -1,0 +1,31 @@
+# What `desktop::HostSecurity` reads of a real macOS and a real Windows:
+# its parsers are tested everywhere, the tools it asks only exist there.
+name: host-security
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/vpn/src/desktop/security**"
+      - ".github/workflows/host-security.yml"
+  pull_request:
+    paths:
+      - "plugins/vpn/src/desktop/security**"
+      - ".github/workflows/host-security.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test -p istmo-vpn --lib security -- --nocapture
