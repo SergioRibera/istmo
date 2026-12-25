@@ -19,26 +19,40 @@ const TOOL_WAIT: Duration = Duration::from_secs(3);
 
 /// Package databases whose modification time tells when packages last
 /// changed.
-const PACKAGE_DATABASES: [&str; 6] = [
+const PACKAGE_DATABASES: [&str; 10] = [
+    // Debian, Ubuntu and what derives from them.
     "var/lib/dpkg/status",
-    "var/lib/rpm/rpmdb.sqlite",
+    // Fedora and Red Hat 9 on; Red Hat 8; openSUSE and SUSE.
     "usr/lib/sysimage/rpm/rpmdb.sqlite",
+    "var/lib/rpm/rpmdb.sqlite",
     "var/lib/rpm/Packages",
+    "usr/lib/sysimage/rpm/Packages.db",
+    "var/lib/rpm/Packages.db",
+    // Arch, Alpine, Void.
     "var/lib/pacman/local",
     "lib/apk/db/installed",
+    "usr/lib/apk/db/installed",
+    "var/db/xbps/pkgdb-0.38.plist",
 ];
+
+/// Where the volume of the running system is mounted: image-based systems
+/// (Silverblue, Kinoite, `CoreOS`) put a read-only image over `/` and the
+/// disk it is on in `/sysroot`.
+const SYSTEM_MOUNTS: [&str; 2] = ["/", "/sysroot"];
 
 pub(super) fn disk_encrypted() -> Option<bool> {
     let root = Path::new("/");
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let mount = RootMount::find(&mountinfo)?;
-    if mount.filesystem == "zfs" {
-        let mut zfs = Command::new("zfs");
-        zfs.args(["get", "-H", "-o", "value", "encryption", &mount.source]);
-        return zfs_encrypted(&run(&mut zfs, TOOL_WAIT)?.stdout);
-    }
-    let name = mount.block_name(root)?;
-    Some(encrypted(root, &name, 0))
+    SYSTEM_MOUNTS.iter().find_map(|point| {
+        let mount = SystemMount::find(&mountinfo, point)?;
+        if mount.filesystem == "zfs" {
+            let mut zfs = Command::new("zfs");
+            zfs.args(["get", "-H", "-o", "value", "encryption", &mount.source]);
+            return zfs_encrypted(&run(&mut zfs, TOOL_WAIT)?.stdout);
+        }
+        let name = mount.block_name(root)?;
+        Some(encrypted(root, &name, 0))
+    })
 }
 
 pub(super) fn firewall() -> Option<bool> {
@@ -134,26 +148,29 @@ fn encrypted(root: &Path, name: &str, depth: usize) -> bool {
         .any(|name| encrypted(root, &name, depth + 1))
 }
 
-/// The mount of `/` in `/proc/self/mountinfo`.
+/// A mount in `/proc/self/mountinfo`.
 #[derive(Debug, PartialEq, Eq)]
-struct RootMount {
+struct SystemMount {
     major: u32,
     minor: u32,
     filesystem: String,
     source: String,
 }
 
-impl RootMount {
-    /// The last mount on `/` (later mounts hide earlier ones).
-    fn find(mountinfo: &str) -> Option<Self> {
-        mountinfo.lines().filter_map(Self::parse).next_back()
+impl SystemMount {
+    /// The last mount on `point` (later mounts hide earlier ones).
+    fn find(mountinfo: &str, point: &str) -> Option<Self> {
+        mountinfo
+            .lines()
+            .filter_map(|line| Self::parse(line, point))
+            .next_back()
     }
 
-    fn parse(line: &str) -> Option<Self> {
+    fn parse(line: &str, point: &str) -> Option<Self> {
         let (fields, rest) = line.split_once(" - ")?;
         let mut fields = fields.split_whitespace();
         let device = fields.nth(2)?;
-        if fields.nth(1)? != "/" {
+        if fields.nth(1)? != point {
             return None;
         }
         let (major, minor) = device.split_once(':')?;
@@ -235,12 +252,13 @@ mod tests {
 
     #[test]
     fn the_root_mount_is_found() {
-        let mount = RootMount::find(&mountinfo("259:2", "ext4", "/dev/nvme0n1p2")).expect("root");
+        let mount =
+            SystemMount::find(&mountinfo("259:2", "ext4", "/dev/nvme0n1p2"), "/").expect("root");
         assert_eq!((mount.major, mount.minor), (259, 2));
         assert_eq!(mount.filesystem, "ext4");
         assert_eq!(mount.source, "/dev/nvme0n1p2");
         assert_eq!(
-            RootMount::find("22 1 0:21 / /proc rw - proc proc rw\n"),
+            SystemMount::find("22 1 0:21 / /proc rw - proc proc rw\n", "/"),
             None
         );
     }
@@ -263,8 +281,31 @@ mod tests {
         root.write("dev/dm-0", "");
         std::fs::create_dir_all(root.0.join("dev/mapper")).expect("directory");
         symlink(root.0.join("dev/dm-0"), root.0.join("dev/mapper/root")).expect("link");
-        let mount = RootMount::find(&mountinfo("0:33", "btrfs", "/dev/mapper/root")).expect("root");
+        let mount =
+            SystemMount::find(&mountinfo("0:33", "btrfs", "/dev/mapper/root"), "/").expect("root");
         assert_eq!(mount.block_name(&root.0).as_deref(), Some("dm-0"));
+    }
+
+    #[test]
+    fn an_image_over_the_root_leads_to_the_disk_under_it() {
+        let root = Root::new();
+        root.write("sys/class/block/dm-0/dm/uuid", "CRYPT-LUKS2-abc\n");
+        root.write("dev/dm-0", "");
+        let mounts = "25 1 0:33 / / ro - overlay composefs ro\n\
+                      26 25 0:34 /root /sysroot ro - btrfs /dev/dm-0 rw\n";
+        let image = SystemMount::find(mounts, "/").expect("image");
+        assert_eq!(image.block_name(&root.0), None);
+        let disk = SystemMount::find(mounts, "/sysroot").expect("disk");
+        assert_eq!(disk.block_name(&root.0).as_deref(), Some("dm-0"));
+    }
+
+    #[test]
+    fn every_package_manager_s_database_counts() {
+        for database in PACKAGE_DATABASES {
+            let root = Root::new();
+            root.write(database, "");
+            assert!(updated_at_in(&root.0).is_some(), "{database}");
+        }
     }
 
     #[test]
