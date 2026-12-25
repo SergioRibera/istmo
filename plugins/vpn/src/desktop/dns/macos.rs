@@ -329,6 +329,29 @@ pub(super) async fn recover(record: &Record, _journal: &Journal) -> Result<(), D
     Ok(())
 }
 
+/// Empties the caches of Directory Services and of `mDNSResponder`, which
+/// drops its own on `SIGHUP`; there is no API for either.
+#[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]
+pub(super) async fn flush(_applied: &Applied) -> Result<bool, DnsError> {
+    let run = |program: &str, args: &[&str]| {
+        let status = std::process::Command::new(program)
+            .args(args)
+            .status()
+            .map_err(|e| error("empty the DNS cache", e))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(error(
+                "empty the DNS cache",
+                std::io::Error::other(format!("{program}: {status}")),
+            ))
+        }
+    };
+    run("/usr/bin/dscacheutil", &["-flushcache"])?;
+    run("/usr/bin/killall", &["-HUP", "mDNSResponder"])?;
+    Ok(true)
+}
+
 #[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]
 pub(super) async fn intact(
     _backend: DnsBackend,

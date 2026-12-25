@@ -164,6 +164,11 @@ impl ResolvedLink {
         Ok(upstreams_excluding(&servers, self.ifindex))
     }
 
+    /// Empties the caches of every link; resolved has no call for one.
+    pub(crate) async fn flush(&self) -> Result<(), DnsError> {
+        self.call("FlushCaches", &()).await
+    }
+
     /// Hands the link back to resolved's defaults.
     pub(crate) async fn revert(&self) -> Result<(), DnsError> {
         match self.call("RevertLink", &(self.ifindex,)).await {

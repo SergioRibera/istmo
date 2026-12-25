@@ -241,6 +241,18 @@ pub(super) async fn recover(record: &Record, journal: &Journal) -> Result<(), Dn
     }
 }
 
+/// Only resolved keeps answers: the others list servers for libc, which
+/// asks every time, or for a dnsmasq that takes no such call.
+pub(super) async fn flush(applied: &Applied) -> Result<bool, DnsError> {
+    match applied {
+        Applied::Resolved(link) => link.flush().await.map(|()| true),
+        Applied::NetworkManager(_)
+        | Applied::Resolvconf(_)
+        | Applied::File(_)
+        | Applied::Nothing => Ok(false),
+    }
+}
+
 /// Whether the system still has the routing, `None` when the backend
 /// cannot tell (it is then re-asserted).
 pub(super) async fn intact(

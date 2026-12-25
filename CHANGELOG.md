@@ -56,6 +56,10 @@
 
 ### Added
 
+- `istmo-vpn` `desktop::SystemDns::flush`: empties the system's DNS cache
+  (systemd-resolved, macOS, Windows), for an app whose resolver starts
+  answering differently.
+
 - `istmo-vpn` `desktop::RouteGuard` / `RouteGuardConfig`: keeps every
   destination but the listed ranges in a tunnel that holds the default
   route, whatever routes the local network gave the host. Also

@@ -445,6 +445,9 @@ re-applied with a fresh backup of what the system wrote meanwhile.
 
 ## System DNS
 
+`SystemDns::flush` empties the system's DNS cache when your resolver starts
+answering differently (systemd-resolved, macOS, Windows; `false` elsewhere).
+
 `SystemDns::detect` reports the backend; `apply` detects, checks the
 routing against what the backend can do, and applies it.
 

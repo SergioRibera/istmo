@@ -215,13 +215,10 @@ fn rules_parent() -> (&'static str, bool) {
     }
 }
 
-/// Flushes the cache and makes the DNS Client reread its configuration.
-fn refresh(policy: bool) {
-    // SAFETY: plain calls with valid arguments; failures are only logged.
+/// Flushes the DNS Client's cache; `false` when it could not.
+fn flush_cache() -> bool {
+    // SAFETY: plain calls with valid arguments.
     unsafe {
-        if policy {
-            RefreshPolicyEx(1, RP_FORCE);
-        }
         let dnsapi = wide("dnsapi.dll");
         let module = LoadLibraryExW(
             dnsapi.as_ptr(),
@@ -233,8 +230,20 @@ fn refresh(policy: bool) {
         {
             // `BOOL DnsFlushResolverCache(void)`, exported by dnsapi.dll.
             let flush: unsafe extern "system" fn() -> i32 = std::mem::transmute(flush);
-            flush();
+            return flush() != 0;
         }
+        false
+    }
+}
+
+/// Flushes the cache and makes the DNS Client reread its configuration.
+fn refresh(policy: bool) {
+    // SAFETY: plain calls with valid arguments; failures are only logged.
+    unsafe {
+        if policy {
+            RefreshPolicyEx(1, RP_FORCE);
+        }
+        flush_cache();
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if !scm.is_null() {
             let name = wide("Dnscache");
@@ -480,6 +489,11 @@ pub(super) async fn recover(record: &Record, _journal: &Journal) -> Result<(), D
     }
     refresh(policy);
     Ok(())
+}
+
+#[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]
+pub(super) async fn flush(_applied: &Applied) -> Result<bool, DnsError> {
+    Ok(flush_cache())
 }
 
 #[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]

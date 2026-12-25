@@ -453,6 +453,21 @@ impl SystemDns {
         Ok(servers)
     }
 
+    /// Makes the system forget the answers it keeps, for when what the
+    /// app's resolver answers changed: `systemd-resolved`, the macOS
+    /// resolver and the Windows DNS Client. `Ok(false)` where the backend
+    /// has no cache of its own to empty. Programs with a cache of their own,
+    /// such as browsers, keep it.
+    ///
+    /// # Errors
+    ///
+    /// [`DnsError::Backend`] when the system refused.
+    pub async fn flush(&self) -> Result<bool, DnsError> {
+        let flushed = imp::flush(&self.applied).await?;
+        tracing::debug!(backend = %self.backend, flushed, "system DNS cache");
+        Ok(flushed)
+    }
+
     /// Undoes the routing and removes the journal.
     ///
     /// # Errors
