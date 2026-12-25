@@ -27,7 +27,7 @@ raw-window-handle = { version = "0.6", default-features = false }
 # portal, which hands the token on to the browser.
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing = { workspace = true }
-wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zbus = { version = "5", default-features = false, features = ["async-io"] }
