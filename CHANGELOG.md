@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- `istmo-vpn` (desktop): `desktop::HostSecurity`, what the computer says
+  about its protection: system volume encrypted, firewall on, screen lock
+  of everyone signed in, last system update (Linux, macOS, Windows).
+- `istmo-opener` (desktop): `ActivationToken::for_window` and
+  `DesktopOpener::open_activated`, so that a link opened from a Wayland
+  window brings the browser to the front; Linux opens links through the
+  desktop portal, and `xdg-open` when there is none.
+
 ### Changed
 
 - `istmo-vpn` (Android): `VpnClient` reaches `IstmoVpnService` through a

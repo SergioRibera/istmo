@@ -21,6 +21,7 @@
 //! | [`SystemDns`] | systemd-resolved, `NetworkManager`, resolvconf (openresolv / Debian), static `/etc/resolv.conf` | `/etc/resolver/<domain>`, `SystemConfiguration` dynamic store | NRPT, interface name servers |
 //! | [`NetworkInterfaces`] | rtnetlink `RTM_GETLINK` / `RTM_GETADDR` dumps | `getifaddrs`, `SIOCGIFAFLAG_IN6`, `SIOCGIFMEDIA` | `GetAdaptersAddresses` |
 //! | [`NetworkMonitor`] | rtnetlink multicast | `PF_ROUTE` socket | IP Helper change notifications |
+//! | [`HostSecurity`] | dm-crypt, ZFS, nftables or iptables, logind and the session's bus | `FileVault`, application firewall, `sysadminctl`, Software Update | `BitLocker`, Windows Firewall, sign-in settings, installed updates |
 //!
 //! The I/O is executor-agnostic: tunnel queues wait on `async-io`'s
 //! reactor by default (any executor, tokio included, can poll them), and
@@ -91,6 +92,7 @@ mod interfaces;
 mod journal;
 mod link;
 mod monitor;
+mod security;
 mod tun;
 
 use std::fmt;
@@ -112,6 +114,7 @@ pub use interfaces::{
 pub use journal::Journal;
 pub use link::{BypassRoute, Gateway, LinkConfig, LinkError, LinkSetup, Recovered};
 pub use monitor::NetworkMonitor;
+pub use security::HostSecurity;
 pub use tun::{
     DEFAULT_MTU, FrameFormat, Offloads, QueueDiscipline, Tun, TunConfig, TunError, TunQueue,
     TunReader, TunWriter,

@@ -9,7 +9,8 @@ for `geo:`.
 | --- | --- |
 | Android | `ACTION_VIEW` intent in `CATEGORY_BROWSABLE` (`native/android/OpenerBackendImpl.kt`) |
 | iOS | `UIApplication.shared.open` (`native/ios/OpenerBackendImpl.swift`) |
-| Desktop | `DesktopOpener`: `xdg-open`, `open` or `rundll32 url.dll,FileProtocolHandler`, no shell |
+| Linux | `DesktopOpener`: the desktop portal (`org.freedesktop.portal.OpenURI`), else `xdg-open` |
+| macOS, Windows | `DesktopOpener`: `open` or `rundll32 url.dll,FileProtocolHandler`, no shell |
 
 Android API 21 and iOS 14.0 are the plugin's `[min_versions]`, checked by
 the app's `build.rs`; neither needs anything newer than the runtime.
@@ -47,6 +48,23 @@ Every backend only opens `http`, `https`, `mailto`, `tel`, `sms` and
 The mobile backends are registered by the generated
 `IstmoPluginRegistry`; desktop apps register
 `OpenerHost::new(DesktopOpener::default())` themselves.
+
+## Bringing the browser to the front (Wayland)
+
+A Wayland compositor only gives the focus to a window whose launcher
+passes an activation token, asked for by the window that has the focus;
+without one the page opens behind, in a window marked urgent. Ask for it
+on the thread of the window's event loop, then open:
+
+```rust,ignore
+use istmo_opener::{ActivationToken, DesktopOpener};
+
+let token = ActivationToken::for_window(&window); // `None` off Wayland
+DesktopOpener::default().open_activated("https://example.com", token)?;
+```
+
+`window` is anything with raw-window-handle's `HasWindowHandle` and
+`HasDisplayHandle` (a winit window).
 
 ## System settings pages
 

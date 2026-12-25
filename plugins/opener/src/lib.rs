@@ -42,15 +42,31 @@
 //! Xiaomi. Desktop has no such pages: [`DesktopOpener`] answers
 //! [`OpenError::Unsupported`] and `false`.
 //!
+//! # Bringing the browser to the front
+//!
+//! On Wayland an app that opens a URL in a browser already running must
+//! say which click asked for it, or the compositor keeps the browser
+//! where it is, maybe on another workspace: the page opens and nothing
+//! seems to happen. [`ActivationToken::for_window`] asks the compositor
+//! for that permission and [`DesktopOpener::open_activated`] passes it on.
+//!
 //! The generated `IstmoPluginRegistry` registers both mobile backends;
 //! desktop apps register [`DesktopOpener`] themselves.
 
 #![doc(html_root_url = "https://docs.rs/istmo-opener")]
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod activation;
+#[cfg(target_os = "linux")]
+mod portal;
+
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use istmo_macros::{message, plugin};
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use activation::ActivationToken;
 
 /// Wire identifier for the opener plugin.
 pub const OPENER_PLUGIN_ID: &str = "istmo.opener";
@@ -332,11 +348,55 @@ impl DesktopOpener {
         cmd
     }
 
-    fn spawn(url: &str) -> Result<Child, OpenError> {
-        Self::command(url).spawn().map_err(|e| match e.kind() {
+    fn spawn(url: &str, token: Option<&str>) -> Result<Child, OpenError> {
+        let mut command = Self::command(url);
+        if let Some(token) = token {
+            // What launchers hand to the apps they start: the Wayland
+            // token, and its X11 ancestor some toolkits still read.
+            command
+                .env("XDG_ACTIVATION_TOKEN", token)
+                .env("DESKTOP_STARTUP_ID", token);
+        }
+        command.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => OpenError::NoHandler,
             _ => OpenError::Backend(e.to_string()),
         })
+    }
+
+    /// Opens `url` and lets the app that shows it take the focus:
+    /// `token` is the permission [`ActivationToken::for_window`] got for
+    /// the click that asked for it. Without a token, and outside Linux,
+    /// it is [`Opener::open`].
+    ///
+    /// On Linux the token goes through the desktop portal when there is
+    /// one (`xdg-open` may use it too, and drops the token then), and
+    /// through `xdg-open` otherwise.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub async fn open_activated(
+        &self,
+        url: String,
+        token: Option<ActivationToken>,
+    ) -> Result<(), OpenError> {
+        self.policy.check(&url)?;
+        #[cfg(target_os = "linux")]
+        if let Some(token) = &token {
+            match portal::open(&url, token.as_str()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::debug!(%error, "the desktop portal did not open the URL");
+                }
+            }
+        }
+        let (tx, rx) = flume::bounded(1);
+        let child = Self::spawn(&url, token.as_ref().map(ActivationToken::as_str))?;
+        Self::watch(child, tx)?;
+        Self::exit_of(&rx).await
+    }
+
+    async fn exit_of(done: &flume::Receiver<Result<(), OpenError>>) -> Result<(), OpenError> {
+        done.recv_async()
+            .await
+            .unwrap_or_else(|_| Err(OpenError::Backend("opener wait thread vanished".into())))
     }
 
     /// Wait for `child` on a named thread and report its exit status
@@ -390,13 +450,11 @@ impl Opener for DesktopOpener {
         let started = self
             .policy
             .check(&url)
-            .and_then(|()| Self::spawn(&url))
+            .and_then(|()| Self::spawn(&url, None))
             .and_then(|child| Self::watch(child, tx));
         async move {
             started?;
-            rx.recv_async()
-                .await
-                .unwrap_or_else(|_| Err(OpenError::Backend("opener wait thread vanished".into())))
+            Self::exit_of(&rx).await
         }
     }
 

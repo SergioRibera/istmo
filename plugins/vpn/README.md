@@ -512,6 +512,14 @@ Android or iOS):
 - `desktop::NetworkMonitor` and `desktop::DnsWatcher`: when to call
   `SocketBypass::refresh`, `refresh_bypass` and `enforce`, and to take a
   new interface snapshot.
+- `desktop::HostSecurity`: whether the system volume is encrypted, the
+  firewall on and the screen locked for everyone signed in, and when the
+  system was last updated; `None` where the system does not tell. Meant
+  for a privileged service: without root (or an elevated token) the
+  firewall and disk answers may be missing. Linux asks each session's bus
+  for a locker (GNOME, KDE Plasma, Cinnamon, MATE, Xfce and shells with a
+  `Lock` method) and looks for `swayidle`, `hypridle` and the like; a
+  window manager that locks by hand only is unknown.
 - `desktop::packet` and `desktop::IpPrefix`: re-exports of the crate's
   [`packet`](#packets-and-prefixes-every-target) module and `IpPrefix`,
   which are built on every target.

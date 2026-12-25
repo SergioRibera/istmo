@@ -18,6 +18,22 @@ istmo-core = { workspace = true }
 istmo-macros = { workspace = true }
 flume = { workspace = true }
 
+# The window a click came from, for the token that lets the browser take
+# the focus on Wayland.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+raw-window-handle = { version = "0.6", default-features = false }
+
+# xdg-activation on the app's own Wayland connection, and the desktop
+# portal, which hands the token on to the browser.
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing = { workspace = true }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+async-io = "2.6"
+futures-lite = { version = "2.6", default-features = false }
+
 [build-dependencies]
 istmo-build = { workspace = true }
 
@@ -25,5 +41,20 @@ istmo-build = { workspace = true }
 istmo-build = { workspace = true }
 pollster = { workspace = true }
 
-[lints]
-workspace = true
+# The workspace's lints, except that Wayland's display pointer needs one
+# `unsafe` call (`src/activation.rs`).
+[lints.rust]
+unknown_lints = { level = "allow", priority = -2 }
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+redundant_pub_crate = "allow"
+undocumented_unsafe_blocks = "deny"
+unused_async_trait_impl = "allow"
