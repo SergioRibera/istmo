@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use istmo_core::sync::lock;
 use istmo_core::{CancelToken, Runtime};
-use istmo_opener::{DesktopOpener, Opener, SchemePolicy};
+use istmo_opener::{ActivationSource, DesktopOpener, Opener, SchemePolicy};
 
 use crate::pkce::random_u64;
 use crate::{
@@ -86,6 +86,16 @@ impl DesktopWebAuth {
     #[must_use]
     pub fn with_launcher(mut self, launch: LaunchFn) -> Self {
         self.launcher = Launcher::Custom(launch);
+        self
+    }
+
+    /// Asks `source` for the permission that brings the default browser to
+    /// the front (Wayland); a launcher of one's own does not use it.
+    #[must_use]
+    pub fn with_activation(mut self, source: ActivationSource) -> Self {
+        if let Launcher::System(opener) = self.launcher {
+            self.launcher = Launcher::System(opener.with_activation(source));
+        }
         self
     }
 

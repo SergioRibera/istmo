@@ -11,6 +11,8 @@
   `DesktopOpener::open_activated`, so that a link opened from a Wayland
   window brings the browser to the front; Linux opens links through the
   desktop portal, and `xdg-open` when there is none.
+  `DesktopOpener::with_activation` and `istmo-web-auth`'s
+  `DesktopWebAuth::with_activation` ask for the token by themselves.
 
 ### Changed
 

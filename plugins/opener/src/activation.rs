@@ -1,6 +1,37 @@
 //! The permission to take the focus, asked for on behalf of a window.
 
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+
+type Asked = Pin<Box<dyn Future<Output = Option<ActivationToken>> + Send>>;
+
+/// Where a [`DesktopOpener`](crate::DesktopOpener) asks for the token of
+/// each URL it opens: usually the app's window, on its own thread.
+#[derive(Clone)]
+pub struct ActivationSource(Arc<dyn Fn() -> Asked + Send + Sync>);
+
+impl ActivationSource {
+    /// Asks `ask` every time; its `None` opens the URL without a token.
+    pub fn new<F>(ask: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Option<ActivationToken>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(ask())))
+    }
+
+    pub(crate) async fn token(&self) -> Option<ActivationToken> {
+        (self.0)().await
+    }
+}
+
+impl fmt::Debug for ActivationSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActivationSource").finish_non_exhaustive()
+    }
+}
 
 /// A compositor's permission for another app to take the focus: an
 /// xdg-activation token, single use and short-lived (seconds).

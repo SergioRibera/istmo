@@ -63,6 +63,11 @@ let token = ActivationToken::for_window(&window); // `None` off Wayland
 DesktopOpener::default().open_activated("https://example.com", token)?;
 ```
 
+An opener registered as a host asks by itself with
+`DesktopOpener::with_activation(ActivationSource::new(ask))`, where `ask`
+reaches the window's thread and answers its token; `istmo-web-auth`'s
+`DesktopWebAuth::with_activation` takes the same source.
+
 `window` is anything with raw-window-handle's `HasWindowHandle` and
 `HasDisplayHandle` (a winit window).
 

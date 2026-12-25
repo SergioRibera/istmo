@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 use istmo_macros::{message, plugin};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use activation::ActivationToken;
+pub use activation::{ActivationSource, ActivationToken};
 
 /// Wire identifier for the opener plugin.
 pub const OPENER_PLUGIN_ID: &str = "istmo.opener";
@@ -297,6 +297,8 @@ impl OpenerClient {
 #[derive(Debug, Clone, Default)]
 pub struct DesktopOpener {
     policy: SchemePolicy,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    activation: Option<ActivationSource>,
 }
 
 /// How long [`DesktopOpener`] waits for the opener command's exit
@@ -310,7 +312,20 @@ impl DesktopOpener {
     /// An opener that only opens schemes allowed by `policy`.
     #[must_use]
     pub const fn with_policy(policy: SchemePolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            activation: None,
+        }
+    }
+
+    /// Asks `source` for an [`ActivationToken`] before opening each URL,
+    /// so that the app showing it comes to the front.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[must_use]
+    pub fn with_activation(mut self, source: ActivationSource) -> Self {
+        self.activation = Some(source);
+        self
     }
 
     // Each opener takes the URL as one argv entry; none goes through a
@@ -442,20 +457,16 @@ impl DesktopOpener {
 }
 
 impl Opener for DesktopOpener {
-    fn open(
-        &self,
-        url: String,
-    ) -> impl std::future::Future<Output = Result<(), OpenError>> + Send + '_ {
-        let (tx, rx) = flume::bounded(1);
-        let started = self
-            .policy
-            .check(&url)
-            .and_then(|()| Self::spawn(&url, None))
-            .and_then(|child| Self::watch(child, tx));
-        async move {
-            started?;
-            Self::exit_of(&rx).await
+    async fn open(&self, url: String) -> Result<(), OpenError> {
+        self.policy.check(&url)?;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(source) = &self.activation {
+            let token = source.token().await;
+            return self.open_activated(url, token).await;
         }
+        let (tx, rx) = flume::bounded(1);
+        Self::watch(Self::spawn(&url, None)?, tx)?;
+        Self::exit_of(&rx).await
     }
 
     /// Desktop systems have none of these pages.
