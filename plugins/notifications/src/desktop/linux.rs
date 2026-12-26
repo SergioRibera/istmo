@@ -20,11 +20,13 @@
 //! `desktop-entry` hint, the portal registration and the bus name of the
 //! exported portal actions.
 //!
-//! One session-bus connection per backend; signals are read on named
+//! One session-bus connection per backend, its own or the app's
+//! ([`LinuxOptions::with_connection`]); signals are read on named
 //! threads (`istmo-notif-*`) that hold the backend weakly and call the
 //! host's sink without holding a backend lock.
 
 mod app_activation;
+mod bus;
 mod fdo;
 mod kde_job;
 mod portal;
@@ -34,8 +36,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use istmo_core::sync::lock;
-use zbus::blocking::Connection;
+use zbus::Connection;
 
+use self::bus::Bus;
 use super::{Backend, BackendSink, ImageFiles, ImageSlot, StartBackend};
 use crate::{Notification, NotificationError, NotificationImage, PlatformError, Style};
 
@@ -58,6 +61,7 @@ pub enum LinuxRoute {
 pub struct LinuxOptions {
     app_id: Option<String>,
     route: LinuxRoute,
+    connection: Option<Connection>,
 }
 
 impl LinuxOptions {
@@ -82,6 +86,48 @@ impl LinuxOptions {
         self
     }
 
+    /// The session-bus connection to use, for an app that serves
+    /// interfaces of its own under its app id.
+    ///
+    /// A bus name has one owner, and with the portal that has to be the
+    /// backend, for a click to start the app when it is closed. On the
+    /// app's connection both are served under the one name:
+    ///
+    /// ```no_run
+    /// # use istmo_notifications::DesktopNotifications;
+    /// # use istmo_notifications::desktop::linux::LinuxOptions;
+    /// # struct Player;
+    /// # #[zbus::interface(name = "org.example.Player")]
+    /// # impl Player {}
+    /// # fn main() -> zbus::Result<()> {
+    /// let connection = zbus::block_on(
+    ///     zbus::connection::Builder::session()
+    ///         .serve_at("/org/example/Player", Player)
+    ///         .build(),
+    /// )?;
+    /// let notifications = DesktopNotifications::builder(
+    ///     LinuxOptions::new()
+    ///         .with_app_id("org.example.Player")
+    ///         .with_connection(connection)
+    ///         .start(),
+    /// )
+    /// .build();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Serve the interfaces first and leave the name to the backend: it
+    /// takes the app id once everything is served, whichever route it uses,
+    /// so that the call that made D-Bus start the app finds them. Make no
+    /// portal call on the connection before: the portal only lets an app
+    /// say who it is in the first one. A served method must not wait for a
+    /// notification call, whose answer comes on the same connection.
+    #[must_use]
+    pub fn with_connection(mut self, connection: Connection) -> Self {
+        self.connection = Some(connection);
+        self
+    }
+
     /// The start function for [`super::DesktopNotifications::builder`].
     #[must_use = "the backend only starts when the builder calls the returned function"]
     pub fn start(self) -> StartBackend {
@@ -93,23 +139,41 @@ impl LinuxOptions {
             std::env::var("FLATPAK_ID").ok().as_deref(),
             self.app_id.as_deref(),
         );
-        let conn = Connection::session().map_err(platform)?;
+        let bus = Bus::open(self.connection.clone())?;
+        let backend = self.route(&bus, &app_id, sink);
+        // Also without a backend: the interfaces of the app do not depend
+        // on it.
+        if self.connection.is_some() && !bus.claim(&app_id) {
+            tracing::warn!("notifications: another program owns the app id on the session bus");
+        }
+        backend
+    }
+
+    fn route(
+        &self,
+        bus: &Bus,
+        app_id: &str,
+        sink: BackendSink,
+    ) -> Result<Arc<dyn Backend>, NotificationError> {
+        let fdo = |sink| fdo::Fdo::open(bus.clone(), app_id.to_owned(), sink);
         match self.route {
-            LinuxRoute::Server => Ok(fdo::Fdo::open(conn, app_id, sink)?),
-            LinuxRoute::Portal => portal::Portal::open(conn, &app_id, sink)?.ok_or_else(|| {
-                NotificationError::Platform(PlatformError {
-                    code: 0,
-                    message: "the notification portal is not available".to_owned(),
+            LinuxRoute::Server => Ok(fdo(sink)?),
+            LinuxRoute::Portal => {
+                portal::Portal::open(bus.clone(), app_id, sink)?.ok_or_else(|| {
+                    NotificationError::Platform(PlatformError {
+                        code: 0,
+                        message: "the notification portal is not available".to_owned(),
+                    })
                 })
-            }),
+            }
             LinuxRoute::Auto => {
-                let use_portal = sandboxed() || portal::register_host(&conn, &app_id);
+                let use_portal = sandboxed() || portal::register_host(bus, app_id);
                 if use_portal
-                    && let Some(portal) = portal::Portal::open(conn.clone(), &app_id, sink.clone())?
+                    && let Some(portal) = portal::Portal::open(bus.clone(), app_id, sink.clone())?
                 {
                     return Ok(portal);
                 }
-                Ok(fdo::Fdo::open(conn, app_id, sink)?)
+                Ok(fdo(sink)?)
             }
         }
     }
@@ -177,7 +241,7 @@ fn program_name(exe: &Path) -> Option<String> {
 #[expect(clippy::needless_pass_by_value, reason = "used as `map_err(platform)`")]
 fn platform(err: zbus::Error) -> NotificationError {
     let code = match &err {
-        zbus::Error::MethodError(..) => 1,
+        zbus::Error::MethodError(..) | zbus::Error::FDO(_) => 1,
         zbus::Error::InputOutput(_) => 2,
         _ => 0,
     };
@@ -267,14 +331,11 @@ impl Owner {
 
     /// Whether `sender` owns the name; asks the bus again on a mismatch
     /// (the owner may have changed since it was cached).
-    fn is(&self, conn: &Connection, sender: &str) -> bool {
+    fn is(&self, bus: &Bus, sender: &str) -> bool {
         if lock(&self.unique).as_deref() == Some(sender) {
             return true;
         }
-        let owner = zbus::blocking::fdo::DBusProxy::new(conn)
-            .ok()
-            .and_then(|proxy| proxy.get_name_owner(self.name.try_into().ok()?).ok())
-            .map(|owner| owner.to_string());
+        let owner = bus.owner_of(self.name);
         let same = owner.as_deref() == Some(sender);
         *lock(&self.unique) = owner;
         same

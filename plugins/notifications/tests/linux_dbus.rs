@@ -28,10 +28,8 @@ use istmo_notifications::{
     Notifications, NotificationsClient, NotificationsHost, Progress, ReplyOptions, Response, Sound,
     Support,
 };
-use zbus::blocking::Connection;
-use zbus::interface;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::OwnedValue;
+use zbus::{Connection, OwnedVariant, Variant, interface};
 
 const CHILD: &str = "ISTMO_NOTIF_DBUS_CHILD";
 const NAME: &str = "org.freedesktop.Notifications";
@@ -46,7 +44,7 @@ enum Call {
         summary: String,
         body: String,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedValue>,
+        hints: HashMap<String, OwnedVariant>,
         expire: i32,
     },
     Close(u32),
@@ -90,7 +88,7 @@ impl Fake {
         summary: String,
         body: String,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedValue>,
+        hints: HashMap<String, OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
         drop(app_icon);
@@ -155,19 +153,18 @@ fn fake_server(name: &'static str, caps: &[&str]) -> (Connection, flume::Receive
         next: Mutex::new(0),
         calls: tx,
     };
-    let conn = zbus::blocking::connection::Builder::session()
-        .unwrap()
-        .serve_at(PATH, fake)
-        .unwrap()
-        .name(NAME)
-        .unwrap()
-        .build()
-        .unwrap();
+    let conn = zbus::block_on(
+        zbus::connection::Builder::session()
+            .serve_at(PATH, fake)
+            .name(NAME)
+            .build(),
+    )
+    .unwrap();
     (conn, rx)
 }
 
 fn emit(conn: &Connection, f: impl FnOnce(&SignalEmitter<'_>) -> zbus::Result<()>) {
-    let iface = conn.object_server().interface::<_, Fake>(PATH).unwrap();
+    let iface = zbus::block_on(conn.object_server().interface::<_, Fake>(PATH)).unwrap();
     f(iface.signal_emitter()).unwrap();
 }
 
@@ -269,7 +266,7 @@ fn next_dismissal(events: &flume::Receiver<NotificationEvent>) -> Dismissal {
     }
 }
 
-fn int(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
+fn int(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<i64> {
     let value = hints.get(key)?;
     u8::try_from(value)
         .map(i64::from)
@@ -277,13 +274,13 @@ fn int(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
         .ok()
 }
 
-fn text(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn text(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     hints
         .get(key)
         .and_then(|v| String::try_from(v.clone()).ok())
 }
 
-fn boolean(hints: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+fn boolean(hints: &HashMap<String, OwnedVariant>, key: &str) -> Option<bool> {
     hints.get(key).and_then(|v| bool::try_from(v).ok())
 }
 
@@ -468,20 +465,20 @@ fn fdo_backend_against_a_fake_server() {
     let _notify = next_call(&calls);
     let (spoof, _spoof_calls) = {
         let (tx, rx) = flume::unbounded();
-        let conn = zbus::blocking::connection::Builder::session()
-            .unwrap()
-            .serve_at(
-                PATH,
-                Fake {
-                    name: "spoof",
-                    caps: Vec::new(),
-                    next: Mutex::new(0),
-                    calls: tx,
-                },
-            )
-            .unwrap()
-            .build()
-            .unwrap();
+        let conn = zbus::block_on(
+            zbus::connection::Builder::session()
+                .serve_at(
+                    PATH,
+                    Fake {
+                        name: "spoof",
+                        caps: Vec::new(),
+                        next: Mutex::new(0),
+                        calls: tx,
+                    },
+                )
+                .build(),
+        )
+        .unwrap();
         (conn, rx)
     };
     emit(&spoof, |e| {
@@ -560,8 +557,8 @@ impl FakeJobs {
         &self,
         desktop_entry: String,
         capabilities: i32,
-        hints: HashMap<String, OwnedValue>,
-    ) -> zbus::zvariant::OwnedObjectPath {
+        hints: HashMap<String, OwnedVariant>,
+    ) -> zbus::OwnedObjectPath {
         drop((desktop_entry, capabilities, hints));
         let number = {
             let mut next = self.next.lock().unwrap();
@@ -571,37 +568,36 @@ impl FakeJobs {
         let path = format!("/JobView/{number}");
 
         let _sent = self.views.send(path.clone());
-        zbus::zvariant::OwnedObjectPath::try_from(path).unwrap()
+        zbus::OwnedObjectPath::try_from(path).unwrap()
     }
 }
 
 fn fake_jobs() -> (Connection, flume::Receiver<String>) {
     let (tx, rx) = flume::unbounded();
-    let conn = zbus::blocking::connection::Builder::session()
-        .unwrap()
-        .serve_at(
-            "/JobViewServer",
-            FakeJobs {
-                next: Mutex::new(0),
-                views: tx,
-            },
-        )
-        .unwrap()
-        .name("org.kde.JobViewServer")
-        .unwrap()
-        .build()
-        .unwrap();
+    let conn = zbus::block_on(
+        zbus::connection::Builder::session()
+            .serve_at(
+                "/JobViewServer",
+                FakeJobs {
+                    next: Mutex::new(0),
+                    views: tx,
+                },
+            )
+            .name("org.kde.JobViewServer")
+            .build(),
+    )
+    .unwrap();
     (conn, rx)
 }
 
 fn cancel_requested(conn: &Connection, path: &str) {
-    conn.emit_signal(
+    zbus::block_on(conn.emit_signal(
         None::<&str>,
         path,
         "org.kde.JobViewV3",
         "cancelRequested",
         &(),
-    )
+    ))
     .unwrap();
 }
 
@@ -626,7 +622,7 @@ fn kde_job_views_follow_their_server() {
     pollster::block_on(s.client.show_checked(progress("j1"))).unwrap();
     let view = views.recv_timeout(TIMEOUT).expect("a job view");
     // A cancel from anyone but the job server is ignored.
-    let spoofer = Connection::session().unwrap();
+    let spoofer = zbus::block_on(Connection::session()).unwrap();
     cancel_requested(&spoofer, &view);
     std::thread::sleep(Duration::from_millis(300));
     s.host.settle();
@@ -702,7 +698,7 @@ fn live_session_smoke() {
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
-type Dict = HashMap<String, OwnedValue>;
+type Dict = HashMap<String, OwnedVariant>;
 
 struct FakePortal {
     version: u32,
@@ -734,7 +730,7 @@ impl FakePortal {
     #[zbus(property, name = "SupportedOptions")]
     fn supported_options(&self) -> Dict {
         let list = |items: &[&str]| {
-            OwnedValue::try_from(zbus::zvariant::Value::from(
+            OwnedVariant::try_from(Variant::from(
                 items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
             ))
             .unwrap()
@@ -753,11 +749,11 @@ impl FakePortal {
         emitter: &SignalEmitter<'_>,
         id: &str,
         action: &str,
-        parameter: Vec<OwnedValue>,
+        parameter: Vec<OwnedVariant>,
     ) -> zbus::Result<()>;
 }
 
-fn dict_of(value: &OwnedValue) -> Dict {
+fn dict_of(value: &OwnedVariant) -> Dict {
     Dict::try_from(value.try_clone().unwrap()).unwrap()
 }
 
@@ -814,25 +810,21 @@ fn portal_backend_against_a_fake_portal() {
     );
 
     // An exported action: the portal calls ActivateAction on the app id.
-    let observer = Connection::session().unwrap();
-    let platform: HashMap<&str, zbus::zvariant::Value<'_>> =
-        HashMap::from([("activation-token", zbus::zvariant::Value::from("tok-2"))]);
-    observer
-        .call_method(
-            Some(app_id),
-            "/dev/istmo/portal_test",
-            Some("org.freedesktop.Application"),
-            "ActivateAction",
-            &(
-                "istmo-notification",
-                vec![
-                    target,
-                    OwnedValue::from(zbus::zvariant::Str::from("see you")),
-                ],
-                platform,
-            ),
-        )
-        .unwrap();
+    let observer = zbus::block_on(Connection::session()).unwrap();
+    let platform: HashMap<&str, Variant<'_>> =
+        HashMap::from([("activation-token", Variant::from("tok-2"))]);
+    zbus::block_on(observer.call_method(
+        Some(app_id),
+        "/dev/istmo/portal_test",
+        Some("org.freedesktop.Application"),
+        "ActivateAction",
+        &(
+            "istmo-notification",
+            vec![target, OwnedVariant::from(zbus::Str::from("see you"))],
+            platform,
+        ),
+    ))
+    .unwrap();
     let response = next_response(&s.responses);
     assert_eq!(response.kind(), Response::Reply("see you"));
     assert_eq!(response.user_data.as_deref(), Some("thread=7"));
@@ -841,10 +833,12 @@ fn portal_backend_against_a_fake_portal() {
 
     // A non-exported activation (signal): the default action.
     let default_target = dict["default-action-target"].try_clone().unwrap();
-    let iface = portal
-        .object_server()
-        .interface::<_, FakePortal>(PORTAL_PATH)
-        .unwrap();
+    let iface = zbus::block_on(
+        portal
+            .object_server()
+            .interface::<_, FakePortal>(PORTAL_PATH),
+    )
+    .unwrap();
     zbus::block_on(FakePortal::action_invoked(
         iface.signal_emitter(),
         "chat",
@@ -865,14 +859,13 @@ type PortalCalls = flume::Receiver<(String, Option<Dict>)>;
 
 fn fake_portal(version: u32) -> (Connection, PortalCalls) {
     let (tx, calls) = flume::unbounded();
-    let portal = zbus::blocking::connection::Builder::session()
-        .unwrap()
-        .serve_at(PORTAL_PATH, FakePortal { version, calls: tx })
-        .unwrap()
-        .name(PORTAL)
-        .unwrap()
-        .build()
-        .unwrap();
+    let portal = zbus::block_on(
+        zbus::connection::Builder::session()
+            .serve_at(PORTAL_PATH, FakePortal { version, calls: tx })
+            .name(PORTAL)
+            .build(),
+    )
+    .unwrap();
     (portal, calls)
 }
 
@@ -884,22 +877,22 @@ fn added(calls: &PortalCalls, id: &str) -> Dict {
 
 /// A serialized `(sv)` portal value: its kind and the value inside its
 /// variant.
-fn serialized(value: &OwnedValue) -> (String, OwnedValue) {
+fn serialized(value: &OwnedVariant) -> (String, OwnedVariant) {
     let (kind, inner) =
-        <(String, OwnedValue)>::try_from(value.try_clone().unwrap()).expect("an (sv) value");
-    let zbus::zvariant::Value::Value(inner) = &*inner else {
+        <(String, OwnedVariant)>::try_from(value.try_clone().unwrap()).expect("an (sv) value");
+    let Variant::Variant(inner) = &*inner else {
         panic!("the second field is not a variant: {inner:?}");
     };
-    (kind, OwnedValue::try_from(&**inner).unwrap())
+    (kind, OwnedVariant::try_from(&**inner).unwrap())
 }
 
 /// The bytes behind a `file-descriptor` value, after checking the fd is a
 /// sealed memfd the portal can trust.
-fn sealed_bytes(value: &OwnedValue) -> Vec<u8> {
+fn sealed_bytes(value: &OwnedVariant) -> Vec<u8> {
     use std::io::Read;
     use std::os::fd::AsFd;
 
-    let zbus::zvariant::Value::Fd(fd) = &**value else {
+    let Variant::Fd(fd) = &**value else {
         panic!("not an fd: {value:?}");
     };
     let fd = fd.as_fd().try_clone_to_owned().unwrap();
@@ -915,7 +908,7 @@ fn sealed_bytes(value: &OwnedValue) -> Vec<u8> {
     bytes
 }
 
-fn text_of(value: &OwnedValue) -> String {
+fn text_of(value: &OwnedVariant) -> String {
     String::try_from(value.try_clone().unwrap()).unwrap()
 }
 
@@ -1025,4 +1018,197 @@ fn a_wrapped_program_notifies_by_its_own_name() {
     };
     assert_eq!(app, "acme");
     assert_eq!(text(&hints, "desktop-entry").as_deref(), Some("acme"));
+}
+
+/// What an app offers under its own id, next to its notifications.
+struct Greeter;
+
+#[allow(
+    clippy::unused_self,
+    clippy::missing_const_for_fn,
+    reason = "the D-Bus method shape"
+)]
+#[interface(name = "dev.istmo.Greeter")]
+impl Greeter {
+    fn greet(&self) -> &'static str {
+        "hello"
+    }
+}
+
+const SHARED_ID: &str = "dev.istmo.shared-test";
+const SHARED_PATH: &str = "/dev/istmo/shared_test";
+
+/// The connection of an app that serves [`Greeter`] and leaves its name to
+/// the backend.
+fn app_connection() -> Connection {
+    zbus::block_on(
+        zbus::connection::Builder::session()
+            .serve_at(SHARED_PATH, Greeter)
+            .build(),
+    )
+    .unwrap()
+}
+
+/// What another program gets when it calls the app by its name.
+fn greeting() -> zbus::Result<String> {
+    zbus::block_on(async {
+        Connection::session()
+            .await?
+            .call_method(
+                Some(SHARED_ID),
+                SHARED_PATH,
+                Some("dev.istmo.Greeter"),
+                "Greet",
+                &(),
+            )
+            .await?
+            .body()
+            .deserialize()
+    })
+}
+
+fn owner_of(name: &str) -> Option<String> {
+    zbus::block_on(async {
+        let conn = Connection::session().await.unwrap();
+        let bus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+        bus.get_name_owner(name.try_into().unwrap())
+            .await
+            .ok()
+            .map(|owner| owner.to_string())
+    })
+}
+
+#[test]
+fn the_app_and_the_portal_reach_one_name() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("the_app_and_the_portal_reach_one_name");
+    }
+    let (_portal, calls) = fake_portal(2);
+    let conn = app_connection();
+    let own = conn.unique_name().unwrap().to_string();
+    let s = setup(
+        LinuxOptions::new()
+            .with_app_id(SHARED_ID)
+            .with_route(LinuxRoute::Portal)
+            .with_connection(conn),
+    );
+    assert_eq!(owner_of(SHARED_ID), Some(own));
+    assert_eq!(greeting().unwrap(), "hello");
+
+    // Taps still reach the app when it is closed: the action is exported.
+    let caps = pollster::block_on(s.client.capabilities()).unwrap();
+    assert_eq!(caps.support(Feature::TapWhenClosed), Support::Native);
+    pollster::block_on(
+        s.client
+            .show_checked(Notification::new("chat", "Ana").unwrap()),
+    )
+    .unwrap();
+    let dict = added(&calls, "chat");
+    assert_eq!(text_of(&dict["default-action"]), "app.istmo-notification");
+    let target = dict["default-action-target"].try_clone().unwrap();
+    zbus::block_on(async {
+        Connection::session()
+            .await
+            .unwrap()
+            .call_method(
+                Some(SHARED_ID),
+                SHARED_PATH,
+                Some("org.freedesktop.Application"),
+                "ActivateAction",
+                &("istmo-notification", vec![target], Dict::new()),
+            )
+            .await
+            .unwrap();
+    });
+    assert_eq!(next_response(&s.responses).kind(), Response::Open);
+    assert_eq!(greeting().unwrap(), "hello");
+}
+
+#[test]
+fn an_app_that_took_its_name_first_keeps_exported_actions() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("an_app_that_took_its_name_first_keeps_exported_actions");
+    }
+    let (_portal, _calls) = fake_portal(2);
+    let conn = app_connection();
+    zbus::block_on(conn.request_name(SHARED_ID)).unwrap();
+    let s = setup(
+        LinuxOptions::new()
+            .with_app_id(SHARED_ID)
+            .with_route(LinuxRoute::Portal)
+            .with_connection(conn),
+    );
+    let caps = pollster::block_on(s.client.capabilities()).unwrap();
+    assert_eq!(caps.support(Feature::TapWhenClosed), Support::Native);
+    assert_eq!(greeting().unwrap(), "hello");
+}
+
+#[test]
+fn a_name_of_another_program_leaves_plain_actions() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("a_name_of_another_program_leaves_plain_actions");
+    }
+    let (_portal, calls) = fake_portal(2);
+    let other = zbus::block_on(Connection::session()).unwrap();
+    zbus::block_on(other.request_name(SHARED_ID)).unwrap();
+    let s = setup(
+        LinuxOptions::new()
+            .with_app_id(SHARED_ID)
+            .with_route(LinuxRoute::Portal)
+            .with_connection(app_connection()),
+    );
+    pollster::block_on(
+        s.client
+            .show_checked(Notification::new("chat", "Ana").unwrap()),
+    )
+    .unwrap();
+    let dict = added(&calls, "chat");
+    assert_eq!(text_of(&dict["default-action"]), "istmo-notification");
+    assert_eq!(
+        owner_of(SHARED_ID).as_deref(),
+        other.unique_name().map(|n| n.as_str())
+    );
+}
+
+#[test]
+fn the_server_route_takes_the_name_of_a_given_connection() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("the_server_route_takes_the_name_of_a_given_connection");
+    }
+    let (server, calls) = fake_server("mako", &["body", "actions"]);
+    let s = setup(
+        LinuxOptions::new()
+            .with_app_id(SHARED_ID)
+            .with_connection(app_connection()),
+    );
+    assert_eq!(greeting().unwrap(), "hello");
+    pollster::block_on(
+        s.client
+            .show_checked(Notification::new("chat", "Ana").unwrap()),
+    )
+    .unwrap();
+    assert!(matches!(next_call(&calls), Call::Notify { .. }));
+    emit(&server, |e| {
+        zbus::block_on(Fake::action_invoked(e, 1, "default"))
+    });
+    assert_eq!(next_response(&s.responses).kind(), Response::Open);
+}
+
+/// `zbus::block_on` panics inside another one, and inside a Tokio task in a
+/// build with that feature: the backend must not depend on where it is
+/// called from.
+#[test]
+fn notifications_show_from_inside_a_runtime() {
+    if std::env::var_os(CHILD).is_none() {
+        return run_child("notifications_show_from_inside_a_runtime");
+    }
+    let (_server, calls) = fake_server("mako", &["body"]);
+    let s = setup(LinuxOptions::new().with_route(LinuxRoute::Server));
+    zbus::block_on(async {
+        s.client
+            .show_checked(Notification::new("chat", "Ana").unwrap())
+            .await
+    })
+    .unwrap();
+    assert!(matches!(next_call(&calls), Call::Notify { .. }));
 }

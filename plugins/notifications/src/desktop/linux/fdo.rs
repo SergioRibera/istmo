@@ -15,11 +15,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
 use istmo_core::sync::lock;
-use zbus::MatchRule;
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
-use zbus::zvariant::Value;
+use zbus::{MatchRule, Variant};
 
+use super::bus::{Bus, wait};
 use super::{Owner, Picked, file_uri, kde_job, pick_image, platform, set_activation_token, spawn};
 use crate::coalesce::Rate;
 use crate::desktop::{Activation, Backend, BackendInfo, BackendSink, ShowMode, Shown};
@@ -99,7 +98,7 @@ struct State {
 
 /// The freedesktop backend.
 pub(super) struct Fdo {
-    conn: Connection,
+    bus: Bus,
     app_id: String,
     sink: BackendSink,
     state: Mutex<State>,
@@ -120,27 +119,23 @@ impl std::fmt::Debug for Fdo {
 
 impl Fdo {
     pub(super) fn open(
-        conn: Connection,
+        bus: Bus,
         app_id: String,
         sink: BackendSink,
     ) -> Result<Arc<Self>, NotificationError> {
         // Match rules go in before the first `Notify`.
-        let signals = MessageIterator::for_match_rule(
-            MatchRule::builder()
-                .msg_type(Type::Signal)
-                .interface(NAME)
-                .and_then(|r| r.path(PATH))
-                .map_err(platform)?
-                .build(),
-            &conn,
-            Some(256),
-        )
-        .map_err(platform)?;
-        let owners = zbus::blocking::fdo::DBusProxy::new(&conn)
-            .and_then(|proxy| proxy.receive_name_owner_changed_with_args(&[(0, NAME)]))
+        let signals = bus
+            .signals(
+                MatchRule::builder()
+                    .msg_type(Type::Signal)
+                    .interface(NAME)
+                    .path(PATH),
+                256,
+            )
             .map_err(platform)?;
+        let owners = bus.owner_changes(NAME).map_err(platform)?;
         let fdo = Arc::new_cyclic(|me| Self {
-            conn,
+            bus,
             app_id,
             sink,
             state: Mutex::default(),
@@ -179,21 +174,24 @@ impl Fdo {
         if let Some(server) = &lock(&self.state).server {
             return Ok(Arc::clone(server));
         }
-        let caps: Vec<String> = self
-            .conn
-            .call_method(Some(NAME), PATH, Some(NAME), "GetCapabilities", &())
+        let caps: Vec<String> =
+            wait(
+                self.bus
+                    .call_method(Some(NAME), PATH, Some(NAME), "GetCapabilities", &()),
+            )
             .and_then(|reply| reply.body().deserialize())
             .map_err(platform)?;
-        let (name, _vendor, version, _spec): (String, String, String, String) = self
-            .conn
-            .call_method(Some(NAME), PATH, Some(NAME), "GetServerInformation", &())
-            .and_then(|reply| reply.body().deserialize())
-            .map_err(platform)?;
+        let (name, _vendor, version, _spec): (String, String, String, String) = wait(
+            self.bus
+                .call_method(Some(NAME), PATH, Some(NAME), "GetServerInformation", &()),
+        )
+        .and_then(|reply| reply.body().deserialize())
+        .map_err(platform)?;
         let lower = name.to_ascii_lowercase();
         let value_hint = ["dunst", "mako", "swaync", "swaynotificationcenter", "xfce"]
             .iter()
             .any(|known| lower.contains(known));
-        let kde_jobs = lower == "plasma" && kde_job::available(&self.conn);
+        let kde_jobs = lower == "plasma" && kde_job::available(&self.bus);
         let server = Arc::new(Server {
             info: info(&caps, &name, &version, value_hint || kde_jobs),
             caps,
@@ -267,7 +265,7 @@ impl Fdo {
         let (Some(member), Some(sender)) = (header.member(), header.sender()) else {
             return;
         };
-        if !self.owner.is(&self.conn, sender.as_str()) {
+        if !self.owner.is(&self.bus, sender.as_str()) {
             return;
         }
         let body = message.body();
@@ -384,7 +382,7 @@ impl Fdo {
                 carried: None,
             });
         } else {
-            if let Err(err) = kde_job::terminate(&self.conn, path) {
+            if let Err(err) = kde_job::terminate(&self.bus, path) {
                 tracing::debug!(%err, "notifications: job view not ended");
             }
             self.sink.dismissed(&id, DismissReason::User);
@@ -395,9 +393,7 @@ impl Fdo {
         if std::mem::replace(&mut lock(&self.state).job_listener, true) {
             return Ok(());
         }
-        let owners = zbus::blocking::fdo::DBusProxy::new(&self.conn)
-            .and_then(|proxy| proxy.receive_name_owner_changed_with_args(&[(0, kde_job::SERVER)]))
-            .map_err(platform)?;
+        let owners = self.bus.owner_changes(kde_job::SERVER).map_err(platform)?;
         let weak: Weak<Self> = Arc::downgrade(self);
         spawn("istmo-notif-kjob-owner", move || {
             for change in owners {
@@ -408,17 +404,16 @@ impl Fdo {
                 }
             }
         })?;
-        let cancels = MessageIterator::for_match_rule(
-            MatchRule::builder()
-                .msg_type(Type::Signal)
-                .interface(kde_job::VIEW_IFACE)
-                .and_then(|r| r.member("cancelRequested"))
-                .map_err(platform)?
-                .build(),
-            &self.conn,
-            Some(64),
-        )
-        .map_err(platform)?;
+        let cancels = self
+            .bus
+            .signals(
+                MatchRule::builder()
+                    .msg_type(Type::Signal)
+                    .interface(kde_job::VIEW_IFACE)
+                    .member("cancelRequested"),
+                64,
+            )
+            .map_err(platform)?;
         let weak: Weak<Self> = Arc::downgrade(self);
         spawn("istmo-notif-kjob", move || {
             for message in cancels {
@@ -426,7 +421,7 @@ impl Fdo {
                 let Ok(message) = message else { continue };
                 let header = message.header();
                 if let (Some(path), Some(sender)) = (header.path(), header.sender())
-                    && fdo.job_owner.is(&fdo.conn, sender.as_str())
+                    && fdo.job_owner.is(&fdo.bus, sender.as_str())
                 {
                     fdo.job_cancelled(path.as_str());
                 }
@@ -435,16 +430,15 @@ impl Fdo {
     }
 
     fn close_note(&self, server_id: u32) -> Result<(), NotificationError> {
-        self.conn
-            .call_method(
-                Some(NAME),
-                PATH,
-                Some(NAME),
-                "CloseNotification",
-                &(server_id,),
-            )
-            .map(drop)
-            .map_err(platform)
+        wait(self.bus.call_method(
+            Some(NAME),
+            PATH,
+            Some(NAME),
+            "CloseNotification",
+            &(server_id,),
+        ))
+        .map(drop)
+        .map_err(platform)
     }
 
     fn show_job(self: &Arc<Self>, shown: &Shown<'_>) -> Result<(), NotificationError> {
@@ -482,12 +476,12 @@ impl Fdo {
             }
         };
         match previous {
-            Some(Ok(path)) => return kde_job::update(&self.conn, &path, &props).map_err(platform),
+            Some(Ok(path)) => return kde_job::update(&self.bus, &path, &props).map_err(platform),
             Some(Err(server_id)) => self.close_note(server_id)?,
             None => {}
         }
         self.listen_jobs()?;
-        let path = kde_job::request(&self.conn, &self.app_id, &props).map_err(platform)?;
+        let path = kde_job::request(&self.bus, &self.app_id, &props).map_err(platform)?;
         let mut state = lock(&self.state);
         state.by_job.insert(path.clone(), n.id.clone());
         state
@@ -547,32 +541,30 @@ impl Backend for Fdo {
             }
         };
         if let Some(path) = job
-            && let Err(err) = kde_job::terminate(&self.conn, &path)
+            && let Err(err) = kde_job::terminate(&self.bus, &path)
         {
             tracing::debug!(%err, "notifications: job view not ended");
         }
         let post = notify_args(&server, &self.app_id, shown);
         lock(&self.state).notifying += 1;
-        let notified: Result<u32, NotificationError> = self
-            .conn
-            .call_method(
-                Some(NAME),
-                PATH,
-                Some(NAME),
-                "Notify",
-                &(
-                    self.app_id.as_str(),
-                    replaces,
-                    "",
-                    n.title.as_str(),
-                    post.body.as_str(),
-                    &post.actions,
-                    &post.hints,
-                    post.expire,
-                ),
-            )
-            .and_then(|reply| reply.body().deserialize())
-            .map_err(platform);
+        let notified: Result<u32, NotificationError> = wait(self.bus.call_method(
+            Some(NAME),
+            PATH,
+            Some(NAME),
+            "Notify",
+            &(
+                self.app_id.as_str(),
+                replaces,
+                "",
+                n.title.as_str(),
+                post.body.as_str(),
+                &post.actions,
+                &post.hints,
+                post.expire,
+            ),
+        ))
+        .and_then(|reply| reply.body().deserialize())
+        .map_err(platform);
         let early = {
             let mut state = lock(&self.state);
             state.notifying -= 1;
@@ -634,9 +626,7 @@ impl Backend for Fdo {
         };
         match entry {
             Some(Entry::Note { server_id, .. }) => self.close_note(server_id),
-            Some(Entry::Job { path, .. }) => {
-                kde_job::terminate(&self.conn, &path).map_err(platform)
-            }
+            Some(Entry::Job { path, .. }) => kde_job::terminate(&self.bus, &path).map_err(platform),
             None => Ok(()),
         }
     }
@@ -646,7 +636,7 @@ impl Backend for Fdo {
 struct Post<'a> {
     body: String,
     actions: Vec<&'a str>,
-    hints: HashMap<&'a str, Value<'a>>,
+    hints: HashMap<&'a str, Variant<'a>>,
     expire: i32,
     reply_key: Option<String>,
 }
@@ -658,7 +648,7 @@ struct Post<'a> {
 fn notify_args<'a>(server: &Server, app_id: &'a str, shown: &Shown<'a>) -> Post<'a> {
     let n = shown.notification;
     // Room for the usual hints: no rehash while they go in.
-    let mut hints: HashMap<&'a str, Value<'a>> = HashMap::with_capacity(12 + n.linux_hints.len());
+    let mut hints: HashMap<&'a str, Variant<'a>> = HashMap::with_capacity(12 + n.linux_hints.len());
 
     let mut actions = Vec::new();
     let mut reply_key = None;
@@ -675,10 +665,13 @@ fn notify_args<'a>(server: &Server, app_id: &'a str, shown: &Shown<'a>) -> Post<
                 });
                 if let Some(options) = options {
                     if let Some(text) = &options.placeholder {
-                        hints.insert("x-kde-reply-placeholder-text", Value::from(text.as_str()));
+                        hints.insert("x-kde-reply-placeholder-text", Variant::from(text.as_str()));
                     }
                     if let Some(text) = &options.submit_title {
-                        hints.insert("x-kde-reply-submit-button-text", Value::from(text.as_str()));
+                        hints.insert(
+                            "x-kde-reply-submit-button-text",
+                            Variant::from(text.as_str()),
+                        );
                     }
                 }
             } else {
@@ -692,7 +685,7 @@ fn notify_args<'a>(server: &Server, app_id: &'a str, shown: &Shown<'a>) -> Post<
         && let Some(progress) = &n.progress
     {
         if let Some(value) = progress.value {
-            hints.insert("value", Value::I32(i32::from(percent(value))));
+            hints.insert("value", Variant::I32(i32::from(percent(value))));
         }
         // The bar replaced the text line; the label stays readable.
         if let Some(label) = progress.label.as_deref().filter(|l| !l.is_empty()) {
@@ -707,48 +700,48 @@ fn notify_args<'a>(server: &Server, app_id: &'a str, shown: &Shown<'a>) -> Post<
     }
 
     if let Some(level) = n.interruption {
-        hints.insert("urgency", Value::U8(urgency(level)));
+        hints.insert("urgency", Variant::U8(urgency(level)));
     }
     if let Some(category) = category(n) {
-        hints.insert("category", Value::from(category));
+        hints.insert("category", Variant::from(category));
     }
-    hints.insert("desktop-entry", Value::from(app_id));
+    hints.insert("desktop-entry", Variant::from(app_id));
     match pick_image(n, shown.images, true) {
         Some(Picked::File(path)) => {
             let uri = file_uri(path);
             if server.has("x-kde-urls") && matches!(n.style, Style::Picture(_)) {
-                hints.insert("x-kde-urls", Value::from(vec![uri.clone()]));
+                hints.insert("x-kde-urls", Variant::from(vec![uri.clone()]));
             }
-            hints.insert("image-path", Value::from(uri));
+            hints.insert("image-path", Variant::from(uri));
         }
         Some(Picked::Named(name)) => {
-            hints.insert("image-path", Value::from(name.to_owned()));
+            hints.insert("image-path", Variant::from(name.to_owned()));
         }
         None => {}
     }
     let silent = matches!(n.sound, Some(Sound::Silent))
         || matches!(shown.mode, ShowMode::Replace { alert: false });
     if silent {
-        hints.insert("suppress-sound", Value::from(true));
+        hints.insert("suppress-sound", Variant::from(true));
     } else if let Some(Sound::Named(name)) = &n.sound {
         if name.contains('/') {
-            hints.insert("sound-file", Value::from(name.as_str()));
+            hints.insert("sound-file", Variant::from(name.as_str()));
         } else {
-            hints.insert("sound-name", Value::from(name.as_str()));
+            hints.insert("sound-name", Variant::from(name.as_str()));
         }
     }
     if n.ongoing {
-        hints.insert("resident", Value::from(true));
+        hints.insert("resident", Variant::from(true));
     } else if n.timeout_ms.is_some() {
         // It goes away on its own; no point keeping it in the history.
-        hints.insert("transient", Value::from(true));
+        hints.insert("transient", Variant::from(true));
     }
     for hint in &n.linux_hints {
         let value = match &hint.value {
-            HintValue::Bool(b) => Value::from(*b),
-            HintValue::Number(v) => Value::from(*v),
-            HintValue::Text(text) => Value::from(text.as_str()),
-            HintValue::Bytes(bytes) => Value::from(bytes.clone()),
+            HintValue::Bool(b) => Variant::from(*b),
+            HintValue::Number(v) => Variant::from(*v),
+            HintValue::Text(text) => Variant::from(text.as_str()),
+            HintValue::Bytes(bytes) => Variant::from(bytes.clone()),
         };
         hints.insert(hint.key.as_str(), value);
     }

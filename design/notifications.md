@@ -708,7 +708,9 @@ sound = "ding"
   host registry accepts the app id; fdo otherwise. For exported portal
   actions the plugin owns `<app id>` and serves
   `org.freedesktop.Application` on the derived path only when the name
-  is free (a GApplication app owns it already: then non-exported actions);
+  is free (a GApplication app owns it already: then non-exported actions).
+  An app with interfaces of its own under that name hands over its
+  connection (`with_connection`) and leaves the name to the plugin;
   packaging writes the D-Bus `.service` file and `DBusActivatable=true`.
 - macOS: bundle required; `NotBundled` everywhere otherwise, logged once
   at warn; README and `istmo doctor` say so.
@@ -1248,9 +1250,8 @@ in that module.
 ## Implementation notes (Linux, as built)
 
 Branch `notif-linux`, step 3 (Linux part). `src/desktop/linux.rs` +
-`desktop/linux/{fdo,portal,kde_job,app_activation}.rs`; zbus 5 blocking
-(`blocking-api` + `async-io`, no tokio, no serde of our own), the
-tray / launcher-actions setup. No `unsafe`.
+`desktop/linux/{fdo,portal,kde_job,app_activation}.rs`; zbus 6
+(`default-rt`, no tokio, no serde of our own). No `unsafe`.
 
 ### Shape
 
@@ -1264,7 +1265,13 @@ tray / launcher-actions setup. No `unsafe`.
   accepted on the host -> portal (when its `version` property reads),
   else fdo. `Server` / `Portal` force one. The `container` variable of
   toolbox / podman is not a sandbox signal: those share the host bus.
-- One session connection per backend. Signals are read on named threads
+- One session connection per backend, its own or the app's
+  (`with_connection`: the name is taken in every route, once everything is
+  served, and one this connection already owns counts as owned).
+  zbus 6 has no blocking API: `istmo-notif-bus` stays in `zbus::block_on`
+  so that the connection runs, also when another crate turns on zbus's
+  `tokio` feature, and calls wait with pollster, since `zbus::block_on`
+  panics inside a Tokio task. Signals are read on named threads
   (`istmo-notif-fdo`, `-owner`, `-kjob`, `-portal`) holding the backend
   weakly; no backend lock is held across a sink call or a D-Bus call. No
   sink call happens inside the start function.

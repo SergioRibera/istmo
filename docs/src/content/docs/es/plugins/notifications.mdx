@@ -234,6 +234,11 @@ forzar una ruta, construye el host con
 (`istmo_notifications::desktop::linux`). El app id es `FLATPAK_ID`, si
 no `with_app_id`, si no el nombre del ejecutable.
 
+Una app que sirve interfaces D-Bus propias bajo su app id pasa su
+conexión con `LinuxOptions::with_connection` y deja que el backend tome
+el nombre: un nombre del bus tiene un solo dueño, y el portal lo
+necesita para iniciar la app con un clic.
+
 - **Servidor**: las actualizaciones usan `replaces_id`, las silenciosas
   llevan `suppress-sound`. El progreso es una barra en dunst, mako,
   swaync y xfce4-notifyd (pista `value`), una vista de trabajo con botón

@@ -150,7 +150,9 @@ page of the docs.
   actions: package a D-Bus `.service` file for the app id and set
   `DBusActivatable=true`. `desktop::linux::LinuxOptions` sets the app id
   (default: `FLATPAK_ID`, else the executable's name) or forces the
-  server or the portal. Progress is a bar on dunst, mako, swaync and
+  server or the portal. The portal route owns the app id on the session
+  bus: an app that serves D-Bus interfaces under that name passes its
+  connection with `LinuxOptions::with_connection`. Progress is a bar on dunst, mako, swaync and
   xfce4-notifyd, a job view on KDE Plasma, text elsewhere.
 - **Web scheduling only runs while the page is open.** Browsers have no
   notification scheduler.

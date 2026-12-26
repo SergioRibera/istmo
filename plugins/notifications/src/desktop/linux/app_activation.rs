@@ -5,8 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zbus::interface;
-use zbus::zvariant::OwnedValue;
+use zbus::{OwnedVariant, interface};
 
 use super::portal::{ACTION, Shared};
 
@@ -32,12 +31,12 @@ impl Application {
 impl Application {
     /// Plain activation (the launcher, `gapplication launch`): only the
     /// activation token is kept; the app raises itself.
-    fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
+    fn activate(&self, platform_data: HashMap<String, OwnedVariant>) {
         Shared::platform_data(&platform_data);
     }
 
     /// Files and URIs: not this plugin's (`istmo.deeplinks` reads argv).
-    fn open(&self, uris: Vec<String>, platform_data: HashMap<String, OwnedValue>) {
+    fn open(&self, uris: Vec<String>, platform_data: HashMap<String, OwnedVariant>) {
         tracing::debug!(count = uris.len(), "notifications: Open ignored");
         Shared::platform_data(&platform_data);
     }
@@ -47,8 +46,8 @@ impl Application {
     fn activate_action(
         &self,
         action_name: String,
-        parameter: Vec<OwnedValue>,
-        platform_data: HashMap<String, OwnedValue>,
+        parameter: Vec<OwnedVariant>,
+        platform_data: HashMap<String, OwnedVariant>,
     ) {
         Shared::platform_data(&platform_data);
         if action_name == ACTION {

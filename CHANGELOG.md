@@ -4,6 +4,11 @@
 
 ### Added
 
+- `istmo-notifications` (Linux): `LinuxOptions::with_connection`, for an
+  app that serves D-Bus interfaces of its own under its app id. A bus name
+  has one owner: the app and the notification portal's actions now share
+  it, so other programs reach the app and a click still starts it when it
+  is closed.
 - `istmo-vpn` (desktop): `desktop::HostSecurity`, what the computer says
   about its protection: system volume encrypted, firewall on, screen lock
   of everyone signed in, last system update (Linux, macOS, Windows).
@@ -16,6 +21,8 @@
 
 ### Changed
 
+- `istmo-notifications` (Linux): zbus 6 instead of 5, as
+  `istmo-screen-capture` and ashpd.
 - `istmo-vpn` (Android): `VpnClient` reaches `IstmoVpnService` through a
   binder link (a `Messenger` bound with its own intent action, without
   creating the service, bound again when the service stops or its process

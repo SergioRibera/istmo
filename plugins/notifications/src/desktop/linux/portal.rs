@@ -28,13 +28,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use istmo_core::sync::lock;
-use zbus::MatchRule;
-use zbus::blocking::{Connection, MessageIterator};
-use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::message::Type;
-use zbus::zvariant::{Fd, OwnedValue, StructureBuilder, Value};
+use zbus::wire::StructureBuilder;
+use zbus::{Fd, MatchRule, OwnedVariant, Variant};
 
 use super::app_activation::Application;
+use super::bus::{Bus, wait};
 use super::sealed::SealedCopy;
 use super::{Owner, Picked, pick_image, platform, set_activation_token, spawn};
 use crate::coalesce::Rate;
@@ -68,15 +67,15 @@ const T_URL: &str = "istmo-url";
 /// Registers a host (unsandboxed) app id with the portal: it must be the
 /// connection's first portal call. `false` when the portal is missing,
 /// too old, or no `.desktop` file has that basename.
-pub(super) fn register_host(conn: &Connection, app_id: &str) -> bool {
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
-    conn.call_method(
+pub(super) fn register_host(bus: &Bus, app_id: &str) -> bool {
+    let options: HashMap<&str, Variant<'_>> = HashMap::new();
+    wait(bus.call_method(
         Some(NAME),
         PATH,
         Some(REGISTRY),
         "Register",
         &(app_id, options),
-    )
+    ))
     .inspect_err(|err| tracing::debug!(%err, "notifications: portal registry refused"))
     .is_ok()
 }
@@ -131,12 +130,12 @@ impl Shared {
     /// An activation with the portal's `parameter` array: the target,
     /// then (v2) platform data and the reply text, in whichever order the
     /// portal version uses.
-    pub(super) fn activate(&self, parameter: &[OwnedValue]) {
+    pub(super) fn activate(&self, parameter: &[OwnedVariant]) {
         let mut target = None;
         let mut reply = None;
         for value in parameter {
             let value = unwrap_variant(value);
-            if let Ok(dict) = HashMap::<String, OwnedValue>::try_from(value.clone()) {
+            if let Ok(dict) = HashMap::<String, OwnedVariant>::try_from(value.clone()) {
                 if dict.contains_key(T_ID) {
                     target = Some(dict);
                 } else if let Some(token) = dict.get("activation-token").and_then(text) {
@@ -171,7 +170,7 @@ impl Shared {
     }
 
     /// `Activate` / `ActivateAction` platform data.
-    pub(super) fn platform_data(data: &HashMap<String, OwnedValue>) {
+    pub(super) fn platform_data(data: &HashMap<String, OwnedVariant>) {
         if let Some(token) = data.get("activation-token").and_then(text) {
             set_activation_token(token);
         }
@@ -179,19 +178,19 @@ impl Shared {
 }
 
 /// Strips `v` wrappers.
-fn unwrap_variant(value: &OwnedValue) -> OwnedValue {
-    let mut value: Value<'_> = (**value).try_clone().unwrap_or(Value::Bool(false));
-    while let Value::Value(inner) = value {
+fn unwrap_variant(value: &OwnedVariant) -> OwnedVariant {
+    let mut value: Variant<'_> = (**value).try_clone().unwrap_or(Variant::Bool(false));
+    while let Variant::Variant(inner) = value {
         value = *inner;
     }
-    OwnedValue::try_from(value).unwrap_or_else(|_| OwnedValue::from(false))
+    OwnedVariant::try_from(value).unwrap_or_else(|_| OwnedVariant::from(false))
 }
 
-fn text(value: &OwnedValue) -> Option<String> {
+fn text(value: &OwnedVariant) -> Option<String> {
     match &**value {
-        Value::Str(s) => Some(s.as_str().to_owned()),
-        Value::Value(inner) => match &**inner {
-            Value::Str(s) => Some(s.as_str().to_owned()),
+        Variant::Str(s) => Some(s.as_str().to_owned()),
+        Variant::Variant(inner) => match &**inner {
+            Variant::Str(s) => Some(s.as_str().to_owned()),
             _ => None,
         },
         _ => None,
@@ -201,7 +200,7 @@ fn text(value: &OwnedValue) -> Option<String> {
 /// The notification portal backend.
 #[derive(Debug)]
 pub(super) struct Portal {
-    conn: Connection,
+    bus: Bus,
     shared: Arc<Shared>,
     version: u32,
     categories: Vec<String>,
@@ -215,15 +214,15 @@ impl Portal {
     /// The portal backend, `None` when the portal has no Notification
     /// interface.
     pub(super) fn open(
-        conn: Connection,
+        bus: Bus,
         app_id: &str,
         sink: BackendSink,
     ) -> Result<Option<Arc<dyn Backend>>, NotificationError> {
-        let Some(version) = property::<u32>(&conn, "version") else {
+        let Some(version) = property::<u32>(&bus, "version") else {
             return Ok(None);
         };
         let (categories, purposes) = if version >= 2 {
-            let options = property::<HashMap<String, OwnedValue>>(&conn, "SupportedOptions")
+            let options = property::<HashMap<String, OwnedVariant>>(&bus, "SupportedOptions")
                 .unwrap_or_default();
             let list = |key: &str| {
                 options
@@ -239,22 +238,20 @@ impl Portal {
             sink,
             posted: Mutex::default(),
         });
-        let exported = export(&conn, app_id, &shared);
-        let signals = MessageIterator::for_match_rule(
-            MatchRule::builder()
-                .msg_type(Type::Signal)
-                .interface(IFACE)
-                .and_then(|r| r.member("ActionInvoked"))
-                .and_then(|r| r.path(PATH))
-                .map_err(platform)?
-                .build(),
-            &conn,
-            Some(64),
-        )
-        .map_err(platform)?;
+        let exported = export(&bus, app_id, &shared);
+        let signals = bus
+            .signals(
+                MatchRule::builder()
+                    .msg_type(Type::Signal)
+                    .interface(IFACE)
+                    .member("ActionInvoked")
+                    .path(PATH),
+                64,
+            )
+            .map_err(platform)?;
         let owner = Owner::new(NAME);
         let listener = Arc::downgrade(&shared);
-        let signal_conn = conn.clone();
+        let signal_bus = bus.clone();
         spawn("istmo-notif-portal", move || {
             for message in signals {
                 let Some(shared) = listener.upgrade() else {
@@ -265,13 +262,13 @@ impl Portal {
                 let Some(sender) = header.sender() else {
                     continue;
                 };
-                if !owner.is(&signal_conn, sender.as_str()) {
+                if !owner.is(&signal_bus, sender.as_str()) {
                     continue;
                 }
                 if let Ok((_id, action, parameter)) =
                     message
                         .body()
-                        .deserialize::<(String, String, Vec<OwnedValue>)>()
+                        .deserialize::<(String, String, Vec<OwnedVariant>)>()
                     && action == ACTION
                 {
                     shared.activate(&parameter);
@@ -284,7 +281,7 @@ impl Portal {
             && purposes.iter().any(|p| p == "call.accept");
         let info = info(version, exported, reply, calls);
         Ok(Some(Arc::new(Self {
-            conn,
+            bus,
             shared,
             version,
             categories,
@@ -313,9 +310,9 @@ impl Portal {
     /// The `icon` option: a theme name as `themed`; a file as a sealed
     /// `file-descriptor` (v2), falling back to `bytes` when no memfd can
     /// be made, or as `bytes` (v1).
-    fn icon(&self, picked: Option<Picked<'_>>) -> Option<Value<'static>> {
+    fn icon(&self, picked: Option<Picked<'_>>) -> Option<Variant<'static>> {
         match picked? {
-            Picked::Named(name) => serialized("themed", Value::from(vec![name.to_owned()])),
+            Picked::Named(name) => serialized("themed", Variant::from(vec![name.to_owned()])),
             Picked::File(path) => {
                 let sealed = (self.version >= 2)
                     .then(|| sealed_file("istmo-notification-icon", path, MAX_IMAGE_BYTES as u64))
@@ -325,7 +322,7 @@ impl Portal {
                         tracing::debug!(path = %path.display(), "notifications: icon not read");
                         return None;
                     };
-                    serialized("bytes", Value::from(bytes))
+                    serialized("bytes", Variant::from(bytes))
                 })
             }
         }
@@ -334,21 +331,18 @@ impl Portal {
 
 /// Serves `org.freedesktop.Application` and owns `app_id` when the name
 /// is free.
-fn export(conn: &Connection, app_id: &str, shared: &Arc<Shared>) -> bool {
+fn export(bus: &Bus, app_id: &str, shared: &Arc<Shared>) -> bool {
     let path = app_path(app_id);
-    let served = conn
-        .object_server()
-        .at(path.as_str(), Application::new(Arc::clone(shared)))
-        .unwrap_or(false);
+    let objects = bus.object_server();
+    let served = wait(objects.at(path.as_str(), Application::new(Arc::clone(shared))))
+        .is_ok_and(|refused| refused.is_none());
     if !served {
         return false;
     }
-    let owned = conn
-        .request_name_with_flags(app_id, RequestNameFlags::DoNotQueue.into())
-        .is_ok_and(|reply| reply == RequestNameReply::PrimaryOwner);
+    let owned = bus.claim(app_id);
     if !owned {
         // Someone else (a GApplication) serves the app: plain actions.
-        let _removed = conn.object_server().remove::<Application, _>(path.as_str());
+        let _removed = wait(objects.remove::<Application, _>(path.as_str()));
     }
     owned
 }
@@ -367,17 +361,16 @@ fn app_path(app_id: &str) -> String {
     path
 }
 
-fn property<T: TryFrom<OwnedValue>>(conn: &Connection, name: &str) -> Option<T> {
-    let reply = conn
-        .call_method(
-            Some(NAME),
-            PATH,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(IFACE, name),
-        )
-        .ok()?;
-    let value: OwnedValue = reply.body().deserialize().ok()?;
+fn property<T: TryFrom<OwnedVariant>>(bus: &Bus, name: &str) -> Option<T> {
+    let reply = wait(bus.call_method(
+        Some(NAME),
+        PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(IFACE, name),
+    ))
+    .ok()?;
+    let value: OwnedVariant = reply.body().deserialize().ok()?;
     T::try_from(unwrap_variant(&value)).ok()
 }
 
@@ -434,60 +427,63 @@ fn target<'a>(
     key: Option<&'a str>,
     user_data: Option<&'a str>,
     url: Option<&'a str>,
-) -> Value<'a> {
-    let mut dict: HashMap<&str, Value<'a>> = HashMap::with_capacity(4);
-    dict.insert(T_ID, Value::from(id.as_str()));
+) -> Variant<'a> {
+    let mut dict: HashMap<&str, Variant<'a>> = HashMap::with_capacity(4);
+    dict.insert(T_ID, Variant::from(id.as_str()));
     if let Some(key) = key {
-        dict.insert(T_KEY, Value::from(key));
+        dict.insert(T_KEY, Variant::from(key));
     }
     if let Some(data) = user_data {
-        dict.insert(T_DATA, Value::from(data));
+        dict.insert(T_DATA, Variant::from(data));
     }
     if let Some(url) = url {
-        dict.insert(T_URL, Value::from(url));
+        dict.insert(T_URL, Variant::from(url));
     }
-    Value::from(dict)
+    Variant::from(dict)
 }
 
 /// A serialized icon or sound: `(sv)`, the value inside its variant.
-fn serialized<'a>(kind: &'static str, value: Value<'a>) -> Option<Value<'a>> {
+fn serialized<'a>(kind: &'static str, value: Variant<'a>) -> Option<Variant<'a>> {
     StructureBuilder::new()
         .add_field(kind)
-        .append_field(Value::Value(Box::new(value)))
+        .append_field(Variant::Variant(Box::new(value)))
         .build()
-        .map(Value::from)
+        .map(Variant::from)
         .inspect_err(|err| tracing::debug!(%err, kind, "notifications: portal value not built"))
         .ok()
 }
 
 /// `("file-descriptor", h)` with a sealed copy of `path`; `None` (logged)
 /// when the copy failed.
-fn sealed_file(name: &str, path: &Path, cap: u64) -> Option<Value<'static>> {
+fn sealed_file(name: &str, path: &Path, cap: u64) -> Option<Variant<'static>> {
     let copy = SealedCopy::of_file(name, path, cap)
         .inspect_err(|err| {
             tracing::debug!(%err, path = %path.display(), "notifications: no sealed copy");
         })
         .ok()?;
-    serialized("file-descriptor", Value::Fd(Fd::from(OwnedFd::from(copy))))
+    serialized(
+        "file-descriptor",
+        Variant::Fd(Fd::from(OwnedFd::from(copy))),
+    )
 }
 
 /// The `sound` option (v2): `silent`, `default`, or a bundled file (the
 /// host turned `Sound::Named` into its path) as a sealed fd. The portal
 /// has no sound names: a name without a file, or a file that cannot be
 /// copied, plays the default sound.
-fn sound(sound: Option<&Sound>, silent: bool) -> Option<Value<'static>> {
+fn sound(sound: Option<&Sound>, silent: bool) -> Option<Variant<'static>> {
     if silent {
-        return Some(Value::from("silent"));
+        return Some(Variant::from("silent"));
     }
     match sound? {
-        Sound::Silent => Some(Value::from("silent")),
-        Sound::Default => Some(Value::from("default")),
+        Sound::Silent => Some(Variant::from("silent")),
+        Sound::Default => Some(Variant::from("default")),
         Sound::Named(name) => Some(
             // A name holding `/` is a file (fdo `sound-file` uses the same rule).
             name.contains('/')
                 .then(|| sealed_file("istmo-notification-sound", Path::new(name), MAX_SOUND_BYTES))
                 .flatten()
-                .unwrap_or_else(|| Value::from("default")),
+                .unwrap_or_else(|| Variant::from("default")),
         ),
     }
 }
@@ -505,26 +501,26 @@ impl Backend for Portal {
         let n = shown.notification;
         let v2 = self.version >= 2;
         let action = self.action_name();
-        let mut dict: HashMap<&str, Value<'_>> = HashMap::with_capacity(12);
-        dict.insert("title", Value::from(n.title.as_str()));
+        let mut dict: HashMap<&str, Variant<'_>> = HashMap::with_capacity(12);
+        dict.insert("title", Variant::from(n.title.as_str()));
         if let Some(body) = &shown.rendered.body {
-            dict.insert("body", Value::from(body.as_str()));
+            dict.insert("body", Variant::from(body.as_str()));
         }
         if let Some(level) = n.interruption {
-            dict.insert("priority", Value::from(priority(level)));
+            dict.insert("priority", Variant::from(priority(level)));
         }
         if let Some(icon) = self.icon(pick_image(n, shown.images, false)) {
             dict.insert("icon", icon);
         }
         let user_data = n.user_data.as_deref();
-        dict.insert("default-action", Value::from(action.as_str()));
+        dict.insert("default-action", Variant::from(action.as_str()));
         dict.insert(
             "default-action-target",
             target(&n.id, None, user_data, n.url.as_deref()),
         );
 
         let mut reply_button = false;
-        let mut buttons: Vec<HashMap<&str, Value<'_>>> =
+        let mut buttons: Vec<HashMap<&str, Variant<'_>>> =
             Vec::with_capacity(shown.rendered.actions.len());
         for rendered in &shown.rendered.actions {
             let original = n
@@ -532,9 +528,9 @@ impl Backend for Portal {
                 .iter()
                 .find(|a| a.id.as_str() == rendered.key.split('#').next().unwrap_or_default());
             let url = original.and_then(|a| a.url.as_deref()).or(n.url.as_deref());
-            let mut button: HashMap<&str, Value<'_>> = HashMap::with_capacity(4);
-            button.insert("label", Value::from(rendered.title.as_str()));
-            button.insert("action", Value::from(action.as_str()));
+            let mut button: HashMap<&str, Variant<'_>> = HashMap::with_capacity(4);
+            button.insert("label", Variant::from(rendered.title.as_str()));
+            button.insert("action", Variant::from(action.as_str()));
             button.insert(
                 "target",
                 target(&n.id, Some(rendered.key.as_str()), user_data, url),
@@ -550,13 +546,13 @@ impl Backend for Portal {
                 .filter(|p| self.supports_purpose(p));
                 if let Some(purpose) = purpose {
                     reply_button |= purpose == REPLY_PURPOSE;
-                    button.insert("purpose", Value::from(purpose));
+                    button.insert("purpose", Variant::from(purpose));
                 }
             }
             buttons.push(button);
         }
         if !buttons.is_empty() {
-            dict.insert("buttons", Value::from(buttons));
+            dict.insert("buttons", Variant::from(buttons));
         }
 
         if v2 {
@@ -572,7 +568,7 @@ impl Backend for Portal {
             }
             .filter(|c| self.supports_category(c));
             if let Some(category) = category {
-                dict.insert("category", Value::from(category));
+                dict.insert("category", Variant::from(category));
             }
             let mut hints: Vec<&str> = Vec::with_capacity(3);
             if n.ongoing {
@@ -589,7 +585,7 @@ impl Backend for Portal {
                 hints.push("show-as-new");
             }
             if !hints.is_empty() {
-                dict.insert("display-hint", Value::from(hints));
+                dict.insert("display-hint", Variant::from(hints));
             }
             let silent = matches!(n.sound, Some(Sound::Silent))
                 || shown.mode == (ShowMode::Replace { alert: false });
@@ -597,15 +593,14 @@ impl Backend for Portal {
                 dict.insert("sound", sound);
             }
         }
-        self.conn
-            .call_method(
-                Some(NAME),
-                PATH,
-                Some(IFACE),
-                "AddNotification",
-                &(n.id.as_str(), dict),
-            )
-            .map_err(platform)?;
+        wait(self.bus.call_method(
+            Some(NAME),
+            PATH,
+            Some(IFACE),
+            "AddNotification",
+            &(n.id.as_str(), dict),
+        ))
+        .map_err(platform)?;
         lock(&self.shared.posted).insert(&n.id);
 
         Ok(())
@@ -613,16 +608,15 @@ impl Backend for Portal {
 
     fn remove(&self, id: &NotificationId) -> Result<(), NotificationError> {
         lock(&self.shared.posted).remove(id);
-        self.conn
-            .call_method(
-                Some(NAME),
-                PATH,
-                Some(IFACE),
-                "RemoveNotification",
-                &(id.as_str(),),
-            )
-            .map(drop)
-            .map_err(platform)
+        wait(self.bus.call_method(
+            Some(NAME),
+            PATH,
+            Some(IFACE),
+            "RemoveNotification",
+            &(id.as_str(),),
+        ))
+        .map(drop)
+        .map_err(platform)
     }
 }
 
