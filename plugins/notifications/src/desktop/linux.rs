@@ -153,12 +153,25 @@ fn app_id(flatpak: Option<&str>, configured: Option<&str>) -> String {
         .map(|id| id.strip_suffix(".desktop").unwrap_or(id).to_owned())
         .or_else(|| {
             std::env::current_exe()
-                .ok()?
-                .file_stem()?
-                .to_str()
-                .map(str::to_owned)
+                .ok()
+                .and_then(|exe| program_name(&exe))
         })
         .unwrap_or_else(|| "istmo-app".to_owned())
+}
+
+/// The program's name: the executable's, without what nixpkgs'
+/// `wrapProgram` adds (`bin/foo` is moved to `bin/.foo-wrapped`, once per
+/// wrap).
+fn program_name(exe: &Path) -> Option<String> {
+    let mut name = exe.file_name()?.to_str()?;
+    while let Some(inner) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix("-wrapped"))
+        .filter(|n| !n.is_empty())
+    {
+        name = inner;
+    }
+    Path::new(name).file_stem()?.to_str().map(str::to_owned)
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "used as `map_err(platform)`")]
@@ -289,6 +302,19 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), Notificati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_program_goes_by_its_own_name() {
+        for (exe, name) in [
+            ("/usr/bin/foo", "foo"),
+            ("/nix/store/x-foo/bin/.foo-wrapped", "foo"),
+            ("/nix/store/x-foo/bin/..foo-wrapped-wrapped", "foo"),
+            ("/opt/gift-wrapped", "gift-wrapped"),
+            ("/opt/.hidden", ".hidden"),
+        ] {
+            assert_eq!(program_name(Path::new(exe)).as_deref(), Some(name), "{exe}");
+        }
+    }
 
     #[test]
     fn app_id_prefers_flatpak_then_configured_then_exe() {

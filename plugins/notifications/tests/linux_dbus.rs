@@ -172,6 +172,10 @@ fn emit(conn: &Connection, f: impl FnOnce(&SignalEmitter<'_>) -> zbus::Result<()
 }
 
 fn run_child(test: &str) {
+    run_child_from(&std::env::current_exe().expect("test binary"), test);
+}
+
+fn run_child_from(exe: &std::path::Path, test: &str) {
     let Ok(mut daemon) = Command::new("dbus-daemon")
         .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
         .stdout(Stdio::piped())
@@ -186,7 +190,7 @@ fn run_child(test: &str) {
     BufReader::new(stdout)
         .read_line(&mut address)
         .expect("bus address");
-    let status = Command::new(std::env::current_exe().expect("test binary"))
+    let status = Command::new(exe)
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
         .env("DBUS_SESSION_BUS_ADDRESS", address.trim())
@@ -998,4 +1002,27 @@ fn portal_v1_sends_icon_bytes() {
     assert_eq!(Vec::<u8>::try_from(icon).unwrap(), PNG);
     // `sound` is a v2 option.
     assert!(!dict.contains_key("sound"));
+}
+
+/// nixpkgs' `wrapProgram` runs `bin/acme` from `bin/.acme-wrapped`.
+#[test]
+fn a_wrapped_program_notifies_by_its_own_name() {
+    const TEST: &str = "a_wrapped_program_notifies_by_its_own_name";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("istmo-notif-wrapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(".acme-wrapped");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        run_child_from(&exe, TEST);
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    let (_server, calls) = fake_server("mako", &["body"]);
+    let s = setup(LinuxOptions::new().with_route(LinuxRoute::Server));
+    pollster::block_on(s.client.show(Notification::new("hello", "Hello").unwrap())).unwrap();
+    let Call::Notify { app, hints, .. } = next_call(&calls) else {
+        panic!("not a notification");
+    };
+    assert_eq!(app, "acme");
+    assert_eq!(text(&hints, "desktop-entry").as_deref(), Some("acme"));
 }

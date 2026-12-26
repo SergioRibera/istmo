@@ -621,8 +621,26 @@ impl<A: Action> TrayBuilder<A, TrayIcon> {
 fn default_id() -> String {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .and_then(|exe| program_name(&exe))
         .unwrap_or_else(|| "tray".to_owned())
+}
+
+/// The program's name: the executable's, without what nixpkgs'
+/// `wrapProgram` adds (`bin/foo` is moved to `bin/.foo-wrapped`, once per
+/// wrap).
+fn program_name(exe: &std::path::Path) -> Option<String> {
+    let mut name = exe.file_name()?.to_str()?;
+    while let Some(inner) = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix("-wrapped"))
+        .filter(|n| !n.is_empty())
+    {
+        name = inner;
+    }
+    std::path::Path::new(name)
+        .file_stem()?
+        .to_str()
+        .map(str::to_owned)
 }
 
 /// Runs the handlers on a thread of their own until the item goes.
@@ -715,6 +733,23 @@ mod tests {
     fn click(engine: &Engine, tray: &Tray<Act>, action: &Act) {
         let id = lock(&tray.ids).id(action).unwrap();
         engine.shared().activate_item(tray.owner.key, id);
+    }
+
+    #[test]
+    fn a_wrapped_program_goes_by_its_own_name() {
+        for (exe, name) in [
+            ("/usr/bin/foo", "foo"),
+            ("/nix/store/x-foo/bin/.foo-wrapped", "foo"),
+            ("/nix/store/x-foo/bin/..foo-wrapped-wrapped", "foo"),
+            ("/opt/gift-wrapped", "gift-wrapped"),
+            ("/opt/.hidden", ".hidden"),
+        ] {
+            assert_eq!(
+                program_name(std::path::Path::new(exe)).as_deref(),
+                Some(name),
+                "{exe}"
+            );
+        }
     }
 
     #[test]
