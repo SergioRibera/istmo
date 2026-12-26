@@ -29,3 +29,44 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test -p istmo-vpn --lib security -- --nocapture
+      # A client service reads with the system's rights, not a person's, and
+      # an answer is only worth something if it follows the setting.
+      - name: As root, following the settings
+        if: runner.os == 'macOS'
+        run: |
+          probe=$(cargo +stable test -p istmo-vpn --lib --no-run --message-format json 2>/dev/null \
+            | jq -r 'select(.executable != null and .profile.test and .target.name == "istmo_vpn").executable' | tail -1)
+          ask() { sudo "$probe" --nocapture answers 2>&1 | grep disk_encrypted= | tee answer; }
+          expect() { ask; grep -q "$1" answer || { echo "expected $1"; exit 1; }; }
+          fw=/usr/libexec/ApplicationFirewall/socketfilterfw
+          stat -f 'console: %Su' /dev/console
+          sudo $fw --setglobalstate on; expect 'firewall=Some(true)'
+          sudo $fw --setglobalstate off; expect 'firewall=Some(false)'
+          fdesetup status
+          sysadminctl -screenLock status || true
+      - name: As SYSTEM, following the settings
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $probe = cargo +stable test -p istmo-vpn --lib --no-run --message-format json 2>$null |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.executable -and $_.profile.test -and $_.target.name -eq 'istmo_vpn' } |
+            Select-Object -Last 1 -ExpandProperty executable
+          $out = "$env:SystemDrive\probe.txt"
+          function Expect($text) {
+            Remove-Item $out -ErrorAction Ignore
+            $run = New-ScheduledTaskAction -Execute cmd.exe -Argument "/c `"`"$probe`" --nocapture answers > $out 2>&1 & echo ended >> $out`""
+            Register-ScheduledTask probe -Action $run -User SYSTEM -RunLevel Highest -Force | Out-Null
+            Start-ScheduledTask probe
+            foreach ($i in 1..60) { Start-Sleep 1; if ((Get-Content $out -Raw -ErrorAction Ignore) -match 'ended') { break } }
+            $answer = (Get-Content $out | Select-String 'disk_encrypted=').Line
+            Write-Host $answer
+            if ("$answer" -notlike "*$text*") { Get-Content $out; throw "expected $text" }
+          }
+          Set-NetFirewallProfile -All -Enabled True; Expect 'firewall=Some(true)'
+          Set-NetFirewallProfile -Profile Public -Enabled False; Expect 'firewall=Some(false)'
+          Set-NetFirewallProfile -All -Enabled True
+          $desktop = 'HKCU:\Control Panel\Desktop'
+          Set-ItemProperty $desktop ScreenSaverIsSecure 0
+          Set-ItemProperty $desktop DelayLockInterval -Type DWord -Value ([uint32]::MaxValue); Expect 'screen_lock=Some(false)'
+          Set-ItemProperty $desktop DelayLockInterval -Type DWord -Value 0; Expect 'screen_lock=Some(true)'
