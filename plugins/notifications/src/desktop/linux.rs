@@ -60,6 +60,7 @@ pub enum LinuxRoute {
 #[derive(Debug, Clone, Default)]
 pub struct LinuxOptions {
     app_id: Option<String>,
+    app_name: Option<String>,
     route: LinuxRoute,
     connection: Option<Connection>,
 }
@@ -76,6 +77,14 @@ impl LinuxOptions {
     #[must_use]
     pub fn with_app_id(mut self, id: impl Into<String>) -> Self {
         self.app_id = Some(id.into());
+        self
+    }
+
+    /// The name the notification server shows for the app; the app id
+    /// without one. The portal takes it from the `.desktop` file instead.
+    #[must_use]
+    pub fn with_app_name(mut self, name: impl Into<String>) -> Self {
+        self.app_name = Some(name.into());
         self
     }
 
@@ -155,7 +164,10 @@ impl LinuxOptions {
         app_id: &str,
         sink: BackendSink,
     ) -> Result<Arc<dyn Backend>, NotificationError> {
-        let fdo = |sink| fdo::Fdo::open(bus.clone(), app_id.to_owned(), sink);
+        let fdo = |sink| {
+            let name = self.app_name.as_deref().unwrap_or(app_id);
+            fdo::Fdo::open(bus.clone(), app_id.to_owned(), name.to_owned(), sink)
+        };
         match self.route {
             LinuxRoute::Server => Ok(fdo(sink)?),
             LinuxRoute::Portal => {

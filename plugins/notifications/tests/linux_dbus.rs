@@ -310,6 +310,7 @@ fn fdo_backend_against_a_fake_server() {
     let s = setup(
         LinuxOptions::new()
             .with_app_id("dev.istmo.notif_test")
+            .with_app_name("Notif test")
             .with_route(LinuxRoute::Server),
     );
     let events = s.host.events();
@@ -352,7 +353,7 @@ fn fdo_backend_against_a_fake_server() {
         panic!("expected Notify");
     };
     assert_eq!(replaces, 0);
-    assert_eq!(app, "dev.istmo.notif_test");
+    assert_eq!(app, "Notif test");
     assert_eq!(summary, "Report");
     assert_eq!(body, "a &lt;b&gt; &amp; c\nDownloading");
     assert_eq!(

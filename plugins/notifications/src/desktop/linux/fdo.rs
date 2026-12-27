@@ -100,6 +100,8 @@ struct State {
 pub(super) struct Fdo {
     bus: Bus,
     app_id: String,
+    /// What the server shows as the sender.
+    app_name: String,
     sink: BackendSink,
     state: Mutex<State>,
     /// `show_job` spawns a listener holding the backend weakly.
@@ -121,6 +123,7 @@ impl Fdo {
     pub(super) fn open(
         bus: Bus,
         app_id: String,
+        app_name: String,
         sink: BackendSink,
     ) -> Result<Arc<Self>, NotificationError> {
         // Match rules go in before the first `Notify`.
@@ -137,6 +140,7 @@ impl Fdo {
         let fdo = Arc::new_cyclic(|me| Self {
             bus,
             app_id,
+            app_name,
             sink,
             state: Mutex::default(),
             me: me.clone(),
@@ -553,7 +557,7 @@ impl Backend for Fdo {
             Some(NAME),
             "Notify",
             &(
-                self.app_id.as_str(),
+                self.app_name.as_str(),
                 replaces,
                 "",
                 n.title.as_str(),

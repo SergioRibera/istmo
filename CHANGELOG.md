@@ -4,6 +4,8 @@
 
 ### Added
 
+- `istmo-notifications` (Linux): `LinuxOptions::with_app_name`, the name
+  the notification server shows instead of the app id.
 - `istmo-notifications` (Linux): `LinuxOptions::with_connection`, for an
   app that serves D-Bus interfaces of its own under its app id. A bus name
   has one owner: the app and the notification portal's actions now share

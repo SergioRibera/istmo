@@ -227,7 +227,8 @@ the freedesktop notification server otherwise. To set the app id or
 force a route, build the host with
 `DesktopNotifications::builder(LinuxOptions::new().with_app_id(id).with_route(LinuxRoute::Server).start())`
 (`istmo_notifications::desktop::linux`). The app id is `FLATPAK_ID`,
-else `with_app_id`, else the executable's name.
+else `with_app_id`, else the executable's name. The server shows the
+app id as the sender unless `with_app_name` gives it a name.
 
 An app that serves D-Bus interfaces of its own under its app id passes
 its connection with `LinuxOptions::with_connection` and leaves the name
