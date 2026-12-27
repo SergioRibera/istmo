@@ -92,6 +92,11 @@ link.cleanup().await?;
 configuration (a netmap brought a new organization's prefix, a new domain);
 only the difference is applied.
 
+`DnsRouting::search_domain("acme.internal")` routes the domain and also
+completes names without a dot, so `ssh laptop` reaches
+`laptop.acme.internal`. It works with every Linux backend; on macOS and
+Windows the domain is only routed.
+
 ## Tunnel device
 
 `Tun::create` makes the interface and its queues; dropping the last queue

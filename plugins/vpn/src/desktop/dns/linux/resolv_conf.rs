@@ -37,19 +37,42 @@ pub(crate) fn nameservers(text: &str) -> Vec<IpAddr> {
 }
 
 /// The file for `routing`, keeping `search`, `domain` and `options` lines
-/// of `original`.
-pub(crate) fn render(original: &str, interface: &str, resolver: IpAddr) -> String {
+/// of `original`. Resolvers read the last `search` or `domain` only, so
+/// search domains of `routing` are added to that one.
+pub(crate) fn render(original: &str, interface: &str, routing: &DnsRouting) -> String {
+    let resolver = routing.resolver().ip();
     let mut text = format!(
         "{MARKER} for {interface}; the previous file is restored when it stops.\nnameserver {resolver}\n"
     );
+    let mut search: Vec<&str> = Vec::new();
     for line in original.lines() {
-        let keyword = line.split_whitespace().next().unwrap_or_default();
-        if matches!(keyword, "search" | "domain" | "options") {
+        let mut words = line.split_whitespace();
+        let keyword = words.next().unwrap_or_default();
+        let searches = matches!(keyword, "search" | "domain");
+        if searches {
+            search = words.collect();
+        }
+        if keyword == "options" || (searches && routing.search_domains().is_empty()) {
             text.push_str(line);
             text.push('\n');
         }
     }
+    if let Some(line) = search_line(search, routing) {
+        text.push_str(&line);
+    }
     text
+}
+
+/// The `search` line for the search domains of `routing`, after `kept`;
+/// `None` when it has none.
+pub(crate) fn search_line<'a>(mut kept: Vec<&'a str>, routing: &'a DnsRouting) -> Option<String> {
+    let added = routing.search_domains();
+    if added.is_empty() {
+        return None;
+    }
+    kept.retain(|domain| !added.iter().any(|new| new == domain));
+    kept.extend(added.iter().map(String::as_str));
+    Some(format!("search {}\n", kept.join(" ")))
 }
 
 /// Whether `path` carries this module's marker.
@@ -125,7 +148,7 @@ impl ResolvConfFile {
             Original::File => record.push(journal, "original", "file")?,
             Original::Missing => record.push(journal, "original", "missing")?,
         }
-        let text = render(&current, interface.name(), routing.resolver().ip());
+        let text = render(&current, interface.name(), routing);
         replace_file(&path, &text).map_err(|source| error("write resolv.conf", source))?;
         Ok(Self {
             path,
@@ -320,7 +343,7 @@ mod tests {
                 "fe80::1".parse().unwrap()
             ]
         );
-        let text = render(ORIGINAL, "acme0", "100.100.100.100".parse().unwrap());
+        let text = render(ORIGINAL, "acme0", &routing());
         assert!(text.starts_with(MARKER));
         assert_eq!(
             nameservers(&text),
@@ -328,6 +351,27 @@ mod tests {
         );
         assert!(text.contains("search lan corp.example\n"));
         assert!(text.contains("options edns0\n"));
+    }
+
+    #[test]
+    fn search_domains_join_the_line_in_force() {
+        let routing = routing().search_domain("acme.internal");
+        let searches = |original: &str| -> Vec<String> {
+            render(original, "acme0", &routing)
+                .lines()
+                .filter(|line| line.starts_with("search") || line.starts_with("domain"))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            searches(ORIGINAL),
+            ["search lan corp.example acme.internal"]
+        );
+        assert_eq!(
+            searches("search old\ndomain lan\n"),
+            ["search lan acme.internal"]
+        );
+        assert_eq!(searches(""), ["search acme.internal"]);
     }
 
     #[test]

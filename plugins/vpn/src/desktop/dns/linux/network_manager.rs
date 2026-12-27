@@ -261,6 +261,22 @@ fn upstreams_from(entries: &[HashMap<String, OwnedValue>], own: &str) -> Vec<Soc
         .collect()
 }
 
+/// The `dns-search` entries of `routing`: `~` marks what is routed without
+/// completing short names.
+fn search_entries(routing: &DnsRouting) -> impl Iterator<Item = String> + '_ {
+    routing
+        .domains()
+        .iter()
+        .map(|domain| {
+            if routing.search_domains().contains(domain) {
+                domain.clone()
+            } else {
+                format!("~{domain}")
+            }
+        })
+        .chain(routing.is_default_route().then(|| "~.".to_owned()))
+}
+
 /// `settings` with the resolver, routing domains and priority of
 /// `routing` in the group of the resolver's family.
 pub(crate) fn with_routing(
@@ -268,14 +284,7 @@ pub(crate) fn with_routing(
     routing: &DnsRouting,
 ) -> Result<Settings, DnsError> {
     let mut settings = clone_settings(settings)?;
-    let mut search: Vec<String> = routing
-        .domains()
-        .iter()
-        .map(|domain| format!("~{domain}"))
-        .collect();
-    if routing.is_default_route() {
-        search.push("~.".to_owned());
-    }
+    let search: Vec<String> = search_entries(routing).collect();
     let priority = if routing.is_default_route() {
         EXCLUSIVE_PRIORITY
     } else {
@@ -322,12 +331,7 @@ fn carries(settings: &Settings, routing: &DnsRouting) -> bool {
     else {
         return false;
     };
-    let expected = routing
-        .domains()
-        .iter()
-        .map(|domain| format!("~{domain}"))
-        .chain(routing.is_default_route().then(|| "~.".to_owned()));
-    let mut expected = expected.peekable();
+    let mut expected = search_entries(routing).peekable();
     expected.peek().is_some() && expected.all(|entry| search.contains(&entry))
 }
 
@@ -399,6 +403,16 @@ mod tests {
         assert_eq!(dns, vec![u32::from_ne_bytes([100, 100, 100, 100])]);
         let search: Vec<String> = ipv4["dns-search"].try_clone().unwrap().try_into().unwrap();
         assert_eq!(search, vec!["~acme.internal"]);
+        let short = routing.search_domain("acme.internal");
+        assert!(!carries(&settings, &short));
+        let settings = with_routing(&base(), &short).unwrap();
+        assert!(carries(&settings, &short));
+        let search: Vec<String> = settings["ipv4"]["dns-search"]
+            .try_clone()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(search, vec!["acme.internal"]);
         let priority: i32 = ipv4["dns-priority"]
             .try_clone()
             .unwrap()

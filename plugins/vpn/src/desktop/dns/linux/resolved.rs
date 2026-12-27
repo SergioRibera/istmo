@@ -3,7 +3,8 @@
 //! Per link, the resolver becomes the DNS server (`SetLinkDNS`, or
 //! `SetLinkDNSEx` for a port other than 53) and the domains its routing
 //! domains (`SetLinkDomains` with `route_only`), plus `.` and
-//! `SetLinkDefaultRoute(true)` when it should see every name. LLMNR, mDNS,
+//! `SetLinkDefaultRoute(true)` when it should see every name. A search
+//! domain is one without `route_only`: resolved routes it too. LLMNR, mDNS,
 //! DNSSEC and DNS-over-TLS are turned off on the link: the resolver is
 //! expected to speak plain DNS for unsigned private zones. `RevertLink`
 //! undoes everything; resolved also forgets the link with its interface.
@@ -65,7 +66,10 @@ impl LinkCalls {
         let mut domains: Vec<(String, bool)> = routing
             .domains()
             .iter()
-            .map(|domain| (domain.clone(), true))
+            .map(|domain| {
+                let route_only = !routing.search_domains().contains(domain);
+                (domain.clone(), route_only)
+            })
             .collect();
         if routing.is_default_route() {
             domains.push((".".to_owned(), true));
@@ -247,6 +251,20 @@ mod tests {
             ]
         );
         assert!(!calls.default_route);
+    }
+
+    #[test]
+    fn a_search_domain_is_not_route_only() {
+        let routing = routing(53, true).search_domain("Acme.Example.");
+        let calls = LinkCalls::new(7, &routing).unwrap();
+        assert_eq!(
+            calls.domains,
+            vec![
+                ("acme.example".to_owned(), false),
+                ("64.100.in-addr.arpa".to_owned(), true),
+                (".".to_owned(), true),
+            ]
+        );
     }
 
     #[test]

@@ -94,6 +94,11 @@ link.cleanup().await?;
 `LinkSetup::update` y `SystemDns::update` llevan una configuración en
 marcha a una nueva; solo se aplica la diferencia.
 
+`DnsRouting::search_domain("acme.internal")` dirige el dominio y además
+completa los nombres sin punto, así `ssh laptop` llega a
+`laptop.acme.internal`. Funciona con todos los backends de Linux; en macOS
+y Windows el dominio solo se dirige.
+
 ## Dispositivo de túnel
 
 `Tun::create` crea la interfaz y sus colas; soltar la última cola la

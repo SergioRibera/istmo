@@ -17,6 +17,10 @@
 //! ([`DnsError::SplitUnsupported`], the default) or make the resolver the
 //! default for every name, in which case it must forward names outside its
 //! domains to [`SystemDns::upstreams`].
+//!
+//! [`DnsRouting::search_domain`] also completes short names (`laptop` for
+//! `laptop.acme.internal`) on every Linux backend; macOS and Windows only
+//! route the domain.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -60,6 +64,7 @@ const JOURNAL_HEADER: &str = "istmo-vpn dns v1";
 pub struct DnsRouting {
     resolver: SocketAddr,
     domains: Vec<String>,
+    search: Vec<String>,
     default_route: bool,
     fallback: SplitFallback,
 }
@@ -82,6 +87,7 @@ impl DnsRouting {
         Self {
             resolver,
             domains: Vec::new(),
+            search: Vec::new(),
             default_route: false,
             fallback: SplitFallback::Refuse,
         }
@@ -109,6 +115,20 @@ impl DnsRouting {
         domains.into_iter().fold(self, Self::domain)
     }
 
+    /// [`DnsRouting::domain`], and names without a dot are also looked up
+    /// under `domain`: `laptop` finds `laptop.acme.internal`. The search
+    /// domains of the system are kept. Linux only; elsewhere the domain is
+    /// routed and short names stay as they were.
+    #[must_use]
+    pub fn search_domain(self, domain: impl AsRef<str>) -> Self {
+        let domain = normalize_domain(domain.as_ref());
+        let mut routing = self.domain(&domain);
+        if !routing.search.contains(&domain) {
+            routing.search.push(domain);
+        }
+        routing
+    }
+
     /// Also send every other name to the resolver (it becomes the system's
     /// default resolver while applied).
     #[must_use]
@@ -134,6 +154,12 @@ impl DnsRouting {
     #[must_use]
     pub fn domains(&self) -> &[String] {
         &self.domains
+    }
+
+    /// The routed domains that also complete short names.
+    #[must_use]
+    pub fn search_domains(&self) -> &[String] {
+        &self.search
     }
 
     /// Whether every name goes to the resolver.
