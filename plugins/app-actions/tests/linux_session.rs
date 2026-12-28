@@ -583,7 +583,13 @@ fn a_window_takes_the_place_of_the_process_without_one() {
         person.will_say(Answer::Always(vec![0]));
         let read = call(&request("read-note", json!({"note": "a"})));
         assert_eq!(read["data"]["text"], "a", "{read}");
-        assert_eq!(person.was_asked().len(), 1);
+        assert!(matches!(
+            &person.was_asked()[..],
+            [Question {
+                can_remember: false,
+                ..
+            }]
+        ));
     }
 
     // What runs is cancelled when it takes too long.

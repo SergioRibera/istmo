@@ -357,6 +357,7 @@ impl Shared {
                 title,
                 arguments: arguments.to_string(),
             },
+            can_remember: false,
         };
         match asker.ask(question).await {
             Answer::No => Err(ActionError::not_allowed()),

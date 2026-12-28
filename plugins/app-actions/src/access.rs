@@ -115,6 +115,9 @@ pub struct Question {
     pub client: String,
     /// What it wants.
     pub about: About,
+    /// Whether [`Answer::Always`] lasts. It does not when nothing tells who
+    /// the client is: then it counts as [`Answer::Once`].
+    pub can_remember: bool,
 }
 
 /// What a client wants.
@@ -170,6 +173,11 @@ impl GrantFile {
             path,
             turn: Mutex::new(()),
         }
+    }
+
+    /// Whether what is added is there the next time.
+    const fn keeps(&self) -> bool {
+        self.path.is_some()
     }
 
     pub(crate) fn of(&self, client: &str) -> Grants {
@@ -326,6 +334,7 @@ impl AccessBackend for OwnAccess {
                     offers: missing.iter().copied().cloned().collect(),
                     multiple,
                 },
+                can_remember: !self.client_id.is_empty() && self.grants.keeps(),
             };
             let (places, always) = match asker.ask(question).await {
                 Answer::No => return Ok(granted),
