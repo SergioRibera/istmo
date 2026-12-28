@@ -27,8 +27,9 @@ flume = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# `async-io` (not tokio): zbus must never need a tokio reactor; the
-# blocking host methods drive the portal future with pollster.
+# `async-io` is zbus's own runtime (not tokio): D-Bus must never need a
+# tokio reactor; the blocking host methods drive the portal future with
+# pollster.
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "background"], optional = true }
 pollster = { workspace = true, optional = true }
 

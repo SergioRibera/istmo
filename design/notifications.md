@@ -1268,13 +1268,14 @@ Branch `notif-linux`, step 3 (Linux part). `src/desktop/linux.rs` +
 - One session connection per backend, its own or the app's
   (`with_connection`: the name is taken in every route, once everything is
   served, and one this connection already owns counts as owned).
-  zbus 6 has no blocking API: `istmo-notif-bus` stays in `zbus::block_on`
-  so that the connection runs, also when another crate turns on zbus's
-  `tokio` feature, and calls wait with pollster, since `zbus::block_on`
-  panics inside a Tokio task. Signals are read on named threads
-  (`istmo-notif-fdo`, `-owner`, `-kjob`, `-portal`) holding the backend
-  weakly; no backend lock is held across a sink call or a D-Bus call. No
-  sink call happens inside the start function.
+  zbus 6 has no blocking API: a thread of `istmo-bus`
+  (`istmo-notif-bus`) stays in `zbus::block_on` so that the connection
+  runs, also when another crate turns on zbus's `tokio` feature, and
+  calls wait with pollster, since `zbus::block_on` panics inside a Tokio
+  task. Signals are read on named threads (`istmo-notif-fdo`, `-owner`,
+  `-kjob`, `-portal`) holding the backend weakly; no backend lock is
+  held across a sink call or a D-Bus call. No sink call happens inside
+  the start function.
 - Signals are accepted only from the current owner of
   `org.freedesktop.Notifications` / `org.freedesktop.portal.Desktop`
   (cached unique name, re-asked on a mismatch); a spoofed

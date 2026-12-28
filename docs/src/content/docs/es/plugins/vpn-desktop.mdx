@@ -38,8 +38,8 @@ istmo-vpn = { version = "0.1.1-alpha.14", default-features = false }
 ```
 
 La E/S no depende de un executor, como el resto de istmo: las colas del
-túnel esperan por defecto en el reactor de `async-io` y las llamadas D-Bus
-corren sobre `zbus` con `async-io`, así que tokio, smol o un `block_on`
+túnel esperan por defecto en el reactor de `async-io` y las conexiones
+D-Bus que sobreviven a una llamada corren en un hilo propio, así que tokio, smol o un `block_on`
 simple pueden manejarlas. Para el plano de datos, las colas del túnel
 también pueden esperar en el runtime de la propia aplicación (ver
 [Esperar en tu runtime](#esperar-en-tu-runtime)).

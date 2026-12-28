@@ -23,8 +23,14 @@
 
 ### Changed
 
-- `istmo-notifications` (Linux): zbus 6 instead of 5, as
-  `istmo-screen-capture` and ashpd.
+- Linux: zbus 6 instead of 5 in every crate that talks to D-Bus
+  (`istmo-notifications`, `istmo-plugins`, `istmo-biometric`,
+  `istmo-dnd`, `istmo-launcher-actions`, `istmo-opener`,
+  `istmo-secure-storage`, `istmo-tray`, `istmo-vpn`), the major that
+  `istmo-screen-capture`, `istmo-autostart` and ashpd already bring.
+  Connections that are kept, or used by calls that block, run on a thread
+  of the new internal crate `istmo-bus`, whether or not the app turns on
+  zbus's `tokio` feature.
 - `istmo-vpn` (Android): `VpnClient` reaches `IstmoVpnService` through a
   binder link (a `Messenger` bound with its own intent action, without
   creating the service, bound again when the service stops or its process

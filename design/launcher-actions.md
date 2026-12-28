@@ -248,8 +248,9 @@ modules, as in `istmo-dnd` / `istmo-webview`.
   `option_env!("ISTMO_APP_BUNDLE_ID")`), then the executable's file stem.
   Indeterminate progress and badge labels are `Unsupported` there;
   `Informational` and `Critical` both set `urgent`.
-- **Linux D-Bus.** zbus async API on one kept connection that also serves
-  `Query`; `Update` carries only the changed properties.
+- **Linux D-Bus.** zbus on one kept connection that also serves `Query`,
+  run by an `istmo-bus` thread so that docks get an answer between calls;
+  `Update` carries only the changed properties.
 - **Windows.** One STA thread (`istmo-launcher-com`) owns the cached
   `ITaskbarList3` and `ICustomDestinationList`. The custom list appends
   `KDC_RECENT` so the shell's Recent category survives; an empty set is

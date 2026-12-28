@@ -103,7 +103,7 @@ Every Rust implementation of a stateless plugin trait in `plugins/*`,
 `crates/plugins`, the examples, tests and benches was checked for
 blocking calls, executor dependence, synchronous main-thread hops and
 synchronous runtime re-entry. None depends on a specific executor
-(zbus runs on `async-io`, WinRT futures are executor-agnostic). Marked
+(zbus brings its own runtime, WinRT futures are executor-agnostic). Marked
 `#[istmo::blocking]`:
 
 | Plugin | Method | Why |

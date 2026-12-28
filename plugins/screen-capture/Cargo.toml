@@ -89,8 +89,8 @@ tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "time", "mm", "fs", "shm", "event", "param"] }
-# `async-io` (not tokio): zbus must never need a tokio reactor, the
-# host runs on whatever executor polls it.
+# `async-io` is zbus's own runtime (not tokio): D-Bus must never need a
+# tokio reactor, the host runs on whatever executor polls it.
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"], optional = true }
 # Blocks on the portal's D-Bus futures on the backend's own threads.
 pollster = { workspace = true, optional = true }

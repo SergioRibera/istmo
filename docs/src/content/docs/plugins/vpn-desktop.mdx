@@ -36,8 +36,8 @@ istmo-vpn = { version = "0.1.1-alpha.14", default-features = false }
 ```
 
 The I/O is executor-agnostic, like the rest of istmo: tunnel queues wait
-on `async-io`'s reactor by default and D-Bus calls run on `zbus` with
-`async-io`, so tokio, smol or a plain `block_on` can drive them. For the
+on `async-io`'s reactor by default and the D-Bus connections that outlive
+a call run on a thread of their own, so tokio, smol or a plain `block_on` can drive them. For the
 data plane, tunnel queues can also wait on the application's own runtime
 (see [Waiting on your runtime](#waiting-on-your-runtime)).
 

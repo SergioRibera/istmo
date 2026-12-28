@@ -464,9 +464,9 @@ decided at run time.
 
 ### Linux: StatusNotifierItem + dbusmenu (zbus)
 
-- zbus 5 with `async-io` (no tokio), on one plugin thread
-  (`istmo-tray-dbus`) that owns the connection and every tray of the
-  process.
+- zbus 6 (no tokio), with every tray of the process on one plugin thread
+  (`istmo-tray-dbus`). Each item has a connection of its own, kept running
+  by an `istmo-bus` thread: closing it is what unregisters the item.
 - Exports per tray `org.kde.StatusNotifierItem` at
   `/StatusNotifierItem/<n>` and `com.canonical.dbusmenu` at
   `/MenuBar/<n>`:

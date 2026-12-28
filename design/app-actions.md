@@ -210,10 +210,8 @@ turns on "keep in sync". Reading one note should not open the network.
 
 ## Order of work
 
-1. **istmo:** zbus 6 everywhere. Left on 5: `istmo-plugins`, biometric,
-   opener, dnd, tray, launcher-actions, vpn, secure-storage. zbus 6 has no
-   blocking API, so the bus thread of notifications (`bus.rs`) moves to a
-   shared place first.
+1. **istmo:** zbus 6 everywhere (done). zbus 6 has no blocking API: the bus
+   thread that notifications had is now the `istmo-bus` crate.
 2. **Spec and broker:** the three changes above, with tests.
 3. **istmo:** this plugin on Linux, the command line, the handover.
 4. **NotIn Plus:** headless start, a layer of commands without UI, the first
