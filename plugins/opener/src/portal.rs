@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_lite::{FutureExt as _, StreamExt as _};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -43,11 +43,11 @@ pub(super) async fn open(url: &str, token: &str) -> Result<(), PortalError> {
     // Listening before asking: the answer may come before the call returns.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.portal.Request")?
-        .member("Response")?
-        .build();
+        .interface("org.freedesktop.portal.Request")
+        .member("Response")
+        .build()?;
     let mut responses = zbus::MessageStream::for_match_rule(rule, &bus, None).await?;
-    let options = HashMap::from([("activation_token", Value::from(token))]);
+    let options = HashMap::from([("activation_token", Variant::from(token))]);
     let request: OwnedObjectPath = bus
         .call_method(
             Some(PORTAL),
@@ -63,15 +63,10 @@ pub(super) async fn open(url: &str, token: &str) -> Result<(), PortalError> {
     let answered = async {
         while let Some(message) = responses.next().await {
             let message = message?;
-            if message
-                .header()
-                .path()
-                .map(zbus::zvariant::ObjectPath::as_str)
-                != Some(request.as_str())
-            {
+            if message.header().path().map(ObjectPath::as_str) != Some(request.as_str()) {
                 continue;
             }
-            let (code, _): (u32, HashMap<String, OwnedValue>) = message.body().deserialize()?;
+            let (code, _): (u32, HashMap<String, OwnedVariant>) = message.body().deserialize()?;
             return if code >= RESPONSE_FAILED {
                 Err(PortalError::Failed)
             } else {

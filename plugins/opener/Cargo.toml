@@ -30,7 +30,7 @@ tracing = { workspace = true }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-zbus = { version = "5", default-features = false, features = ["async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
 async-io = "2.6"
 futures-lite = { version = "2.6", default-features = false }
 
