@@ -34,7 +34,10 @@ pub trait NoteActions {
   app, so two processes never have it at once: call `AppActions::serve` first.
 - **The command line** talks to the process that has the data, or runs the
   action itself when there is none. It never asks in the terminal: what needs
-  an answer is refused unless the app has a window.
+  an answer is refused unless the app has a window, and the answer is not
+  remembered, since any program can give itself any name. With a broker it
+  goes through it. Without one, `Builder::open_command_line` lets the person
+  open it to every program of theirs.
 - **Runs are threads.** An action may block. At most 16 run at once.
 
 `interfaces/` has the two D-Bus interfaces, copied from the specification. The

@@ -228,7 +228,8 @@ turns on "keep in sync". Reading one note should not open the network.
   the plugin, `<app id>.actions`. The one of `DocumentsPublisher` stays as it
   was: a process without a window never takes files.
 - Each run has a thread, at most 16 at once, so an action may block.
-- Without an id from the broker the app remembers no answer.
+- Without an id from the broker the app remembers no answer. That includes the
+  command line, which the person may open to every program instead.
 - JSON is `serde_json` without derives.
 
 ## Open

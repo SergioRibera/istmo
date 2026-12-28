@@ -151,7 +151,6 @@ impl Actions {
             wire::entry(&mut options, "client-name").unwrap_or_else(|| "A program".to_owned());
         // A broker older than the ids of clients gives none.
         let id: Option<String> = wire::entry(&mut options, "client-id");
-        // The command line has ids of its own: see `run_here`.
         let key = id.as_ref().map(|id| format!("broker:{id}"));
         let client = Client {
             id: id.unwrap_or_else(|| format!("unverified:{name}")),

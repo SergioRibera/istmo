@@ -311,8 +311,8 @@ async fn run_here(shared: &Arc<Shared>, request: RunRequest) -> Result<Value, Ac
         action: request.action,
         arguments: request.arguments,
         client: Client {
-            // Apart from the ids a broker gives.
-            id: format!("cli:{}", request.client),
+            // It says so itself, and nobody can check it.
+            id: format!("unverified:{}", request.client),
             name: request.client,
         },
         cancel: CancelToken::new(),

@@ -57,25 +57,41 @@ pub struct Offer {
 
 /// What a client may use without another question.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Grants(BTreeMap<String, Access>);
+pub struct Grants {
+    given: BTreeMap<String, Access>,
+    all: bool,
+}
 
 impl Grants {
+    /// Of who may use the whole app: see
+    /// [`Builder::open_command_line`](crate::Builder::open_command_line).
+    pub(crate) const fn all() -> Self {
+        Self {
+            given: BTreeMap::new(),
+            all: true,
+        }
+    }
+
     /// Whether `resource` may be used in that way.
     #[must_use]
     pub fn allow(&self, resource: &str, access: Access) -> bool {
-        self.0.get(resource).is_some_and(|given| *given >= access)
+        self.all
+            || self
+                .given
+                .get(resource)
+                .is_some_and(|given| *given >= access)
     }
 
-    /// Every resource with its access.
+    /// Every resource that was named, with its access.
     pub fn iter(&self) -> impl Iterator<Item = (&str, Access)> {
-        self.0
+        self.given
             .iter()
             .map(|(resource, access)| (resource.as_str(), *access))
     }
 
     /// Adds one, and never takes away.
     pub fn add(&mut self, resource: String, access: Access) {
-        let given = self.0.entry(resource).or_insert(access);
+        let given = self.given.entry(resource).or_insert(access);
         *given = (*given).max(access);
     }
 }
@@ -231,6 +247,34 @@ pub(crate) trait AccessBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<String>, ActionError>>;
     fn list(&self) -> BoxFuture<'_, Result<Grants, ActionError>>;
     fn add(&self, created: Vec<(String, Access)>) -> BoxFuture<'_, Result<(), ActionError>>;
+}
+
+/// For the command line once the person opened it: nothing to ask.
+#[derive(Debug)]
+pub(crate) struct OpenAccess;
+
+impl AccessBackend for OpenAccess {
+    fn request<'a>(
+        &'a self,
+        offers: &'a [Offer],
+        multiple: bool,
+    ) -> BoxFuture<'a, Result<Vec<String>, ActionError>> {
+        Box::pin(async move {
+            Ok(offers
+                .iter()
+                .take(if multiple { offers.len() } else { 1 })
+                .map(|offer| offer.resource.clone())
+                .collect())
+        })
+    }
+
+    fn list(&self) -> BoxFuture<'_, Result<Grants, ActionError>> {
+        Box::pin(async { Ok(Grants::all()) })
+    }
+
+    fn add(&self, _created: Vec<(String, Access)>) -> BoxFuture<'_, Result<(), ActionError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Asks in a window of the app and keeps the answers in a file.

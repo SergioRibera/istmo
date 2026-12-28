@@ -578,6 +578,14 @@ fn a_window_takes_the_place_of_the_process_without_one() {
     assert_eq!(call(&request("erase", json!({})))["text"], "Erased.");
     assert_eq!(person.was_asked().len(), 2);
 
+    // Nor is an answer remembered for a name that any program can take.
+    for _ in 0..2 {
+        person.will_say(Answer::Always(vec![0]));
+        let read = call(&request("read-note", json!({"note": "a"})));
+        assert_eq!(read["data"]["text"], "a", "{read}");
+        assert_eq!(person.was_asked().len(), 1);
+    }
+
     // What runs is cancelled when it takes too long.
     let running = thread::spawn({
         let request = request("wait", Value::Null);
@@ -606,6 +614,24 @@ fn a_window_takes_the_place_of_the_process_without_one() {
         assert!(owned.unwrap());
     });
     drop(window);
+}
+
+#[test]
+fn an_open_command_line_asks_nothing() {
+    if !in_private_session("an_open_command_line_asks_nothing") {
+        return;
+    }
+    let _serving = AppActions::builder(APP, MANIFEST, NoteActionsSet(Notes))
+        .open_command_line(|| true)
+        .build()
+        .unwrap()
+        .serve_without_window()
+        .unwrap();
+    let request = |action: &str, arguments: Value| {
+        json!({"do": "run", "action": action, "arguments": arguments, "client": "me",
+            "files": [], "folder": "/"})
+    };
+    assert_eq!(call(&request("erase", json!({})))["text"], "Erased.");
 }
 
 #[test]

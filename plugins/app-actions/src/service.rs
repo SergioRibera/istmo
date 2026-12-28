@@ -12,7 +12,7 @@ use istmo_core::CancelToken;
 use istmo_core::sync::lock;
 use serde_json::{Map, Value};
 
-use crate::access::{AccessBackend, GrantFile, OwnAccess};
+use crate::access::{AccessBackend, GrantFile, OpenAccess, OwnAccess};
 use crate::context::Reporter;
 use crate::manifest::{Manifest, effect_of};
 use crate::{
@@ -101,6 +101,7 @@ pub struct Builder {
     asker: Option<Arc<dyn Asker>>,
     grants: Option<PathBuf>,
     enabled: Box<dyn Fn() -> bool + Send + Sync>,
+    command_line_is_open: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl fmt::Debug for Builder {
@@ -143,6 +144,20 @@ impl Builder {
         self
     }
 
+    /// Whether the person lets the command line use the whole app without a
+    /// question, read before each run. Never, when it is not set.
+    ///
+    /// There is no telling which program is behind it, so what the person
+    /// answers there is not remembered, and without a window there is nobody
+    /// to ask. This is how it can still work then: offer it as a choice that
+    /// says that any program of theirs gets in. With a broker, which knows
+    /// who calls, the command line goes through it instead.
+    #[must_use]
+    pub fn open_command_line(mut self, open: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.command_line_is_open = Box::new(open);
+        self
+    }
+
     /// # Errors
     ///
     /// When the manifest is not one.
@@ -155,6 +170,7 @@ impl Builder {
             asker: self.asker,
             grants: Arc::new(GrantFile::new(self.grants)),
             enabled: self.enabled,
+            command_line_is_open: self.command_line_is_open,
             work: Work::default(),
         })))
     }
@@ -177,6 +193,7 @@ impl AppActions {
             asker: None,
             grants: None,
             enabled: Box::new(|| true),
+            command_line_is_open: Box::new(|| false),
         }
     }
 
@@ -199,7 +216,7 @@ pub(crate) struct Call {
     pub(crate) cancel: CancelToken,
     pub(crate) activation_token: Option<String>,
     pub(crate) report: Option<Reporter>,
-    /// `None` when there is no broker: then the app itself asks, also before
+    /// `None` for the command line: then the app itself asks, also before
     /// what may destroy something.
     pub(crate) access: Option<Arc<dyn AccessBackend>>,
 }
@@ -212,6 +229,7 @@ pub(crate) struct Shared {
     asker: Option<Arc<dyn Asker>>,
     grants: Arc<GrantFile>,
     enabled: Box<dyn Fn() -> bool + Send + Sync>,
+    command_line_is_open: Box<dyn Fn() -> bool + Send + Sync>,
     pub(crate) work: Work,
 }
 
@@ -276,12 +294,16 @@ impl Shared {
                 ));
             }
         };
-        if call.access.is_none() && effect_of(action) == Effect::Destroy {
-            self.confirm(&call.client, action, &arguments).await?;
-        }
-        let access = call.access.unwrap_or_else(|| {
-            Arc::new(self.own_access(Some(call.client.id.clone()), &call.client))
-        });
+        let access = match call.access {
+            Some(access) => access,
+            None if (self.command_line_is_open)() => Arc::new(OpenAccess),
+            None => {
+                if effect_of(action) == Effect::Destroy {
+                    self.confirm(&call.client, action, &arguments).await?;
+                }
+                Arc::new(self.own_access(None, &call.client))
+            }
+        };
         let context = ActionContext {
             client: call.client,
             cancel: call.cancel,

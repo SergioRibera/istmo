@@ -139,8 +139,8 @@ let note = context
 - `context.grants()` says what is allowed already. A search returns only that.
 - `context.grant_created()` gives a client what it made itself.
 - What a client says of itself is no proof. Without an id from the broker,
-  nothing is remembered. A client of the command line names itself with
-  `--client`, as any program of the person could.
+  nothing is remembered, and neither for the command line, where any program
+  can take any name with `--client`.
 
 ## Command line
 
@@ -152,4 +152,8 @@ notes actions run add-photos '{"photos": ["a"]}' --file a=./a.jpg
 ```
 
 It answers in JSON, and errors go to standard error. It talks to the process
-that has the data, or runs the action itself when there is none.
+that has the data, or runs the action itself when there is none. On Linux it
+goes through the broker when there is one, which knows who calls. Elsewhere an
+action that needs an answer is refused without a window, unless the person
+opened the command line to every program of theirs:
+`Builder::open_command_line`.

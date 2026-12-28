@@ -141,8 +141,8 @@ let note = context
   eso.
 - `context.grant_created()` le da a un cliente lo que él mismo creó.
 - Lo que un cliente dice de sí mismo no prueba nada. Sin un id del broker no se
-  recuerda nada. Un cliente de la línea de comandos se nombra con `--client`,
-  como podría hacerlo cualquier programa de la persona.
+  recuerda nada, y tampoco para la línea de comandos, donde cualquier programa
+  puede tomar cualquier nombre con `--client`.
 
 ## Línea de comandos
 
@@ -154,4 +154,7 @@ notes actions run add-photos '{"photos": ["a"]}' --file a=./a.jpg
 ```
 
 Responde en JSON, y los errores van a la salida de error. Habla con el proceso
-que tiene los datos, o ejecuta la acción él mismo si no hay ninguno.
+que tiene los datos, o ejecuta la acción él mismo si no hay ninguno. En Linux
+pasa por el broker cuando lo hay, que sabe quién llama. En los demás, una acción
+que necesita una respuesta se rechaza sin ventana, salvo que la persona haya
+abierto la línea de comandos a todos sus programas: `Builder::open_command_line`.
