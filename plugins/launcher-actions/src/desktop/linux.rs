@@ -4,13 +4,15 @@
 //! properties)` with the properties that changed; docks that start after
 //! the app ask the object with `Query()` for the whole state. The
 //! connection is opened on the first call and kept, so an update is one
-//! signal on an open socket.
+//! signal on an open socket. Its own thread runs it: docks also ask
+//! between calls, when the runtime of the caller may be gone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use istmo_bus::Bus;
 use istmo_core::sync::lock;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use super::Config;
 use crate::{
@@ -53,11 +55,11 @@ impl Property {
         }
     }
 
-    fn value(self) -> Value<'static> {
+    fn value(self) -> Variant<'static> {
         match self {
-            Self::Count(n) => Value::from(n),
-            Self::Progress(p) => Value::from(p),
-            Self::CountVisible(b) | Self::ProgressVisible(b) | Self::Urgent(b) => Value::from(b),
+            Self::Count(n) => Variant::from(n),
+            Self::Progress(p) => Variant::from(p),
+            Self::CountVisible(b) | Self::ProgressVisible(b) | Self::Urgent(b) => Variant::from(b),
         }
     }
 }
@@ -93,7 +95,7 @@ struct Entry {
 #[zbus::interface(name = "com.canonical.Unity.LauncherEntry")]
 impl Entry {
     /// The whole state, for a dock that started after the app.
-    fn query(&self) -> (String, HashMap<String, Value<'static>>) {
+    fn query(&self) -> (String, HashMap<String, Variant<'static>>) {
         let state = *lock(&self.state);
         (
             self.app_uri.to_string(),
@@ -110,7 +112,7 @@ impl Entry {
 pub(crate) struct Platform {
     app_uri: Arc<str>,
     state: Arc<Mutex<EntryState>>,
-    connection: Mutex<Option<zbus::Connection>>,
+    bus: Mutex<Option<Bus>>,
 }
 
 impl std::fmt::Debug for Platform {
@@ -130,7 +132,7 @@ impl Platform {
         Self {
             app_uri: app_uri(&id).into(),
             state: Arc::default(),
-            connection: Mutex::new(None),
+            bus: Mutex::new(None),
         }
     }
 
@@ -208,45 +210,42 @@ impl Platform {
         };
         // The connection serves `Query` too: open it even when nothing
         // changed, so a dock asking later sees the app.
-        let connection = self.connection().await?;
+        let bus = self.bus().await?;
         if changed.is_empty() {
             return Ok(());
         }
-        let properties: HashMap<&str, Value<'static>> =
+        let properties: HashMap<&str, Variant<'static>> =
             changed.into_iter().map(|p| (p.key(), p.value())).collect();
-        connection
-            .emit_signal(
-                None::<zbus::names::BusName<'_>>,
-                OBJECT_PATH,
-                INTERFACE,
-                "Update",
-                &(&*self.app_uri, properties),
-            )
-            .await
-            .map_err(|e| LauncherError::Backend(format!("LauncherEntry update: {e}")))
+        bus.emit_signal(
+            None::<zbus::names::BusName<'_>>,
+            OBJECT_PATH,
+            INTERFACE,
+            "Update",
+            &(&*self.app_uri, properties),
+        )
+        .await
+        .map_err(|e| LauncherError::Backend(format!("LauncherEntry update: {e}")))
     }
 
-    async fn connection(&self) -> Result<zbus::Connection, LauncherError> {
-        let kept = lock(&self.connection).clone();
-        if let Some(connection) = kept {
-            return Ok(connection);
+    async fn bus(&self) -> Result<Bus, LauncherError> {
+        let kept = lock(&self.bus).clone();
+        if let Some(bus) = kept {
+            return Ok(bus);
         }
-        let fresh = zbus::connection::Builder::session()
-            .and_then(|builder| {
-                builder.serve_at(
-                    OBJECT_PATH,
-                    Entry {
-                        app_uri: Arc::clone(&self.app_uri),
-                        state: Arc::clone(&self.state),
-                    },
-                )
-            })
-            .map_err(|e| LauncherError::Backend(format!("session bus: {e}")))?
-            .build()
-            .await
-            .map_err(|e| LauncherError::Backend(format!("session bus: {e}")))?;
+        let entry = Entry {
+            app_uri: Arc::clone(&self.app_uri),
+            state: Arc::clone(&self.state),
+        };
+        let fresh = Bus::open_async(
+            "istmo-launcher-bus",
+            zbus::connection::Builder::session()
+                .serve_at(OBJECT_PATH, entry)
+                .build(),
+        )
+        .await
+        .map_err(|e| LauncherError::Backend(format!("session bus: {e}")))?;
         // Two first calls racing both connect; the first stored wins.
-        Ok(lock(&self.connection).get_or_insert(fresh).clone())
+        Ok(lock(&self.bus).get_or_insert(fresh).clone())
     }
 }
 

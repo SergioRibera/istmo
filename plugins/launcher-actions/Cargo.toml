@@ -21,7 +21,9 @@ tracing = { workspace = true }
 # LauncherEntry on the session bus. The async API: an update is one
 # signal on a kept connection, awaited without a blocking worker.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy", "service"] }
+# The thread that keeps the connection running between calls.
+istmo-bus = { workspace = true }
 
 # Jump List tasks, taskbar progress, FlashWindowEx and the shell's recent
 # documents, on one COM thread.
@@ -58,10 +60,6 @@ istmo-build = { workspace = true }
 istmo-build = { workspace = true }
 istmo-plugins = { workspace = true }
 pollster = { workspace = true }
-
-# The LauncherEntry test watches the bus with the blocking API.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [lints.rust]
 # Toolchains older than clippy 1.100 do not know `unused_async_trait_impl`.

@@ -11,18 +11,17 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
+use istmo_bus::{Bus, wait};
 use istmo_launcher_actions::{Attention, Badge, DesktopLauncherActions, LauncherActions, Progress};
-use zbus::MatchRule;
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
-use zbus::zvariant::OwnedValue;
+use zbus::{MatchRule, OwnedVariant};
 
 const CHILD: &str = "ISTMO_LA_DBUS_CHILD";
 const PATH: &str = "/dev/istmo/LauncherEntry";
 const INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
 const URI: &str = "application://dev.istmo.launcher_test.desktop";
 
-type Props = HashMap<String, OwnedValue>;
+type Props = HashMap<String, OwnedVariant>;
 
 #[test]
 fn launcher_entry_signals_and_answers_query() {
@@ -60,15 +59,12 @@ fn launcher_entry_signals_and_answers_query() {
 }
 
 fn child() {
-    let observer = Connection::session().expect("observer connection");
+    let observer = Bus::session("observer").expect("observer connection");
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface(INTERFACE)
-        .expect("interface")
-        .member("Update")
-        .expect("member")
-        .build();
-    let mut updates = MessageIterator::for_match_rule(rule, &observer, Some(16)).expect("match");
+        .member("Update");
+    let mut updates = observer.signals(rule, 16).expect("match");
     let backend = DesktopLauncherActions::default().with_desktop_id("dev.istmo.launcher_test");
 
     pollster::block_on(backend.set_badge(Badge::Count(5))).expect("badge");
@@ -93,8 +89,7 @@ fn child() {
 
     // A dock that starts now asks the object for everything.
     let sender = message.header().sender().expect("sender").to_owned();
-    let reply = observer
-        .call_method(Some(sender), PATH, Some(INTERFACE), "Query", &())
+    let reply = wait(observer.call_method(Some(sender), PATH, Some(INTERFACE), "Query", &()))
         .expect("Query");
     let (uri, props): (String, Props) = reply.body().deserialize().expect("Query body");
     assert_eq!(uri, URI);
