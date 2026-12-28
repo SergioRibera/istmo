@@ -1,0 +1,41 @@
+# istmo-app-actions
+
+The actions of an app for launchers, scripts, assistants and AI agents, with
+the person in control. An app declares them once, as a Rust trait:
+
+```rust
+#[app_actions]
+pub trait NoteActions {
+    /// Returns the text of one note, as Markdown.
+    #[action(title = "Read a note", title(es = "Leer una nota"), effect = "read")]
+    async fn read_note(
+        &self,
+        input: ReadNote,
+        context: ActionContext,
+    ) -> Result<NoteText, ActionError>;
+}
+```
+
+| Where | How they arrive |
+| --- | --- |
+| Linux | [App Actions](interfaces/) over D-Bus, through its broker |
+| Linux, macOS, Windows | the command line: `<app> actions list`, `describe`, `run` |
+
+## What to know
+
+- **Effects.** `read`, `change` or `destroy`. Without `effect` an action
+  counts as `destroy`, and the person is asked before each run.
+- **Parts of the app.** `ActionContext::request_access` asks the person which
+  document a client may use. The broker asks and remembers; without a broker
+  the app does, through its `Asker`. `ActionContext::grants` says what is
+  allowed already, so a search returns only that.
+- **Without a window.** `<app> --actions` serves until nothing runs for a
+  while. A window that opens takes its place before it reads the data of the
+  app, so two processes never have it at once: call `AppActions::serve` first.
+- **The command line** talks to the process that has the data, or runs the
+  action itself when there is none. It never asks in the terminal: what needs
+  an answer is refused unless the app has a window.
+- **Runs are threads.** An action may block. At most 16 run at once.
+
+`interfaces/` has the two D-Bus interfaces, copied from the specification. The
+tests compare what the crate serves with them.

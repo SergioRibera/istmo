@@ -1,0 +1,65 @@
+[package]
+name = "istmo-app-actions"
+version = "0.1.1-alpha.14"
+description = "Actions of an istmo app for launchers, scripts and AI agents: declared once in Rust, run over D-Bus (App Actions), from the command line, by Android AppFunctions and by App Intents, with the person in control."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src", "/build.rs", "/istmo.toml", "/native", "/interfaces", "/README.md", "/LICENSE*"]
+keywords = ["istmo", "actions", "dbus", "automation", "agents"]
+categories = ["gui", "api-bindings"]
+links = "istmo_app_actions"
+
+[dependencies]
+istmo-core = { workspace = true }
+istmo-macros = { workspace = true }
+flume = { workspace = true }
+pollster = { workspace = true }
+tracing = { workspace = true }
+# Schemas and arguments are JSON on every platform. No derives.
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+
+# The endpoint of the running instance.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+istmo-plugins = { workspace = true }
+
+# App Actions on the session bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+istmo-bus = { workspace = true }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy", "service"] }
+futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+
+# A program without a console writes to the one of its parent.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[build-dependencies]
+istmo-build = { workspace = true }
+
+[dev-dependencies]
+istmo-build = { workspace = true }
+tempfile = "3.20"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus_xml = "6.0"
+
+[lints.rust]
+# Toolchains older than clippy 1.100 do not know `unused_async_trait_impl`.
+unknown_lints = { level = "allow", priority = -2 }
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+# Only the module that attaches a Windows program to its console allows it.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+redundant_pub_crate = "allow"
+undocumented_unsafe_blocks = "deny"
+unused_async_trait_impl = "allow"

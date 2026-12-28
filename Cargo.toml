@@ -42,6 +42,7 @@ members = [
     "plugins/web-auth",
     "plugins/screen-capture",
     "plugins/tray",
+    "plugins/app-actions",
     "plugins/autostart",
     "plugins/launcher-actions",
     "plugins/notifications",
