@@ -75,6 +75,7 @@
 #![doc(html_root_url = "https://docs.rs/istmo-build")]
 
 pub mod android_project;
+pub mod app_actions;
 pub mod app_config;
 pub mod app_icon;
 pub mod apple_plist;

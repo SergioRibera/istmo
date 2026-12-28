@@ -180,6 +180,12 @@ pub(crate) fn emit_app_from(opts: &AppOpts, root: &Path, toml: &IstmoToml) {
         &pass.dep_manifests_by_links,
         &pass.root,
     );
+    if let Some(actions) = &pass.config.actions {
+        actions.emit(
+            &pass.root,
+            pass.app.id.as_ref().map(crate::app_config::AppId::as_str),
+        );
+    }
     emit_site_association(&pass.associated_domains, &pass.app, &pass.root);
     if !pass.android_active && !pass.ios_active {
         return;

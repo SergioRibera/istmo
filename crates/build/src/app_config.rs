@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+use crate::app_actions::AppActionsConfig;
 use crate::app_icon::IconConfig;
 use crate::associated_domains::AssociatedDomains;
 use crate::autostart::AutostartConfig;
@@ -58,6 +59,7 @@ const KNOWN_APP_KEYS: &[&str] = &[
     "launcher_action",
     "single_instance",
     "autostart",
+    "actions",
     "notifications",
     "notification_channel",
     "ios_extension",
@@ -211,6 +213,9 @@ pub struct AppConfig {
     /// `[app.autostart]`: login-start marker and MSIX task id for the
     /// `istmo-autostart` plugin.
     pub autostart: AutostartConfig,
+    /// `[app.actions]`: what the app offers with the `istmo-app-actions`
+    /// plugin.
+    pub actions: Option<AppActionsConfig>,
     /// `[app.notifications]` and `[[app.notification_channel]]` for the
     /// `istmo-notifications` plugin (paths relative to the crate).
     pub notifications: AppNotifications,
@@ -333,6 +338,10 @@ impl AppConfig {
                 .map(AutostartConfig::parse)
                 .transpose()?
                 .unwrap_or_default(),
+            actions: table
+                .get("actions")
+                .map(AppActionsConfig::parse)
+                .transpose()?,
             notifications: AppNotifications::parse(
                 table.get("notifications"),
                 table.get("notification_channel"),
