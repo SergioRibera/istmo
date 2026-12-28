@@ -2,6 +2,8 @@
 //! reads: every convention key round-trips into the message the app
 //! receives and the notification the plugin shows.
 
+#![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+
 use istmo_notifications::LockScreen;
 use istmo_notifications::push::{PushPayload, PushProvider, PushVisibility};
 use istmo_push_sender::payload::data_map;

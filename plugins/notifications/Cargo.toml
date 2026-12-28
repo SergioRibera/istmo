@@ -158,6 +158,9 @@ istmo-build = { workspace = true }
 [dev-dependencies]
 istmo-build = { workspace = true }
 pollster = { workspace = true }
+
+# Not in a browser, where the cryptography of the server crate does not build.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
 # tests/push_payload.rs: what the server crate writes, read by this one.
 istmo-push-sender = { path = "../../crates/push-sender", default-features = false }
 
