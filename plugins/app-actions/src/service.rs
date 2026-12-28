@@ -1,12 +1,15 @@
 //! The actions of the app and the runs in progress.
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod leaving;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use istmo_core::CancelToken;
 use istmo_core::sync::lock;
@@ -15,6 +18,7 @@ use serde_json::{Map, Value};
 use crate::access::{AccessBackend, GrantFile, OpenAccess, OwnAccess};
 use crate::context::{Reporter, unless_cancelled};
 use crate::manifest::{Manifest, effect_of};
+use crate::system::Paused;
 use crate::{
     About, ActionContext, ActionError, ActionFile, ActionFiles, Answer, Asker, BoxFuture, Client,
     DynamicAction, Effect, ManifestError, Outcome, Question,
@@ -22,12 +26,6 @@ use crate::{
 
 /// Runs at once. A client that sends more has to wait for one to end.
 const MOST_RUNS: usize = 16;
-
-/// How long the runs in progress may take to end once the app has to leave.
-const PATIENCE: Duration = Duration::from_secs(5);
-
-/// How long they may take to notice that they were cancelled.
-const LAST_PATIENCE: Duration = Duration::from_secs(2);
 
 /// The arguments of one run.
 #[derive(Debug)]
@@ -102,6 +100,7 @@ pub struct Builder {
     grants: Option<PathBuf>,
     enabled: Box<dyn Fn() -> bool + Send + Sync>,
     command_line_is_open: Box<dyn Fn() -> bool + Send + Sync>,
+    question_text: Box<dyn Fn(&Question) -> String + Send + Sync>,
 }
 
 impl fmt::Debug for Builder {
@@ -158,6 +157,18 @@ impl Builder {
         self
     }
 
+    /// The words of a question that the system shows instead of the app, as
+    /// Siri and Shortcuts do, in the language of the person. A yes there is
+    /// a yes to the first offer. In English, when it is not set.
+    #[must_use]
+    pub fn with_question_text(
+        mut self,
+        text: impl Fn(&Question) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.question_text = Box::new(text);
+        self
+    }
+
     /// # Errors
     ///
     /// When the manifest is not one.
@@ -171,6 +182,8 @@ impl Builder {
             grants: Arc::new(GrantFile::new(self.grants)),
             enabled: self.enabled,
             command_line_is_open: self.command_line_is_open,
+            question_text: self.question_text,
+            system: Paused::default(),
             work: Work::default(),
         })))
     }
@@ -194,6 +207,7 @@ impl AppActions {
             grants: None,
             enabled: Box::new(|| true),
             command_line_is_open: Box::new(|| false),
+            question_text: Box::new(Question::in_english),
         }
     }
 
@@ -219,6 +233,17 @@ pub(crate) struct Call {
     /// `None` for the command line: then the app itself asks, also before
     /// what may destroy something.
     pub(crate) access: Option<Arc<dyn AccessBackend>>,
+    /// Whether the app asks before what may destroy something, when
+    /// `access` is given.
+    pub(crate) confirm: Confirm,
+}
+
+/// Who asks before what may destroy something.
+pub(crate) enum Confirm {
+    /// The broker did, or the person needs no question.
+    Done,
+    /// The app does, with this. Without one it is refused.
+    With(Option<Arc<dyn Asker>>),
 }
 
 pub(crate) struct Shared {
@@ -230,6 +255,8 @@ pub(crate) struct Shared {
     grants: Arc<GrantFile>,
     enabled: Box<dyn Fn() -> bool + Send + Sync>,
     command_line_is_open: Box<dyn Fn() -> bool + Send + Sync>,
+    question_text: Box<dyn Fn(&Question) -> String + Send + Sync>,
+    pub(crate) system: Paused,
     pub(crate) work: Work,
 }
 
@@ -260,6 +287,51 @@ impl Shared {
     pub(crate) fn manifest(&self) -> Manifest {
         let more = self.dynamic.as_ref().map(|dynamic| dynamic.list());
         self.manifest.with(more.unwrap_or_default())
+    }
+
+    pub(crate) fn asker(&self) -> Option<Arc<dyn Asker>> {
+        self.asker.clone()
+    }
+
+    pub(crate) fn question_text(&self, question: &Question) -> String {
+        (self.question_text)(question)
+    }
+
+    /// The actions that the manifest of the app does not have.
+    pub(crate) fn more_actions(&self) -> Vec<Value> {
+        let all = self.manifest();
+        all.actions()
+            .filter(|action| {
+                let id = action["id"].as_str().unwrap_or_default();
+                self.manifest.action(id).is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn is_dynamic(&self, id: &str) -> bool {
+        self.manifest.action(id).is_none() && self.manifest().action(id).is_some()
+    }
+
+    /// Takes each argument out of the list that Android puts it in, unless
+    /// the action takes a list.
+    pub(crate) fn unpack(&self, id: &str, arguments: Value) -> Value {
+        let Value::Object(arguments) = arguments else {
+            return arguments;
+        };
+        let action = self.manifest.action(id);
+        arguments
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let is_list = action
+                    .is_some_and(|action| action["input"]["properties"][&name]["type"] == "array");
+                match value {
+                    Value::Array(values) if !is_list => Some((name, values.into_iter().next()?)),
+                    value => Some((name, value)),
+                }
+            })
+            .collect::<Map<_, _>>()
+            .into()
     }
 
     /// Asks in the app. Without a `key`, which tells who the client is, it
@@ -294,17 +366,20 @@ impl Shared {
                 ));
             }
         };
-        let access = match call.access {
-            Some(access) => access,
-            None if (self.command_line_is_open)() => Arc::new(OpenAccess),
-            None => {
-                if effect_of(action) == Effect::Destroy {
-                    let confirmed = self.confirm(&call.client, action, &arguments);
-                    unless_cancelled(&call.cancel, confirmed).await??;
-                }
-                Arc::new(self.own_access(None, &call.client))
-            }
+        let (access, confirm): (Arc<dyn AccessBackend>, _) = match call.access {
+            Some(access) => (access, call.confirm),
+            None if (self.command_line_is_open)() => (Arc::new(OpenAccess), Confirm::Done),
+            None => (
+                Arc::new(self.own_access(None, &call.client)),
+                Confirm::With(self.asker.clone()),
+            ),
         };
+        if let Confirm::With(asker) = confirm
+            && effect_of(action) == Effect::Destroy
+        {
+            let confirmed = Self::confirm(asker.as_deref(), &call.client, action, &arguments);
+            unless_cancelled(&call.cancel, confirmed).await??;
+        }
         let context = ActionContext {
             client: call.client,
             cancel: call.cancel,
@@ -345,12 +420,12 @@ impl Shared {
     /// Asks before an action that may destroy something. That answer is
     /// never remembered here.
     async fn confirm(
-        &self,
+        asker: Option<&dyn Asker>,
         client: &Client,
         action: &Value,
         arguments: &Value,
     ) -> Result<(), ActionError> {
-        let asker = self.asker.as_ref().ok_or_else(ActionError::not_allowed)?;
+        let asker = asker.ok_or_else(ActionError::not_allowed)?;
         let title = action["title"].as_str().unwrap_or_default().to_owned();
         let question = Question {
             client: client.name.clone(),
@@ -420,75 +495,6 @@ impl Work {
             work: Arc::clone(&self.0),
             id,
         })
-    }
-
-    /// Accepts nothing more.
-    pub(crate) fn leave(&self) {
-        lock(&self.0.0).leaving = true;
-        self.0.1.notify_all();
-    }
-
-    /// Waits until the app has to leave, or until nothing ran for `idle`
-    /// while `is_busy` says no. From then on nothing starts.
-    pub(crate) fn wait(&self, idle: Duration, is_busy: impl Fn() -> bool) {
-        let mut runs = lock(&self.0.0);
-        while !runs.leaving {
-            let quiet = runs.ended.elapsed();
-            let left = if runs.cancels.is_empty() {
-                idle.saturating_sub(quiet)
-            } else {
-                idle
-            };
-            if left.is_zero() {
-                drop(runs);
-                let busy = is_busy();
-                runs = lock(&self.0.0);
-                if !busy && runs.cancels.is_empty() && runs.ended.elapsed() >= idle {
-                    runs.leaving = true;
-                    break;
-                }
-                if busy {
-                    runs = self.pause(runs, Duration::from_millis(500));
-                }
-                continue;
-            }
-            runs = self.pause(runs, left);
-        }
-        runs = self.until_quiet(runs, PATIENCE);
-        for cancel in runs.cancels.values() {
-            cancel.cancel();
-        }
-        runs = self.until_quiet(runs, LAST_PATIENCE);
-        if !runs.cancels.is_empty() {
-            tracing::warn!("an action did not stop in time");
-        }
-        drop(runs);
-    }
-
-    fn until_quiet<'a>(
-        &'a self,
-        mut runs: MutexGuard<'a, Runs>,
-        most: Duration,
-    ) -> MutexGuard<'a, Runs> {
-        let started = Instant::now();
-        while !runs.cancels.is_empty() {
-            let Some(left) = most
-                .checked_sub(started.elapsed())
-                .filter(|left| !left.is_zero())
-            else {
-                break;
-            };
-            runs = self.pause(runs, left);
-        }
-        runs
-    }
-
-    fn pause<'a>(&self, runs: MutexGuard<'a, Runs>, most: Duration) -> MutexGuard<'a, Runs> {
-        self.0
-            .1
-            .wait_timeout(runs, most)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
     }
 }
 

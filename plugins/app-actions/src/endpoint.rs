@@ -17,7 +17,7 @@ use istmo_plugins::{
 };
 use serde_json::{Value, json};
 
-use crate::service::{Call, Shared};
+use crate::service::{Call, Confirm, Shared};
 use crate::{ActionError, ActionFile, AppActions, Client, Outcome, saved};
 
 #[cfg(target_os = "linux")]
@@ -429,6 +429,7 @@ async fn run_here(
         activation_token: None,
         report: None,
         access: None,
+        confirm: Confirm::Done,
     };
     let outcome = shared.run(call).await?;
     printed(outcome, &request.folder)

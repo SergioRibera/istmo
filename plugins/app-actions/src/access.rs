@@ -120,6 +120,23 @@ pub struct Question {
     pub can_remember: bool,
 }
 
+impl Question {
+    pub(crate) fn in_english(&self) -> String {
+        let client = &self.client;
+        match &self.about {
+            About::Run { title, .. } => format!("{client} wants to run “{title}”. Allow it?"),
+            About::Access { offers, .. } => {
+                let first = offers.first();
+                let title = first.map_or("", |offer| offer.title.as_str());
+                match first.map(|offer| offer.access) {
+                    Some(Access::Change) => format!("Let {client} change “{title}”?"),
+                    _ => format!("Let {client} read “{title}”?"),
+                }
+            }
+        }
+    }
+}
+
 /// What a client wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

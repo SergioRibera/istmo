@@ -113,6 +113,7 @@ impl Manifest {
         manifest
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn to_json(&self) -> Value {
         Value::Object(self.0.clone())
     }

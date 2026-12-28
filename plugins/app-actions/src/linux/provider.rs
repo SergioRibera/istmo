@@ -16,7 +16,7 @@ use super::broker::BrokerAccess;
 use super::wire::{self, BROKER, Error, Received, Sent};
 use crate::Client;
 use crate::context::Reporter;
-use crate::service::{Call, Shared};
+use crate::service::{Call, Confirm, Shared};
 
 /// This app on the session bus, until it is dropped.
 #[derive(Debug)]
@@ -174,6 +174,7 @@ impl Actions {
             activation_token: wire::entry(&mut options, "activation-token"),
             report: Some(report),
             access: Some(Arc::new(access)),
+            confirm: Confirm::Done,
         });
         // Only the broker, which tells the client.
         let emitter = emitter.set_destination(BROKER.try_into()?);

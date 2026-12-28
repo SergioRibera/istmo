@@ -72,9 +72,9 @@ mod file;
 mod linux;
 mod manifest;
 mod outcome;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod saved;
 mod service;
+mod system;
 mod value;
 
 pub use access::{About, Access, Answer, Asker, BoxFuture, Grants, Offer, Question};
@@ -90,6 +90,7 @@ pub use manifest::{DynamicAction, Effect, ManifestError};
 pub use outcome::{IntoOutcome, Outcome, Reply};
 pub use serde_json;
 pub use service::{ActionSet, AppActions, Arguments, Builder, DynamicActions};
+pub use system::{SystemActions, SystemActionsClient, SystemActionsHost, SystemActionsTyped};
 pub use value::{ActionFiles, ActionValue, Fields, InvalidValue};
 
 /// The manifest `istmo-build` wrote for this app, as text.
