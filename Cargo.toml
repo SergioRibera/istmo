@@ -11,6 +11,7 @@ members = [
     "crates/media",
     "crates/menu",
     "crates/i18n",
+    "crates/bus",
     "crates/window",
     "crates/lint-check",
     "crates/push-sender",
@@ -107,6 +108,7 @@ istmo-build = { path = "crates/build", version = "0.1.1-alpha.14" }
 istmo-macros = { path = "crates/macros", version = "0.1.1-alpha.14" }
 istmo-media = { path = "crates/media", version = "0.1.1-alpha.14" }
 istmo-menu = { path = "crates/menu", version = "0.1.1-alpha.14" }
+istmo-bus = { path = "crates/bus", version = "0.1.1-alpha.14" }
 # Default features off: the facade forwards exactly one activity flavor.
 istmo-android = { path = "crates/android", version = "0.1.1-alpha.14", default-features = false }
 istmo-ios = { path = "crates/ios", version = "0.1.1-alpha.14" }

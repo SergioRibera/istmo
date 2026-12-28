@@ -1,0 +1,27 @@
+[package]
+name = "istmo-bus"
+version = "0.1.1-alpha.14"
+description = "D-Bus connections for the Linux side of istmo's plugins: a thread that keeps zbus running, and calls that block. Internal."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["dbus", "linux", "istmo"]
+categories = ["os::linux-apis"]
+
+# Empty on every other target.
+[target.'cfg(target_os = "linux")'.dependencies]
+flume = { workspace = true }
+pollster = { workspace = true }
+# `StreamExt::next`, already in the graph through zbus.
+futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+# In the major that ashpd brings too.
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy", "p2p"] }
+
+[lints]
+workspace = true
