@@ -244,8 +244,8 @@ turns on "keep in sync". Reading one note should not open the network.
 
 ## Open
 
-- Nothing ran on a phone: whether Android indexes metadata that KSP did not
+- NotIn Plus builds an APK with it, but nothing ran on a phone: whether Android indexes metadata that KSP did not
   make, and whether Xcode reads the generated intents.
 - Whether `adb` can run a function, to test from a computer.
-- The Flatpak of nix-bundle-app does not copy the manifest nor the D-Bus
-  service file.
+- Flatpak exports no folder for manifests, so the broker asks the app for its
+  own. Its D-Bus service file has to be in `/app/share/dbus-1/services`.
