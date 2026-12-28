@@ -13,10 +13,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use istmo_core::CancelToken;
 use istmo_plugins::{EndpointClaim, EndpointError};
 use serde_json::{Value, json};
 
-use crate::endpoint::{RunRequest, ServeError, answer, endpoint, parsed, serve};
+use crate::endpoint::{RunRequest, ServeError, answer, endpoint, serve};
 use crate::{ActionError, AppActions, saved};
 
 /// First argument of the command line.
@@ -200,22 +201,19 @@ impl Task {
             .map_err(|error| cannot_reach(&ServeError::from(error)))?
         {
             EndpointClaim::Taken => {
-                let reply = endpoint
-                    .request(request.to_string().as_bytes())
-                    .map_err(|error| match error {
-                        EndpointError::TooLarge { .. } => ActionError::Failed(
-                            "the arguments or the result are too long; use files".to_owned(),
-                        ),
-                        error => cannot_reach(&ServeError::from(error)),
-                    })?;
-                parsed(&reply)
+                crate::endpoint::request(&endpoint, request).map_err(|error| match error {
+                    EndpointError::TooLarge { .. } => ActionError::Failed(
+                        "the arguments or the result are too long; use files".to_owned(),
+                    ),
+                    error => cannot_reach(&ServeError::from(error)),
+                })?
             }
             EndpointClaim::Owner(owned) => {
                 let actions = open().map_err(|error| ActionError::Failed(error.to_string()))?;
                 // Others may call meanwhile, or a window want the place.
                 let server = serve(owned, Arc::clone(&actions.0), false)
                     .map_err(|error| cannot_reach(&ServeError::from(error)))?;
-                let reply = pollster::block_on(answer(&actions.0, &request));
+                let reply = pollster::block_on(answer(&actions.0, &request, CancelToken::new()));
                 actions.0.work.wait(Duration::ZERO, || false);
                 close();
                 drop(server);

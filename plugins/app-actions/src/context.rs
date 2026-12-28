@@ -1,5 +1,8 @@
 use std::fmt;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use istmo_core::CancelToken;
 
@@ -116,11 +119,25 @@ impl ActionContext {
         if offers.is_empty() {
             return Ok(Vec::new());
         }
-        self.check()?;
-        let granted = self.access.request(offers, multiple).await?;
-        self.check()?;
-        Ok(granted)
+        // Leaving the request is what closes the question.
+        unless_cancelled(&self.cancel, self.access.request(offers, multiple)).await?
     }
+}
+
+/// Waits for `work`, and drops it as soon as the client cancels.
+pub(crate) async fn unless_cancelled<T>(
+    cancel: &CancelToken,
+    work: impl Future<Output = T>,
+) -> Result<T, ActionError> {
+    let mut work = pin!(work);
+    let mut cancelled = pin!(cancel.cancelled());
+    poll_fn(|context| {
+        if cancelled.as_mut().poll(context).is_ready() {
+            return Poll::Ready(Err(ActionError::Cancelled("cancelled".to_owned())));
+        }
+        work.as_mut().poll(context).map(Ok)
+    })
+    .await
 }
 
 impl fmt::Debug for ActionContext {

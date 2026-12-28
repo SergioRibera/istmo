@@ -657,3 +657,52 @@ fn a_process_without_work_ends() {
     });
     assert_eq!(*busy.lock().unwrap(), 0);
 }
+
+/// Never answers, and tells when the question is over.
+struct Silent(flume::Sender<()>);
+
+impl Asker for Silent {
+    fn ask(&self, _: Question) -> BoxFuture<'_, Answer> {
+        let over = self.0.clone();
+        Box::pin(async move {
+            struct Over(flume::Sender<()>);
+            impl Drop for Over {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let _over = Over(over);
+            std::future::pending().await
+        })
+    }
+}
+
+#[test]
+fn a_question_closes_when_the_command_that_waits_for_it_ends() {
+    if !in_private_session("a_question_closes_when_the_command_that_waits_for_it_ends") {
+        return;
+    }
+    let (sender, over) = flume::unbounded();
+    let _serving = AppActions::builder(APP, MANIFEST, NoteActionsSet(Notes))
+        .with_asker(Silent(sender))
+        .build()
+        .unwrap()
+        .serve()
+        .unwrap();
+    for (action, arguments) in [("erase", json!({})), ("read-note", json!({"note": "a"}))] {
+        let running = std::thread::spawn(move || {
+            call(
+                &json!({"do": "run", "run": action, "action": action, "arguments": arguments,
+                "client": "me", "files": [], "folder": "/"}),
+            )
+        });
+        // Longer than an action goes on for a command that says nothing.
+        for _ in 0..11 {
+            std::thread::sleep(Duration::from_millis(500));
+            call(&json!({"do": "wait", "run": action}));
+        }
+        assert!(over.is_empty(), "{action}");
+        over.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(running.join().unwrap()["error"]["kind"], "Cancelled");
+    }
+}

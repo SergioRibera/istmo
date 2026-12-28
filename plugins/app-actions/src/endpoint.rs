@@ -2,16 +2,15 @@
 //! or the one without it. It answers the command line, and hands over to a
 //! window that opens.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flume::RecvTimeoutError;
 use istmo_core::CancelToken;
-#[cfg(target_os = "linux")]
 use istmo_core::sync::lock;
 use istmo_plugins::{
     EndpointClaim, EndpointError, EndpointName, LocalEndpoint, LocalServer, OwnedEndpoint,
@@ -30,6 +29,12 @@ const LONGEST_ACTION: Duration = Duration::from_secs(60 * 60);
 /// More than a process that leaves takes: see `Work::wait`. What it saves on
 /// its way out is not in that.
 const LONGEST_HANDOVER: Duration = Duration::from_secs(15);
+
+/// How often a command says that somebody still waits for it.
+const HERE: Duration = Duration::from_secs(1);
+
+/// Without a word for this long, the command ended before its action did.
+const GONE: Duration = Duration::from_secs(4);
 
 /// Why the app does not serve its actions.
 #[derive(Debug)]
@@ -208,6 +213,7 @@ pub(crate) fn serve(
     shared: Arc<Shared>,
     has_window: bool,
 ) -> Result<LocalServer, EndpointError> {
+    let waiting = Waiting::default();
     owned.serve(move |request| {
         let request = parsed(&request);
         let reply = match request["do"].as_str() {
@@ -217,18 +223,118 @@ pub(crate) fn serve(
                 }
                 json!({"leaving": !has_window})
             }
-            _ => pollster::block_on(answer(&shared, &request)),
+            Some("wait") => {
+                waiting.is_here(request["run"].as_str().unwrap_or_default());
+                json!({})
+            }
+            _ => {
+                let cancel = CancelToken::new();
+                let _watch = request["run"]
+                    .as_str()
+                    .map(|run| waiting.watch(run.to_owned(), cancel.clone()));
+                pollster::block_on(answer(&shared, &request, cancel))
+            }
         };
         Some(reply.to_string().into_bytes())
     })
 }
 
+/// The commands that wait for an action of this process.
+#[derive(Clone, Debug, Default)]
+struct Waiting(Arc<Mutex<HashMap<String, (Instant, CancelToken)>>>);
+
+impl Waiting {
+    /// Cancels the action once its command says nothing for a while. It
+    /// watches until what this gives is dropped.
+    fn watch(&self, run: String, cancel: CancelToken) -> Watch {
+        lock(&self.0).insert(run.clone(), (Instant::now(), cancel));
+        let watch = Watch {
+            waiting: self.clone(),
+            run: run.clone(),
+        };
+        let waiting = self.clone();
+        let watching = thread::Builder::new()
+            .name("istmo-actions-wait".to_owned())
+            .spawn(move || {
+                while !waiting.is_over(&run) {
+                    thread::sleep(HERE / 2);
+                }
+            });
+        if let Err(error) = watching {
+            tracing::warn!(%error, "a command that ends early does not cancel its action");
+        }
+        watch
+    }
+
+    fn is_here(&self, run: &str) {
+        if let Some((last, _)) = lock(&self.0).get_mut(run) {
+            *last = Instant::now();
+        }
+    }
+
+    fn is_over(&self, run: &str) -> bool {
+        let found = lock(&self.0).get(run).cloned();
+        let Some((last, cancel)) = found else {
+            return true;
+        };
+        let is_gone = last.elapsed() >= GONE;
+        if is_gone {
+            cancel.cancel();
+        }
+        is_gone
+    }
+}
+
+#[derive(Debug)]
+struct Watch {
+    waiting: Waiting,
+    run: String,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        lock(&self.waiting.0).remove(&self.run);
+    }
+}
+
+/// Asks the process that has the data, and tells it that this one is still
+/// here until it answers.
+pub(crate) fn request(
+    endpoint: &LocalEndpoint,
+    mut request: Value,
+) -> Result<Value, EndpointError> {
+    let run = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    request["run"] = Value::from(run.as_str());
+    let here = json!({"do": "wait", "run": run}).to_string();
+    let (answered, answer) = flume::bounded::<()>(0);
+    let brief = endpoint.clone().with_reply_wait(Duration::from_secs(2));
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            while answer.recv_timeout(HERE) == Err(RecvTimeoutError::Timeout) {
+                if let Err(error) = brief.request(here.as_bytes()) {
+                    tracing::debug!(%error, "told the app that the command waits");
+                }
+            }
+        });
+        let reply = endpoint.request(request.to_string().as_bytes());
+        drop(answered);
+        reply.map(|reply| parsed(&reply))
+    })
+}
+
 /// What the process that has the data answers to the command line.
-pub(crate) async fn answer(shared: &Arc<Shared>, request: &Value) -> Value {
+pub(crate) async fn answer(shared: &Arc<Shared>, request: &Value, cancel: CancelToken) -> Value {
     let answer = match request["do"].as_str() {
         Some("list") => shared.check_enabled().map(|()| shared.manifest().to_json()),
         Some("run") => match RunRequest::from_json(request) {
-            Some(request) => run_here(shared, request).await,
+            Some(request) => run_here(shared, request, cancel).await,
             None => Err(ActionError::InvalidArguments("not a request".to_owned())),
         },
         _ => Err(ActionError::NotFound("no such request".to_owned())),
@@ -305,7 +411,11 @@ impl RunRequest {
 }
 
 /// Runs an action for the command line, in the process that has the data.
-async fn run_here(shared: &Arc<Shared>, request: RunRequest) -> Result<Value, ActionError> {
+async fn run_here(
+    shared: &Arc<Shared>,
+    request: RunRequest,
+    cancel: CancelToken,
+) -> Result<Value, ActionError> {
     let call = Call {
         files: request.open_files()?,
         action: request.action,
@@ -315,7 +425,7 @@ async fn run_here(shared: &Arc<Shared>, request: RunRequest) -> Result<Value, Ac
             id: format!("unverified:{}", request.client),
             name: request.client,
         },
-        cancel: CancelToken::new(),
+        cancel,
         activation_token: None,
         report: None,
         access: None,

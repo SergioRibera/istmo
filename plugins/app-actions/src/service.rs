@@ -13,7 +13,7 @@ use istmo_core::sync::lock;
 use serde_json::{Map, Value};
 
 use crate::access::{AccessBackend, GrantFile, OpenAccess, OwnAccess};
-use crate::context::Reporter;
+use crate::context::{Reporter, unless_cancelled};
 use crate::manifest::{Manifest, effect_of};
 use crate::{
     About, ActionContext, ActionError, ActionFile, ActionFiles, Answer, Asker, BoxFuture, Client,
@@ -299,7 +299,8 @@ impl Shared {
             None if (self.command_line_is_open)() => Arc::new(OpenAccess),
             None => {
                 if effect_of(action) == Effect::Destroy {
-                    self.confirm(&call.client, action, &arguments).await?;
+                    let confirmed = self.confirm(&call.client, action, &arguments);
+                    unless_cancelled(&call.cancel, confirmed).await??;
                 }
                 Arc::new(self.own_access(None, &call.client))
             }
