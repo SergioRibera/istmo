@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use zbus::Connection;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use istmo_bus::Bus;
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::desktop::dns::Record;
 use crate::desktop::{DnsBackend, DnsError, DnsRouting, Interface, Journal};
@@ -37,7 +37,7 @@ const EXCLUSIVE_PRIORITY: i32 = -9999;
 const ACTIVATION_WAIT: Duration = Duration::from_secs(5);
 
 /// `a{sa{sv}}`: a connection's settings by group.
-pub(crate) type Settings = HashMap<String, HashMap<String, OwnedValue>>;
+pub(crate) type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 
 fn error(
     op: &'static str,
@@ -49,7 +49,8 @@ fn error(
 /// A device whose applied connection carries the routing.
 #[derive(Debug)]
 pub(crate) struct NmDevice {
-    connection: Connection,
+    /// Reverted later, maybe from another runtime than configured it.
+    connection: Bus,
     device: OwnedObjectPath,
     was_managed: bool,
     original: Settings,
@@ -66,7 +67,7 @@ async fn device_path(connection: &Connection, name: &str) -> Result<OwnedObjectP
 }
 
 async fn managed(connection: &Connection, device: &OwnedObjectPath) -> Result<bool, DnsError> {
-    let value: OwnedValue = connection
+    let value: OwnedVariant = connection
         .call_method(
             Some(NM),
             device,
@@ -93,7 +94,7 @@ async fn set_managed(
             device,
             Some(PROPERTIES),
             "Set",
-            &(NM_DEVICE, "Managed", Value::from(managed)),
+            &(NM_DEVICE, "Managed", Variant::from(managed)),
         )
         .await
         .map(drop)
@@ -145,7 +146,7 @@ impl NmDevice {
         journal: &Journal,
         record: &mut Record,
     ) -> Result<Self, DnsError> {
-        let connection = Connection::system()
+        let connection = Bus::open_async("istmo-vpn-dns-bus", Connection::system())
             .await
             .map_err(|source| error("connect to the system bus", source))?;
         let device = device_path(&connection, interface.name()).await?;
@@ -183,7 +184,7 @@ impl NmDevice {
         &self,
         interface: &Interface,
     ) -> Result<Vec<SocketAddr>, DnsError> {
-        let value: OwnedValue = self
+        let value: OwnedVariant = self
             .connection
             .call_method(
                 Some(NM),
@@ -197,7 +198,7 @@ impl NmDevice {
             .body()
             .deserialize()
             .map_err(|source| error("read the DNS configuration", source))?;
-        let entries: Vec<HashMap<String, OwnedValue>> = value
+        let entries: Vec<HashMap<String, OwnedVariant>> = value
             .try_into()
             .map_err(|source| error("decode the DNS configuration", source))?;
         Ok(upstreams_from(&entries, interface.name()))
@@ -236,7 +237,7 @@ async fn wait_for_connection(
 }
 
 /// Servers `NetworkManager` uses on other devices (port 53).
-fn upstreams_from(entries: &[HashMap<String, OwnedValue>], own: &str) -> Vec<SocketAddr> {
+fn upstreams_from(entries: &[HashMap<String, OwnedVariant>], own: &str) -> Vec<SocketAddr> {
     entries
         .iter()
         .filter(|entry| {
@@ -291,11 +292,11 @@ pub(crate) fn with_routing(
         SPLIT_PRIORITY
     };
     let (group, dns) = match routing.resolver().ip() {
-        IpAddr::V4(v4) => ("ipv4", Value::from(vec![u32::from_ne_bytes(v4.octets())])),
-        IpAddr::V6(v6) => ("ipv6", Value::from(vec![v6.octets().to_vec()])),
+        IpAddr::V4(v4) => ("ipv4", Variant::from(vec![u32::from_ne_bytes(v4.octets())])),
+        IpAddr::V6(v6) => ("ipv6", Variant::from(vec![v6.octets().to_vec()])),
     };
-    let owned = |value: Value<'_>| {
-        OwnedValue::try_from(value).map_err(|source| error("build the settings", source))
+    let owned = |value: Variant<'_>| {
+        OwnedVariant::try_from(value).map_err(|source| error("build the settings", source))
     };
     let entry = settings.entry(group.to_owned()).or_default();
     // NetworkManager refuses a connection carrying both the legacy and the
@@ -304,8 +305,8 @@ pub(crate) fn with_routing(
     entry.remove("addresses");
     entry.remove("routes");
     entry.insert("dns".to_owned(), owned(dns)?);
-    entry.insert("dns-search".to_owned(), owned(Value::from(search))?);
-    entry.insert("dns-priority".to_owned(), owned(Value::from(priority))?);
+    entry.insert("dns-search".to_owned(), owned(Variant::from(search))?);
+    entry.insert("dns-priority".to_owned(), owned(Variant::from(priority))?);
     for other in ["ipv4", "ipv6"] {
         if let Some(group) = settings.get_mut(other) {
             group.remove("addresses");
@@ -374,18 +375,18 @@ pub(crate) async fn recover(record: &Record) -> Result<(), DnsError> {
 mod tests {
     use super::*;
 
-    fn value(v: Value<'_>) -> OwnedValue {
-        OwnedValue::try_from(v).unwrap()
+    fn value(v: Variant<'_>) -> OwnedVariant {
+        OwnedVariant::try_from(v).unwrap()
     }
 
     fn base() -> Settings {
         let mut ipv4 = HashMap::new();
-        ipv4.insert("method".to_owned(), value(Value::from("manual")));
+        ipv4.insert("method".to_owned(), value(Variant::from("manual")));
         ipv4.insert(
             "addresses".to_owned(),
-            value(Value::from(vec![vec![1u32, 32, 0]])),
+            value(Variant::from(vec![vec![1u32, 32, 0]])),
         );
-        ipv4.insert("dns-data".to_owned(), value(Value::from(vec!["9.9.9.9"])));
+        ipv4.insert("dns-data".to_owned(), value(Variant::from(vec!["9.9.9.9"])));
         let mut settings = HashMap::new();
         settings.insert("ipv4".to_owned(), ipv4);
         settings
@@ -442,8 +443,8 @@ mod tests {
     fn upstreams_skip_the_own_device() {
         let entry = |iface: &str, servers: Vec<&str>| {
             let mut map = HashMap::new();
-            map.insert("interface".to_owned(), value(Value::from(iface)));
-            map.insert("nameservers".to_owned(), value(Value::from(servers)));
+            map.insert("interface".to_owned(), value(Variant::from(iface)));
+            map.insert("nameservers".to_owned(), value(Variant::from(servers)));
             map
         };
         let entries = vec![

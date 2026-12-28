@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use istmo_bus::Bus;
+use zbus::connection::Builder;
+use zbus::{Connection, OwnedObjectPath, OwnedVariant};
 
 use super::super::command::run;
 
@@ -93,7 +95,9 @@ struct Person {
 
 /// Everyone signed in to a graphical session, once each.
 async fn people() -> Option<Vec<Person>> {
-    let bus = zbus::Connection::system().await.ok()?;
+    let bus = Bus::open_async("istmo-vpn-logind-bus", Connection::system())
+        .await
+        .ok()?;
     let sessions: Vec<(String, u32, String, String, OwnedObjectPath)> = bus
         .call_method(
             Some("org.freedesktop.login1"),
@@ -140,10 +144,10 @@ fn graphical(class: &str, kind: &str, state: &str) -> bool {
 }
 
 async fn properties(
-    bus: &zbus::Connection,
+    bus: &Connection,
     path: &str,
     interface: &str,
-) -> Option<HashMap<String, OwnedValue>> {
+) -> Option<HashMap<String, OwnedVariant>> {
     bus.call_method(
         Some("org.freedesktop.login1"),
         path,
@@ -158,7 +162,7 @@ async fn properties(
     .ok()
 }
 
-fn text(properties: &HashMap<String, OwnedValue>, name: &str) -> Option<String> {
+fn text(properties: &HashMap<String, OwnedVariant>, name: &str) -> Option<String> {
     <&str>::try_from(properties.get(name)?)
         .ok()
         .map(str::to_owned)
@@ -305,9 +309,8 @@ struct Desktop {
 
 impl Desktop {
     async fn read(stream: UnixStream, uid: u32) -> Option<Self> {
-        let bus = zbus::connection::Builder::unix_stream(stream)
-            .user_id(uid)
-            .build()
+        let connect = Builder::unix_stream(stream).user_id(uid).build();
+        let bus = Bus::open_async("istmo-vpn-session-bus", connect)
             .await
             .inspect_err(|error| tracing::debug!(%error, uid, "session bus unreachable"))
             .ok()?;
@@ -329,7 +332,7 @@ impl Desktop {
     }
 }
 
-async fn owned(bus: &zbus::Connection, name: &str) -> bool {
+async fn owned(bus: &Connection, name: &str) -> bool {
     let answer = bus
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -344,7 +347,7 @@ async fn owned(bus: &zbus::Connection, name: &str) -> bool {
 
 /// Compositors own these names too, only to let videos keep the screen
 /// on; those have no `Lock`.
-async fn offers_lock(bus: &zbus::Connection, name: &str, path: &str) -> bool {
+async fn offers_lock(bus: &Connection, name: &str, path: &str) -> bool {
     let answer = bus
         .call_method(
             Some(name),

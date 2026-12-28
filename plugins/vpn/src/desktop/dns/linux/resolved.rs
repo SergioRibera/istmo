@@ -14,9 +14,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use zbus::Connection;
+use istmo_bus::Bus;
 use zbus::export::serde::Serialize;
-use zbus::zvariant::DynamicType;
+use zbus::{Connection, DynamicType, OwnedVariant};
 
 use crate::desktop::{DnsBackend, DnsError, DnsRouting};
 
@@ -97,7 +97,8 @@ fn link_index(ifindex: u32) -> Result<i32, DnsError> {
 /// A link configured in systemd-resolved.
 #[derive(Debug)]
 pub(crate) struct ResolvedLink {
-    connection: Connection,
+    /// Reverted later, maybe from another runtime than configured it.
+    connection: Bus,
     ifindex: i32,
 }
 
@@ -117,7 +118,7 @@ impl ResolvedLink {
     /// Connects to resolved for link `ifindex` without changing it.
     pub(crate) async fn connect(ifindex: u32) -> Result<Self, DnsError> {
         let ifindex = link_index(ifindex)?;
-        let connection = Connection::system()
+        let connection = Bus::open_async("istmo-vpn-dns-bus", Connection::system())
             .await
             .map_err(|source| error("connect to the system bus", source))?;
         Ok(Self {
@@ -158,13 +159,13 @@ impl ResolvedLink {
             )
             .await
             .map_err(|source| error("read DNS servers", source))?;
-        let value: zbus::zvariant::OwnedValue = reply
+        let value: OwnedVariant = reply
             .body()
             .deserialize()
             .map_err(|source| error("decode DNS servers", source))?;
         let servers: Vec<(i32, i32, Vec<u8>)> = value
             .try_into()
-            .map_err(|source: zbus::zvariant::Error| error("decode DNS servers", source.into()))?;
+            .map_err(|source| error("decode DNS servers", source))?;
         Ok(upstreams_excluding(&servers, self.ifindex))
     }
 

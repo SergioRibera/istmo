@@ -76,13 +76,15 @@ tracing = { workspace = true }
 tokio = { version = "1.54", default-features = false, features = ["net", "rt"], optional = true }
 
 # Desktop on Linux: blocking rtnetlink requests (the kernel answers
-# inline), and D-Bus for systemd-resolved / NetworkManager on async-io
-# like every other istmo plugin.
+# inline), and D-Bus for systemd-resolved / NetworkManager and the
+# sessions' screen locks.
 [target.'cfg(target_os = "linux")'.dependencies]
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.34"
 netlink-sys = { version = "0.9", default-features = false }
-zbus = { version = "5", default-features = false, features = ["async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
+# The thread that keeps a connection running whatever awaits on it.
+istmo-bus = { workspace = true }
 
 # Desktop on macOS: the dynamic store for the default resolver and its
 # change notifications (forwarded to async waiters over flume).

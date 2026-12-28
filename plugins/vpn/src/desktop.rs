@@ -25,7 +25,8 @@
 //!
 //! The I/O is executor-agnostic: tunnel queues wait on `async-io`'s
 //! reactor by default (any executor, tokio included, can poll them), and
-//! D-Bus calls run on `zbus` with `async-io`. `async-io`'s reactor runs on
+//! D-Bus connections that outlive a call run on a thread of their own,
+//! whatever awaits their answers. `async-io`'s reactor runs on
 //! its own thread, so each wakeup crosses threads; for the data plane,
 //! wait on the application's own reactor instead: the `tokio` feature's
 //! `TokioTunQueue`, or any reactor through the descriptor and the
