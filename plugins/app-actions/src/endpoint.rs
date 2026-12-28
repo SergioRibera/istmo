@@ -75,6 +75,7 @@ pub struct Serving {
     _server: LocalServer,
     #[cfg(target_os = "linux")]
     provider: Mutex<Option<Provider>>,
+    #[cfg(target_os = "linux")]
     has_window: bool,
 }
 
@@ -98,6 +99,7 @@ impl AppActions {
             _server: serve(owned, Arc::clone(&self.0), true)?,
             #[cfg(target_os = "linux")]
             provider: Mutex::new(provider),
+            #[cfg(target_os = "linux")]
             has_window: true,
         })
     }
@@ -117,6 +119,7 @@ impl AppActions {
             _server: serve(owned, Arc::clone(&self.0), false)?,
             #[cfg(target_os = "linux")]
             provider: Mutex::new(self.provider(false)?),
+            #[cfg(target_os = "linux")]
             has_window: false,
         })
     }
@@ -159,6 +162,10 @@ impl Serving {
             }
             drop(provider);
         }
+        tracing::debug!(
+            enabled = self.actions.0.is_enabled(),
+            "the actions of the app changed"
+        );
         Ok(())
     }
 }
