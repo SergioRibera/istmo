@@ -971,6 +971,9 @@
 
 ### Fixed
 
+- `istmo-dnd` (Linux): files dragged out of a Flatpak reach the target. The
+  connection that offered them closed at once, and the document portal
+  drops the transfers of a connection that closes.
 - `istmo-vpn` (Linux): the system resolver is configured when
   `/etc/resolv.conf` is a mount point, as container engines make it: the
   file is rewritten in place where a rename fails with `EBUSY`.

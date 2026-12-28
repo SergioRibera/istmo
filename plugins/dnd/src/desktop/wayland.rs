@@ -81,6 +81,7 @@ pub(super) struct Attachment {
     manager: WlDataDeviceManager,
     device: WlDataDevice,
     sandboxed: bool,
+    transfers: Arc<portal::Transfers>,
     stop: Arc<AtomicBool>,
     conn: Connection,
     qh: QueueHandle<Pump>,
@@ -133,6 +134,7 @@ impl Attachment {
             uris,
             text,
             files,
+            transfers: Arc::clone(&self.transfers),
             portal_key: Mutex::new(None),
             done: Mutex::new(Some(done)),
         });
@@ -270,6 +272,7 @@ pub(super) fn attach(
         manager,
         device,
         sandboxed,
+        transfers: Arc::default(),
         stop,
         conn,
         qh,
@@ -572,6 +575,7 @@ struct Outgoing {
     uris: Option<String>,
     text: Option<String>,
     files: Vec<std::path::PathBuf>,
+    transfers: Arc<portal::Transfers>,
     /// The document portal's key for the files, made on the first ask.
     portal_key: Mutex<Option<String>>,
     done: Mutex<Option<DragDone>>,
@@ -593,7 +597,7 @@ impl Outgoing {
         if mime == portal::FILE_TRANSFER {
             let mut key = lock(&self.portal_key);
             if key.is_none() {
-                match portal::start_transfer(&self.files) {
+                match self.transfers.start(&self.files) {
                     Ok(made) => *key = Some(made),
                     Err(err) => {
                         tracing::warn!(target: "istmo.dnd.wayland", %err, "portal transfer");
