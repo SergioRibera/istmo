@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
-use zbus::blocking::Connection;
-use zbus::fdo::RequestNameFlags;
+use istmo_bus::{Bus, wait};
+use zbus::OwnedVariant;
+use zbus::connection::Builder;
 
 use crate::engine::{Backend, Dirty, Key, MenuDirty, Shared};
 use crate::{
@@ -55,7 +56,7 @@ impl Backend for Sni {
 }
 
 pub(crate) fn start(shared: &Arc<Shared>) -> Result<Arc<dyn Backend>, TrayError> {
-    let bus = Connection::session().map_err(platform)?;
+    let bus = Bus::session("istmo-tray-bus").map_err(platform)?;
     shared.set_host(host_state(&bus));
     let (tx, rx) = flume::unbounded();
     let thread_shared = Arc::downgrade(shared);
@@ -73,24 +74,18 @@ fn platform(err: zbus::Error) -> TrayError {
 }
 
 /// Whether a watcher with a host is on the bus.
-fn host_state(bus: &Connection) -> HostState {
-    let present = bus
-        .call_method(
-            Some(WATCHER),
-            WATCHER_PATH,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(WATCHER, "IsStatusNotifierHostRegistered"),
-        )
-        .ok()
-        .and_then(|reply| {
-            reply
-                .body()
-                .deserialize::<zbus::zvariant::OwnedValue>()
-                .ok()
-        })
-        .and_then(|value| bool::try_from(value).ok())
-        .unwrap_or(false);
+fn host_state(bus: &Bus) -> HostState {
+    let present = wait(bus.call_method(
+        Some(WATCHER),
+        WATCHER_PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(WATCHER, "IsStatusNotifierHostRegistered"),
+    ))
+    .ok()
+    .and_then(|reply| reply.body().deserialize::<OwnedVariant>().ok())
+    .and_then(|value| bool::try_from(value).ok())
+    .unwrap_or(false);
     if present {
         HostState::Available
     } else {
@@ -100,14 +95,11 @@ fn host_state(bus: &Connection) -> HostState {
 
 /// Follows the watcher's bus name: when it comes back (the panel
 /// restarted) every item registers again.
-fn watch_watcher(bus: Connection, shared: Weak<Shared>, wake: flume::Sender<Wake>) {
+fn watch_watcher(bus: Bus, shared: Weak<Shared>, wake: flume::Sender<Wake>) {
     let spawned = std::thread::Builder::new()
         .name("istmo-tray-watcher".to_owned())
         .spawn(move || {
-            let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(&bus) else {
-                return;
-            };
-            let Ok(changes) = proxy.receive_name_owner_changed_with_args(&[(0, WATCHER)]) else {
+            let Ok(changes) = bus.owner_changes(WATCHER) else {
                 return;
             };
             for change in changes {
@@ -135,7 +127,7 @@ fn watch_watcher(bus: Connection, shared: Weak<Shared>, wake: flume::Sender<Wake
 
 /// One item's connection and the bus name it registered.
 struct ItemBus {
-    conn: Connection,
+    conn: Bus,
     registered: String,
     revision: Arc<AtomicU32>,
 }
@@ -193,18 +185,22 @@ fn open_item(shared: &Arc<Shared>, tray: Key) -> zbus::Result<Option<ItemBus>> {
         return Ok(None);
     };
     let revision = Arc::new(AtomicU32::new(1));
-    let conn = zbus::blocking::connection::Builder::session()?
-        .serve_at(ITEM_PATH, Item::new(Arc::downgrade(shared), tray))?
-        .serve_at(
-            MENU_PATH,
-            DbusMenu::new(Arc::downgrade(shared), tray, Arc::clone(&revision)),
-        )?
-        .build()?;
+    let conn = Bus::open(
+        "istmo-tray-item",
+        Builder::session()
+            .serve_at(ITEM_PATH, Item::new(Arc::downgrade(shared), tray))
+            .serve_at(
+                MENU_PATH,
+                DbusMenu::new(Arc::downgrade(shared), tray, Arc::clone(&revision)),
+            )
+            .build(),
+    )?;
     let name = format!("org.kde.StatusNotifierItem-{}-{serial}", std::process::id());
-    let owned = conn
-        .request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into())
-        .is_ok_and(|reply| reply == zbus::fdo::RequestNameReply::PrimaryOwner);
-    let registered = if owned { name } else { ITEM_PATH.to_owned() };
+    let registered = if conn.claim(&name) {
+        name
+    } else {
+        ITEM_PATH.to_owned()
+    };
     let bus = ItemBus {
         conn,
         registered,
@@ -215,13 +211,13 @@ fn open_item(shared: &Arc<Shared>, tray: Key) -> zbus::Result<Option<ItemBus>> {
 }
 
 fn register(bus: &ItemBus) {
-    let result = bus.conn.call_method(
+    let result = wait(bus.conn.call_method(
         Some(WATCHER),
         WATCHER_PATH,
         Some(WATCHER),
         "RegisterStatusNotifierItem",
         &(bus.registered.as_str(),),
-    );
+    ));
     if let Err(err) = result {
         // No watcher yet: the item registers when one appears.
         tracing::debug!(%err, "tray: StatusNotifierWatcher registration failed");
@@ -231,39 +227,39 @@ fn register(bus: &ItemBus) {
 fn emit_changes(shared: &Arc<Shared>, bus: &ItemBus, tray: Key, dirty: &Dirty) -> zbus::Result<()> {
     let objects = bus.conn.object_server();
     if dirty.icon || dirty.title || dirty.tooltip || dirty.visible {
-        let item = objects.interface::<_, Item>(ITEM_PATH)?;
+        let item = wait(objects.interface::<_, Item>(ITEM_PATH))?;
         let emitter = item.signal_emitter();
         if dirty.icon {
-            zbus::block_on(Item::new_icon(emitter))?;
+            wait(Item::new_icon(emitter))?;
         }
         if dirty.title {
-            zbus::block_on(Item::new_title(emitter))?;
-            let label = item.get().label();
-            zbus::block_on(Item::x_ayatana_new_label(emitter, &label, ""))?;
+            wait(Item::new_title(emitter))?;
+            let label = wait(item.get()).label();
+            wait(Item::x_ayatana_new_label(emitter, &label, ""))?;
         }
         if dirty.tooltip {
-            zbus::block_on(Item::new_tool_tip(emitter))?;
+            wait(Item::new_tool_tip(emitter))?;
         }
         if dirty.visible {
-            let status = item.get().status();
-            zbus::block_on(Item::new_status(emitter, &status))?;
+            let status = wait(item.get()).status();
+            wait(Item::new_status(emitter, &status))?;
         }
     }
     match &dirty.menu {
         MenuDirty::Clean => {}
         MenuDirty::Patches(patches) => {
-            let menu = objects.interface::<_, DbusMenu>(MENU_PATH)?;
+            let menu = wait(objects.interface::<_, DbusMenu>(MENU_PATH))?;
             let (updated, removed) = menu::properties_update(shared, tray, patches);
-            zbus::block_on(DbusMenu::items_properties_updated(
+            wait(DbusMenu::items_properties_updated(
                 menu.signal_emitter(),
                 updated,
                 removed,
             ))?;
         }
         MenuDirty::Rebuild => {
-            let menu = objects.interface::<_, DbusMenu>(MENU_PATH)?;
+            let menu = wait(objects.interface::<_, DbusMenu>(MENU_PATH))?;
             let revision = bus.revision.fetch_add(1, Ordering::Relaxed) + 1;
-            zbus::block_on(DbusMenu::layout_updated(menu.signal_emitter(), revision, 0))?;
+            wait(DbusMenu::layout_updated(menu.signal_emitter(), revision, 0))?;
         }
     }
     Ok(())

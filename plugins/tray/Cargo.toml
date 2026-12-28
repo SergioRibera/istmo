@@ -44,7 +44,9 @@ resvg = { version = "0.47", default-features = false, optional = true }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy", "service"] }
+# The threads that keep the connections running, and calls that block.
+istmo-bus = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
@@ -117,9 +119,6 @@ istmo-core = { workspace = true }
 pollster = { workspace = true }
 png = "0.18"
 flume = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 
 [lints.rust]
 # The workspace lints, except `unsafe_code`: denied crate-wide and

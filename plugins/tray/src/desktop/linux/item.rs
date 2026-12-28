@@ -2,9 +2,8 @@
 
 use std::sync::Weak;
 
-use zbus::interface;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::{OwnedObjectPath, interface};
 
 use crate::engine::{Hit, Key, Shared, TrayState};
 use crate::{Anchor, Event, Orientation, Pointer, PrimaryAction, Rect, ScrollDelta};

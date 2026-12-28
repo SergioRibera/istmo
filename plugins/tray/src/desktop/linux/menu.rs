@@ -8,9 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use istmo_menu::{CheckState, ItemChange, ItemId, ItemKind, ItemPatch, Label, MenuNode, Modifiers};
-use zbus::interface;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant, interface};
 
 use crate::Event;
 use crate::engine::{Key, Shared, TrayState};
@@ -18,16 +17,16 @@ use crate::engine::{Key, Shared, TrayState};
 /// Item icon size sent to the host.
 const ICON_SIZE: u32 = 24;
 
-type Properties = HashMap<String, OwnedValue>;
+type Properties = HashMap<String, OwnedVariant>;
 /// `(ia{sv}av)`: id, properties, children (each a variant holding the
 /// same structure).
-type Layout = (i32, Properties, Vec<OwnedValue>);
+type Layout = (i32, Properties, Vec<OwnedVariant>);
 /// One item's changed properties.
 pub(super) type UpdatedProperties = (i32, Properties);
 /// One item's properties back to their defaults.
 pub(super) type RemovedProperties = (i32, Vec<String>);
 
-fn owned<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
+fn owned<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
     value
         .into()
         .try_into_owned()
@@ -61,7 +60,7 @@ fn shortcut_keys(modifiers: Modifiers, key: &str) -> Vec<Vec<String>> {
 /// Every property of `node` (defaults left out, as the spec allows).
 fn properties(tray: &TrayState, node: &MenuNode) -> Properties {
     let mut props = Properties::new();
-    let mut put = |name: &str, value: OwnedValue| {
+    let mut put = |name: &str, value: OwnedVariant| {
         props.insert(name.to_owned(), value);
     };
     if matches!(node.kind, ItemKind::Separator) {
@@ -127,7 +126,7 @@ fn layout(
     parent: Option<ItemId>,
     depth: i32,
     names: &[String],
-) -> Vec<OwnedValue> {
+) -> Vec<OwnedVariant> {
     if depth == 0 {
         return Vec::new();
     }
@@ -282,7 +281,7 @@ impl DbusMenu {
         })
     }
 
-    fn get_property(&self, id: i32, name: String) -> OwnedValue {
+    fn get_property(&self, id: i32, name: String) -> OwnedVariant {
         let props = self.get_group_properties(vec![id], vec![name.clone()]);
         props
             .into_iter()
@@ -295,11 +294,11 @@ impl DbusMenu {
         unused_variables,
         reason = "the D-Bus signature carries data and a timestamp"
     )]
-    fn event(&self, id: i32, event_id: &str, data: Value<'_>, timestamp: u32) {
+    fn event(&self, id: i32, event_id: &str, data: Variant<'_>, timestamp: u32) {
         self.dispatch(id, event_id);
     }
 
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
         for (id, event_id, _, _) in &events {
             self.dispatch(*id, event_id);
         }

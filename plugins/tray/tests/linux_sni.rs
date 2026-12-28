@@ -13,16 +13,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use istmo_bus::{Bus, wait};
 use istmo_core::Runtime;
 use istmo_tray::PrimaryAction;
 use istmo_tray::istmo_menu::{CheckState, IconImage, ImageData, MenuBuilder, RadioGroupId};
 use istmo_tray::plugin::{
     CheckChange, DesktopTray, RadioChange, TrayClient, TrayEvent, TrayHost, TraySpec,
 };
-use zbus::blocking::Connection;
-use zbus::interface;
 use zbus::message::Header;
-use zbus::zvariant::OwnedValue;
+use zbus::{OwnedVariant, Variant, interface};
 
 const CHILD: &str = "ISTMO_TRAY_SNI_CHILD";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -75,6 +74,19 @@ struct FakeWatcher {
     items: Arc<Mutex<Vec<(String, String)>>>,
 }
 
+impl FakeWatcher {
+    fn serve(&self) -> Bus {
+        Bus::open(
+            "fake-watcher",
+            zbus::connection::Builder::session()
+                .name(WATCHER)
+                .serve_at("/StatusNotifierWatcher", self.clone())
+                .build(),
+        )
+        .unwrap()
+    }
+}
+
 #[allow(
     clippy::needless_pass_by_value,
     clippy::unused_self,
@@ -108,8 +120,8 @@ fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn property(bus: &Connection, service: &str, iface: &str, name: &str) -> OwnedValue {
-    bus.call_method(
+fn property(bus: &Bus, service: &str, iface: &str, name: &str) -> OwnedVariant {
+    wait(bus.call_method(
         Some(service),
         if iface.contains("dbusmenu") {
             "/MenuBar"
@@ -119,28 +131,27 @@ fn property(bus: &Connection, service: &str, iface: &str, name: &str) -> OwnedVa
         Some("org.freedesktop.DBus.Properties"),
         "Get",
         &(iface, name),
-    )
+    ))
     .unwrap()
     .body()
-    .deserialize::<OwnedValue>()
+    .deserialize::<OwnedVariant>()
     .unwrap()
 }
 
-type Layout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+type Layout = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
-fn layout(bus: &Connection, service: &str) -> Layout {
-    let (_revision, layout): (u32, Layout) = bus
-        .call_method(
-            Some(service),
-            "/MenuBar",
-            Some("com.canonical.dbusmenu"),
-            "GetLayout",
-            &(0i32, -1i32, Vec::<String>::new()),
-        )
-        .unwrap()
-        .body()
-        .deserialize()
-        .unwrap();
+fn layout(bus: &Bus, service: &str) -> Layout {
+    let (_revision, layout): (u32, Layout) = wait(bus.call_method(
+        Some(service),
+        "/MenuBar",
+        Some("com.canonical.dbusmenu"),
+        "GetLayout",
+        &(0i32, -1i32, Vec::<String>::new()),
+    ))
+    .unwrap()
+    .body()
+    .deserialize()
+    .unwrap();
     layout
 }
 
@@ -156,14 +167,14 @@ fn toggle_state(layout: &Layout) -> i32 {
     i32::try_from(layout.1["toggle-state"].try_clone().unwrap()).unwrap()
 }
 
-fn click(bus: &Connection, service: &str, id: i32) {
-    bus.call_method(
+fn click(bus: &Bus, service: &str, id: i32) {
+    wait(bus.call_method(
         Some(service),
         "/MenuBar",
         Some("com.canonical.dbusmenu"),
         "Event",
-        &(id, "clicked", zbus::zvariant::Value::from(""), 0u32),
-    )
+        &(id, "clicked", Variant::from(""), 0u32),
+    ))
     .unwrap();
 }
 
@@ -182,15 +193,8 @@ fn png(rgba: [u8; 4], size: u32) -> Vec<u8> {
 
 fn scenario() {
     let watcher = FakeWatcher::default();
-    let _watcher_bus = zbus::blocking::connection::Builder::session()
-        .unwrap()
-        .name(WATCHER)
-        .unwrap()
-        .serve_at("/StatusNotifierWatcher", watcher.clone())
-        .unwrap()
-        .build()
-        .unwrap();
-    let bus = Connection::session().unwrap();
+    let watcher_bus = watcher.serve();
+    let bus = Bus::session("observer").unwrap();
 
     let init = Runtime::mock()
         .expects::<TrayClient>()
@@ -239,18 +243,27 @@ fn scenario() {
         (String::try_from(property(&bus, &service, SNI, "Title")).ok()? == "Changed").then_some(())
     });
 
+    // A panel that restarts gets the item again.
+    watcher.items.lock().unwrap().clear();
+    drop(watcher_bus);
+    let _watcher_bus = watcher.serve();
+    let again = wait_for("registration with the new watcher", || {
+        watcher.items.lock().unwrap().first().cloned()
+    });
+    assert_eq!(again, (sender, service.clone()));
+
     // Dropping the handle closes the item's connection.
     drop(item);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&bus).unwrap();
+    let dbus = wait(zbus::fdo::DBusProxy::new(&bus)).unwrap();
     wait_for("item gone", || {
         let name = zbus::names::BusName::try_from(service.as_str()).unwrap();
-        (!dbus.name_has_owner(name).unwrap()).then_some(())
+        (!wait(dbus.name_has_owner(name)).unwrap()).then_some(())
     });
 }
 
 const SNI: &str = "org.kde.StatusNotifierItem";
 
-fn check_item(bus: &Connection, service: &str) {
+fn check_item(bus: &Bus, service: &str) {
     let sni = SNI;
     assert_eq!(
         String::try_from(property(bus, service, sni, "Title")).unwrap(),
@@ -276,7 +289,7 @@ fn check_item(bus: &Connection, service: &str) {
 
 /// Clicks run the automatic state changes and reach the app.
 fn check_clicks(
-    bus: &Connection,
+    bus: &Bus,
     service: &str,
     events: &flume::Receiver<TrayEvent>,
     theme: RadioGroupId,
@@ -310,23 +323,23 @@ fn check_clicks(
 }
 
 /// Activate (the primary action) and scroll.
-fn check_pointer(bus: &Connection, service: &str, events: &flume::Receiver<TrayEvent>) {
+fn check_pointer(bus: &Bus, service: &str, events: &flume::Receiver<TrayEvent>) {
     let sni = SNI;
-    bus.call_method(
+    wait(bus.call_method(
         Some(service),
         "/StatusNotifierItem",
         Some(sni),
         "Activate",
         &(10i32, 20i32),
-    )
+    ))
     .unwrap();
-    bus.call_method(
+    wait(bus.call_method(
         Some(service),
         "/StatusNotifierItem",
         Some(sni),
         "Scroll",
         &(3i32, "vertical"),
-    )
+    ))
     .unwrap();
     let activate = events.recv_timeout(Duration::from_secs(5)).unwrap();
     let TrayEvent::Activate(pointer) = activate else {
