@@ -1,0 +1,155 @@
+---
+title: App actions
+description: Offer what the app does to launchers, scripts, assistants and AI agents, over D-Bus on Linux and on the command line of every desktop.
+sidebar:
+  order: 14
+---
+
+`istmo-app-actions` lets other programs run what the app can do, with the
+person in control. The app declares its actions once, as a Rust trait.
+
+| Platform | How they arrive |
+| -------- | --------------- |
+| Linux | the App Actions specification over D-Bus, through its broker |
+| Linux, macOS, Windows | the command line of the app |
+| Android, iOS, web | nothing yet |
+
+## Install
+
+```toml
+[dependencies]
+istmo-app-actions = "0.1.1-alpha.14"
+```
+
+## Declare
+
+```toml
+# istmo.toml
+[app.actions]
+trait   = "NoteActions"
+source  = "src/actions.rs"  # default: the root of the crate
+dynamic = true              # default: false
+```
+
+```rust
+use istmo_app_actions::{ActionContext, ActionError, ActionValue, app_actions};
+
+#[derive(ActionValue)]
+pub struct ReadNote {
+    /// The id that search returns.
+    pub note: String,
+}
+
+#[derive(ActionValue)]
+pub struct NoteText {
+    pub title: String,
+    pub markdown: String,
+}
+
+#[app_actions]
+pub trait NoteActions {
+    /// Returns the text of one note, as Markdown.
+    #[action(title = "Read a note", title(es = "Leer una nota"), effect = "read")]
+    async fn read_note(
+        &self,
+        input: ReadNote,
+        context: ActionContext,
+    ) -> Result<NoteText, ActionError>;
+}
+```
+
+- The id is the name of the method in `kebab-case`, and the doc comment is
+  the description that clients read.
+- `effect` is `read`, `change` or `destroy`. Without it an action counts as
+  `destroy`, and the person is asked before each run.
+- The arguments are texts, numbers, bools, `ActionFile`, enums without data,
+  lists of those, and `Option`. Anything else fails the build.
+- A method returns `()`, a `String`, a struct, or a `Reply` with text, data and
+  files.
+
+`istmo-build` writes `app-actions/<app id>.json` from that source. Commit it:
+packages install it at `share/app-actions/`, and `manifest!()` puts it in the
+app.
+
+## Serve
+
+```rust
+match Start::from_args(std::env::args_os()) {
+    // The window. Serve before the app opens its data.
+    Start::App => {
+        let serving = actions()?.serve()?;
+        run_window();
+        drop(serving);
+    }
+    // `<app> --actions`, which D-Bus starts.
+    Start::Serve => {
+        let serving = actions()?.serve_without_window()?;
+        serving.wait(Duration::from_secs(60), || is_syncing());
+        save_everything();
+        drop(serving);
+    }
+    // `<app> actions run read-note '{"note": "…"}'`
+    Start::Command(command) => {
+        return command.run(APP_ID, actions, save_everything);
+    }
+}
+```
+
+`actions()` builds the set:
+
+```rust
+fn actions() -> Result<AppActions, ManifestError> {
+    AppActions::builder(APP_ID, istmo_app_actions::manifest!(), NoteActionsSet(Notes))
+        .with_asker(AskInTheWindow)
+        .with_grants(data_dir().join("grants.json"))
+        .build()
+}
+```
+
+Only one process has the data of the app. A window that opens asks the process
+without one to leave, and `serve` returns when it has.
+
+## Packaging on Linux
+
+Install the manifest, a D-Bus service file, and `Implements=` in the desktop
+entry:
+
+```ini
+[D-BUS Service]
+Name=com.example.Notes
+Exec=/usr/bin/notes --actions
+```
+
+## Parts of the app
+
+A person may want a client to read one note and not all. Ask before giving it:
+
+```rust
+let note = context
+    .request_access(&[
+        Offer { resource: id, access: Access::Read, title },
+        Offer { resource: "library".into(), access: Access::Read, title: all },
+    ])
+    .await?;
+```
+
+- The broker asks and remembers. When there is none, or it is an older one, the
+  `Asker` of the app does. Without a window there is nobody to ask, and the
+  answer is no.
+- `context.grants()` says what is allowed already. A search returns only that.
+- `context.grant_created()` gives a client what it made itself.
+- What a client says of itself is no proof. Without an id from the broker,
+  nothing is remembered. A client of the command line names itself with
+  `--client`, as any program of the person could.
+
+## Command line
+
+```sh
+notes actions list
+notes actions describe read-note
+notes actions run read-note '{"note": "a1"}' --client "My script"
+notes actions run add-photos '{"photos": ["a"]}' --file a=./a.jpg
+```
+
+It answers in JSON, and errors go to standard error. It talks to the process
+that has the data, or runs the action itself when there is none.

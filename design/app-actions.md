@@ -220,12 +220,19 @@ turns on "keep in sync". Reading one note should not open the network.
    proposed to freedesktop with two real apps behind it.
 6. **Android**, then **iOS**.
 
+## As built
+
+- The macros are in `istmo-macros`; the manifest comes from `istmo-build`,
+  which reads the same source. The table is `[app.actions]`.
+- The process with the window and the one without it meet at an endpoint of
+  the plugin, `<app id>.actions`. The one of `DocumentsPublisher` stays as it
+  was: a process without a window never takes files.
+- Each run has a thread, at most 16 at once, so an action may block.
+- Without an id from the broker the app remembers no answer.
+- JSON is `serde_json` without derives.
+
 ## Open
 
-- The name. "App Actions" is also a Windows feature and an old one of Google
-  Assistant. It is cheapest to change before step 2.
-- JSON at run time: `serde_json` without derives, as in `istmo-push-sender`,
-  or a small codec of our own.
 - Packaging: `info.extraFiles` of nix-bundle-app can place the manifest and
   the D-Bus service file. `Implements=` in the desktop entry has to be checked.
 - Whether AppFunctions accepts XML not made by KSP.

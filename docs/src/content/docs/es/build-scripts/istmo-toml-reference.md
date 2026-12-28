@@ -534,6 +534,19 @@ Android 11 y anteriores solo verifican la app si se verifican todos los
 hosts de sus filtros; Android 12+ verifica cada host por separado. Apple
 descarga el archivo a través de su CDN, que puede tardar hasta un día.
 
+### `[app.actions]`
+
+Lo que la app ofrece con el plugin
+[`istmo-app-actions`](/istmo/es/plugins/app-actions/). La compilación lee el
+trait y escribe `app-actions/<id de la app>.json`. Necesita `[app] id`.
+
+```toml
+[app.actions]
+trait   = "NoteActions"      # el trait con `#[app_actions]`
+source  = "src/actions.rs"   # por defecto: src/lib.rs, o src/main.rs
+dynamic = true               # por defecto: false; la app agrega otras al correr
+```
+
 ### `[app.autostart]`
 
 Ajustes del plugin [`istmo-autostart`](/istmo/es/plugins/autostart/).

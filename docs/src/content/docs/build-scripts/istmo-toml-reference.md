@@ -523,6 +523,19 @@ Android 11 and lower verify an app only when every host of its filters
 verifies; Android 12+ verifies each host on its own. Apple fetches the
 file through its CDN, which may lag up to a day.
 
+### `[app.actions]`
+
+What the app offers with the [`istmo-app-actions`](/istmo/plugins/app-actions/)
+plugin. The build reads the trait and writes `app-actions/<app id>.json`.
+Needs `[app] id`.
+
+```toml
+[app.actions]
+trait   = "NoteActions"      # the `#[app_actions]` trait
+source  = "src/actions.rs"   # default: src/lib.rs, else src/main.rs
+dynamic = true               # default: false; the app adds others while it runs
+```
+
 ### `[app.autostart]`
 
 Settings of the [`istmo-autostart`](/istmo/plugins/autostart/) plugin.

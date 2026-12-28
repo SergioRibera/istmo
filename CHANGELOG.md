@@ -4,6 +4,13 @@
 
 ### Added
 
+- `istmo-app-actions`: what an app offers to launchers, scripts, assistants
+  and AI agents, declared once as a Rust trait (`#[app_actions]`,
+  `#[derive(ActionValue)]`). On Linux through the App Actions broker, and on
+  the command line of every desktop. It also runs without a window, and asks
+  the person which document a client may use.
+- `istmo-build`: `[app.actions]` writes the manifest of those actions from
+  their source to `app-actions/<app id>.json`.
 - `istmo-notifications` (Linux): `LinuxOptions::with_app_name`, the name
   the notification server shows instead of the app id.
 - `istmo-notifications` (Linux): `LinuxOptions::with_connection`, for an

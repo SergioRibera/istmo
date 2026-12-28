@@ -1,0 +1,157 @@
+---
+title: Acciones de la app
+description: Ofrece lo que hace la app a lanzadores, scripts, asistentes y agentes de IA, por D-Bus en Linux y en la línea de comandos de cada escritorio.
+sidebar:
+  order: 14
+---
+
+`istmo-app-actions` deja que otros programas ejecuten lo que la app sabe hacer,
+con la persona al mando. La app declara sus acciones una sola vez, como un
+trait de Rust.
+
+| Plataforma | Cómo llegan |
+| ---------- | ----------- |
+| Linux | la especificación App Actions por D-Bus, a través de su broker |
+| Linux, macOS, Windows | la línea de comandos de la app |
+| Android, iOS, web | todavía nada |
+
+## Instalar
+
+```toml
+[dependencies]
+istmo-app-actions = "0.1.1-alpha.14"
+```
+
+## Declarar
+
+```toml
+# istmo.toml
+[app.actions]
+trait   = "NoteActions"
+source  = "src/actions.rs"  # default: the root of the crate
+dynamic = true              # default: false
+```
+
+```rust
+use istmo_app_actions::{ActionContext, ActionError, ActionValue, app_actions};
+
+#[derive(ActionValue)]
+pub struct ReadNote {
+    /// The id that search returns.
+    pub note: String,
+}
+
+#[derive(ActionValue)]
+pub struct NoteText {
+    pub title: String,
+    pub markdown: String,
+}
+
+#[app_actions]
+pub trait NoteActions {
+    /// Returns the text of one note, as Markdown.
+    #[action(title = "Read a note", title(es = "Leer una nota"), effect = "read")]
+    async fn read_note(
+        &self,
+        input: ReadNote,
+        context: ActionContext,
+    ) -> Result<NoteText, ActionError>;
+}
+```
+
+- El id es el nombre del método en `kebab-case`, y el comentario de
+  documentación es la descripción que leen los clientes.
+- `effect` es `read`, `change` o `destroy`. Sin él, la acción cuenta como
+  `destroy` y se pregunta a la persona antes de cada ejecución.
+- Los argumentos son textos, números, bools, `ActionFile`, enums sin datos,
+  listas de ellos y `Option`. Cualquier otra cosa hace fallar la compilación.
+- Un método devuelve `()`, un `String`, una struct o un `Reply` con texto,
+  datos y archivos.
+
+`istmo-build` escribe `app-actions/<id de la app>.json` a partir de ese código.
+Súbelo al repositorio: los paquetes lo instalan en `share/app-actions/`, y
+`manifest!()` lo mete en la app.
+
+## Servir
+
+```rust
+match Start::from_args(std::env::args_os()) {
+    // The window. Serve before the app opens its data.
+    Start::App => {
+        let serving = actions()?.serve()?;
+        run_window();
+        drop(serving);
+    }
+    // `<app> --actions`, which D-Bus starts.
+    Start::Serve => {
+        let serving = actions()?.serve_without_window()?;
+        serving.wait(Duration::from_secs(60), || is_syncing());
+        save_everything();
+        drop(serving);
+    }
+    // `<app> actions run read-note '{"note": "…"}'`
+    Start::Command(command) => {
+        return command.run(APP_ID, actions, save_everything);
+    }
+}
+```
+
+`actions()` construye el conjunto:
+
+```rust
+fn actions() -> Result<AppActions, ManifestError> {
+    AppActions::builder(APP_ID, istmo_app_actions::manifest!(), NoteActionsSet(Notes))
+        .with_asker(AskInTheWindow)
+        .with_grants(data_dir().join("grants.json"))
+        .build()
+}
+```
+
+Solo un proceso tiene los datos de la app. Una ventana que se abre le pide al
+proceso sin ventana que termine, y `serve` vuelve cuando ya lo hizo.
+
+## Empaquetar en Linux
+
+Instala el manifiesto, un archivo de servicio de D-Bus y la clave `Implements=`
+en la entrada de escritorio:
+
+```ini
+[D-BUS Service]
+Name=com.example.Notes
+Exec=/usr/bin/notes --actions
+```
+
+## Partes de la app
+
+Una persona puede querer que un cliente lea una nota y no todas. Pregunta antes
+de darla:
+
+```rust
+let note = context
+    .request_access(&[
+        Offer { resource: id, access: Access::Read, title },
+        Offer { resource: "library".into(), access: Access::Read, title: all },
+    ])
+    .await?;
+```
+
+- El broker pregunta y recuerda. Si no hay, o es uno anterior, lo hace el
+  `Asker` de la app. Sin ventana no hay a quién preguntar, y la respuesta es no.
+- `context.grants()` dice lo que ya está permitido. Una búsqueda devuelve solo
+  eso.
+- `context.grant_created()` le da a un cliente lo que él mismo creó.
+- Lo que un cliente dice de sí mismo no prueba nada. Sin un id del broker no se
+  recuerda nada. Un cliente de la línea de comandos se nombra con `--client`,
+  como podría hacerlo cualquier programa de la persona.
+
+## Línea de comandos
+
+```sh
+notes actions list
+notes actions describe read-note
+notes actions run read-note '{"note": "a1"}' --client "Mi script"
+notes actions run add-photos '{"photos": ["a"]}' --file a=./a.jpg
+```
+
+Responde en JSON, y los errores van a la salida de error. Habla con el proceso
+que tiene los datos, o ejecuta la acción él mismo si no hay ninguno.
