@@ -19,7 +19,8 @@ istmo-macros = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Secret Service over the session bus.
-zbus = { version = "5", default-features = false, features = ["async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
+istmo-bus = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -44,7 +45,8 @@ pollster = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A fake Secret Service on a private bus.
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy", "service"] }
+istmo-bus = { workspace = true }
 
 [lints.rust]
 # The workspace lints, except `unsafe_code`: denied crate-wide and

@@ -19,14 +19,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use istmo_bus::{Bus, wait};
 use istmo_secure_storage::{
     DesktopSecureStorage, Namespace, SecretKey, SecretValue, SecureStorage, SecureStorageError,
     StorageAvailability,
 };
-use zbus::blocking::Connection;
-use zbus::interface;
 use zbus::object_server::ObjectServer;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant, interface};
 
 const CHILD: &str = "ISTMO_SECURE_STORAGE_SS_CHILD";
 const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
@@ -132,10 +131,14 @@ struct FakeService {
 )]
 #[interface(name = "org.freedesktop.Secret.Service")]
 impl FakeService {
-    fn open_session(&self, algorithm: &str, _input: Value<'_>) -> (OwnedValue, OwnedObjectPath) {
+    fn open_session(
+        &self,
+        algorithm: &str,
+        _input: Variant<'_>,
+    ) -> (OwnedVariant, OwnedObjectPath) {
         assert_eq!(algorithm, "plain");
         (
-            OwnedValue::from(0u32),
+            OwnedVariant::from(0u32),
             ObjectPath::try_from(SESSION).unwrap().into(),
         )
     }
@@ -183,7 +186,7 @@ struct FakeCollection {
 impl FakeCollection {
     async fn create_item(
         &self,
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
         secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
         replace: bool,
         #[zbus(object_server)] server: &ObjectServer,
@@ -313,34 +316,31 @@ fn scenario() {
 
     let state = Arc::new(Mutex::new(State::default()));
     let knobs = Arc::new(Knobs::default());
-    let connection = Connection::session().unwrap();
-    let server = connection.object_server();
-    server
-        .at(
-            "/org/freedesktop/secrets",
-            FakeService {
-                state: state.clone(),
-            },
-        )
-        .unwrap();
-    server
-        .at(
-            COLLECTION,
-            FakeCollection {
-                state: state.clone(),
-                knobs: knobs.clone(),
-            },
-        )
-        .unwrap();
-    server
-        .at(
-            PROMPT,
-            FakePrompt {
-                knobs: knobs.clone(),
-            },
-        )
-        .unwrap();
-    connection.request_name("org.freedesktop.secrets").unwrap();
+    let bus = Bus::session("fake-secrets").unwrap();
+    let server = bus.object_server();
+    wait(server.at(
+        "/org/freedesktop/secrets",
+        FakeService {
+            state: state.clone(),
+        },
+    ))
+    .unwrap();
+    wait(server.at(
+        COLLECTION,
+        FakeCollection {
+            state: state.clone(),
+            knobs: knobs.clone(),
+        },
+    ))
+    .unwrap();
+    wait(server.at(
+        PROMPT,
+        FakePrompt {
+            knobs: knobs.clone(),
+        },
+    ))
+    .unwrap();
+    wait(bus.request_name("org.freedesktop.secrets")).unwrap();
 
     assert_eq!(
         pollster::block_on(storage.availability()),

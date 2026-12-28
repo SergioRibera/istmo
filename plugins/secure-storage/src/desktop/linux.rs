@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use zbus::Connection;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use istmo_bus::error_name;
+use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::{Namespace, SecretKey, SecureStorageError, StorageAvailability};
 
@@ -31,15 +31,14 @@ type SecretStruct = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 #[zbus::proxy(
     interface = "org.freedesktop.Secret.Service",
     default_service = "org.freedesktop.secrets",
-    default_path = "/org/freedesktop/secrets",
-    gen_blocking = false
+    default_path = "/org/freedesktop/secrets"
 )]
 trait Service {
     fn open_session(
         &self,
         algorithm: &str,
-        input: &Value<'_>,
-    ) -> zbus::Result<(OwnedValue, OwnedObjectPath)>;
+        input: &Variant<'_>,
+    ) -> zbus::Result<(OwnedVariant, OwnedObjectPath)>;
 
     fn search_items(
         &self,
@@ -51,13 +50,12 @@ trait Service {
 
 #[zbus::proxy(
     interface = "org.freedesktop.Secret.Collection",
-    default_service = "org.freedesktop.secrets",
-    gen_blocking = false
+    default_service = "org.freedesktop.secrets"
 )]
 trait Collection {
     fn create_item(
         &self,
-        properties: HashMap<&str, Value<'_>>,
+        properties: HashMap<&str, Variant<'_>>,
         secret: &(ObjectPath<'_>, Vec<u8>, Vec<u8>, &str),
         replace: bool,
     ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
@@ -68,8 +66,7 @@ trait Collection {
 
 #[zbus::proxy(
     interface = "org.freedesktop.Secret.Item",
-    default_service = "org.freedesktop.secrets",
-    gen_blocking = false
+    default_service = "org.freedesktop.secrets"
 )]
 trait Item {
     fn get_secret(&self, session: &ObjectPath<'_>) -> zbus::Result<SecretStruct>;
@@ -79,8 +76,7 @@ trait Item {
 
 #[zbus::proxy(
     interface = "org.freedesktop.Secret.Prompt",
-    default_service = "org.freedesktop.secrets",
-    gen_blocking = false
+    default_service = "org.freedesktop.secrets"
 )]
 trait Prompt {
     fn dismiss(&self) -> zbus::Result<()>;
@@ -188,7 +184,7 @@ impl Keyring {
             .map_err(|err| SecureStorageError::Unavailable(format!("no session bus: {err}")))?;
         let service = ServiceProxy::new(&connection).await.map_err(unreachable)?;
         let (_, session) = service
-            .open_session("plain", &Value::from(""))
+            .open_session("plain", &Variant::from(""))
             .await
             .map_err(unreachable)?;
         Ok(Self {
@@ -209,7 +205,6 @@ impl Keyring {
         }
         CollectionProxy::builder(&self.connection)
             .path(path)
-            .map_err(backend)?
             .build()
             .await
             .map_err(backend)
@@ -229,11 +224,11 @@ impl Keyring {
         let properties = HashMap::from([
             (
                 "org.freedesktop.Secret.Item.Label",
-                Value::from(label.as_str()),
+                Variant::from(label.as_str()),
             ),
             (
                 "org.freedesktop.Secret.Item.Attributes",
-                Value::from(self.attributes(namespace, Some(key))),
+                Variant::from(self.attributes(namespace, Some(key))),
             ),
         ]);
         let secret = (
@@ -279,7 +274,6 @@ impl Keyring {
     async fn item(&self, path: OwnedObjectPath) -> Result<ItemProxy<'static>, SecureStorageError> {
         ItemProxy::builder(&self.connection)
             .path(path)
-            .map_err(backend)?
             .build()
             .await
             .map_err(backend)
@@ -319,7 +313,6 @@ impl Keyring {
         }
         let proxy = PromptProxy::builder(&self.connection)
             .path(prompt)
-            .map_err(backend)?
             .build()
             .await
             .map_err(backend)?;
@@ -327,14 +320,6 @@ impl Keyring {
             tracing::debug!("dismissing a Secret Service prompt failed: {err}");
         }
         Err(SecureStorageError::Locked)
-    }
-}
-
-fn error_name(err: &zbus::Error) -> Option<String> {
-    match err {
-        zbus::Error::MethodError(name, _, _) => Some(name.as_str().to_owned()),
-        zbus::Error::FDO(fdo) => Some(zbus::DBusError::name(fdo.as_ref()).to_string()),
-        _ => None,
     }
 }
 
@@ -356,7 +341,7 @@ fn unreachable(err: zbus::Error) -> SecureStorageError {
 
 #[allow(clippy::needless_pass_by_value, reason = "used as `map_err(backend)`")]
 fn backend(err: zbus::Error) -> SecureStorageError {
-    if error_name(&err).as_deref() == Some(IS_LOCKED_ERROR) {
+    if error_name(&err).is_some_and(|name| name == IS_LOCKED_ERROR) {
         SecureStorageError::Locked
     } else {
         SecureStorageError::Backend(format!("Secret Service: {err}"))
