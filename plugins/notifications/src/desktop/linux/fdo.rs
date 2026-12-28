@@ -14,11 +14,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
+use istmo_bus::{Bus, wait};
 use istmo_core::sync::lock;
 use zbus::message::Type;
 use zbus::{MatchRule, Variant};
 
-use super::bus::{Bus, wait};
 use super::{Owner, Picked, file_uri, kde_job, pick_image, platform, set_activation_token, spawn};
 use crate::coalesce::Rate;
 use crate::desktop::{Activation, Backend, BackendInfo, BackendSink, ShowMode, Shown};

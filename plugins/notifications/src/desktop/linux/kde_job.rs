@@ -5,10 +5,9 @@
 
 use std::collections::HashMap;
 
+use istmo_bus::{Bus, wait};
 use zbus::message::Flags;
 use zbus::{OwnedObjectPath, Variant};
-
-use super::bus::{Bus, wait};
 
 pub(super) const SERVER: &str = "org.kde.JobViewServer";
 const SERVER_PATH: &str = "/JobViewServer";

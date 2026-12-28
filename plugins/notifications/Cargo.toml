@@ -55,9 +55,8 @@ pollster = { workspace = true }
 # session bus. In the public API (`LinuxOptions::with_connection`), in the
 # major that ashpd and screen-capture bring too.
 zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy", "service"] }
-# `StreamExt::next` for the signal streams (already in the graph through
-# istmo-opener).
-futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+# The thread that keeps zbus running, and calls that block.
+istmo-bus = { workspace = true }
 # Sealed memfds for the portal's v2 `file-descriptor` icons and sounds,
 # without unsafe (already in the graph through istmo-core).
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }

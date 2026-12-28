@@ -27,13 +27,13 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use istmo_bus::{Bus, wait};
 use istmo_core::sync::lock;
 use zbus::message::Type;
 use zbus::wire::StructureBuilder;
 use zbus::{Fd, MatchRule, OwnedVariant, Variant};
 
 use super::app_activation::Application;
-use super::bus::{Bus, wait};
 use super::sealed::SealedCopy;
 use super::{Owner, Picked, pick_image, platform, set_activation_token, spawn};
 use crate::coalesce::Rate;

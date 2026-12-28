@@ -26,7 +26,6 @@
 //! host's sink without holding a backend lock.
 
 mod app_activation;
-mod bus;
 mod fdo;
 mod kde_job;
 mod portal;
@@ -35,10 +34,10 @@ mod sealed;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use istmo_bus::Bus;
 use istmo_core::sync::lock;
 use zbus::Connection;
 
-use self::bus::Bus;
 use super::{Backend, BackendSink, ImageFiles, ImageSlot, StartBackend};
 use crate::{Notification, NotificationError, NotificationImage, PlatformError, Style};
 
@@ -148,7 +147,14 @@ impl LinuxOptions {
             std::env::var("FLATPAK_ID").ok().as_deref(),
             self.app_id.as_deref(),
         );
-        let bus = Bus::open(self.connection.clone())?;
+        let given = self.connection.clone();
+        let bus = Bus::open("istmo-notif-bus", async move {
+            match given {
+                Some(conn) => Ok(conn),
+                None => Connection::session().await,
+            }
+        })
+        .map_err(platform)?;
         let backend = self.route(&bus, &app_id, sink);
         // Also without a backend: the interfaces of the app do not depend
         // on it.
