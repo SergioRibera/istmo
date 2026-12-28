@@ -176,8 +176,16 @@ fn start(
         .name(thread.to_owned())
         .spawn(move || {
             zbus::block_on(async move {
-                let _sent = opened.send(connect.await);
-                let _dropped = stopped.recv_async().await;
+                // A caller that gives up takes a connection that hangs with it.
+                let connected = async { Some(connect.await) };
+                let given_up = async {
+                    let _dropped = stopped.recv_async().await;
+                    None
+                };
+                if let Some(conn) = future::or(connected, given_up).await {
+                    let _sent = opened.send(conn);
+                    let _dropped = stopped.recv_async().await;
+                }
                 // One more turn of the runtime, for it to drop the tasks of
                 // the closed connection: they hold its socket.
                 future::yield_now().await;
@@ -260,6 +268,18 @@ mod tests {
             .unwrap();
         let mut rest = Vec::new();
         watched.read_to_end(&mut rest).unwrap();
+    }
+
+    #[test]
+    fn giving_up_ends_a_connection_that_hangs() {
+        let (alive, ended) = flume::bounded::<()>(0);
+        let opening = Bus::open_async("test-hangs", async move {
+            let _alive = alive;
+            std::future::pending().await
+        });
+        assert!(wait(future::poll_once(opening)).is_none());
+        let end = ended.recv_timeout(Duration::from_secs(10));
+        assert_eq!(end, Err(flume::RecvTimeoutError::Disconnected));
     }
 
     #[test]
