@@ -518,6 +518,9 @@ pub fn mobile_app(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// asked before it runs. A method takes at most one struct with its
 /// arguments, a `#[derive(ActionValue)]`, and an `ActionContext`.
 ///
+/// `files` marks an action whose result is its files, and `opens_app` one
+/// that shows something in the app. Phones need to know both beforehand.
+///
 /// Emits `<Trait>Set<T>`, which runs the actions of an implementation.
 #[proc_macro_attribute]
 pub fn app_actions(attr: TokenStream, item: TokenStream) -> TokenStream {

@@ -181,9 +181,16 @@ pub(crate) fn emit_app_from(opts: &AppOpts, root: &Path, toml: &IstmoToml) {
         &pass.root,
     );
     if let Some(actions) = &pass.config.actions {
+        let ios_plugins = pass
+            .active_ios_app_dir()
+            .map(|dir| pass.ios_root.join(dir).join(&pass.ios_plugins_subdir));
         actions.emit(
             &pass.root,
             pass.app.id.as_ref().map(crate::app_config::AppId::as_str),
+            crate::app_actions::NativeProjects {
+                android_root: pass.android_active.then_some(pass.android_root.as_path()),
+                ios_plugins: ios_plugins.as_deref(),
+            },
         );
     }
     emit_site_association(&pass.associated_domains, &pass.app, &pass.root);

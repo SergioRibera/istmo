@@ -83,7 +83,7 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
     # be split over `<Framework>Stub.swift` and `<Framework>Stub+<part>.swift`.
     for framework in CoreGraphics IOSurface CoreVideo CoreMedia QuartzCore AVFoundation \
         ReplayKit ScreenCaptureKit UIKit UserNotifications Intents Security Network NetworkExtension \
-        CoreHaptics HealthKit AuthenticationServices; do
+        CoreHaptics HealthKit AuthenticationServices AppIntents; do
         module "$framework" "$ci/${framework}Stub.swift" $(find "$ci" -name "${framework}Stub+*.swift" | sort)
     done
     # With CoreVideo, IOSurface and CoreMedia present, the runtime's Apple
@@ -104,6 +104,7 @@ if [ -z "${SKIP_SWIFT:-}" ]; then
     cp "$shared/istmo_media_types.swift.expected" "$work/swift/istmo_media_types.swift"
     echo "type-checking $plugin_name native/ios against the generated Swift of every plugin"
     "$swiftc" -typecheck -warnings-as-errors -I "$work" -I "$ffi" -module-name App \
-        "$work/swift"/*.swift $(find "$plugin/native" -path "*ios/*.swift" | sort)
+        "$work/swift"/*.swift $(find "$golden" -name "AppActionIntents.swift" 2>/dev/null) \
+        $(find "$plugin/native" -path "*ios/*.swift" | sort)
 fi
 echo "$plugin_name native backends compile against the generated code"

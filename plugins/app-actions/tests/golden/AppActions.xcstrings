@@ -1,0 +1,31 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "Add photos": {
+      "localizations": {
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agregar fotos"
+          }
+        }
+      }
+    },
+    "Bring": {
+      "localizations": {}
+    },
+    "Export": {
+      "localizations": {}
+    },
+    "List the actions of plugins": {
+      "localizations": {}
+    },
+    "Open": {
+      "localizations": {}
+    },
+    "Run an action of a plugin": {
+      "localizations": {}
+    }
+  },
+  "version": "1.0"
+}

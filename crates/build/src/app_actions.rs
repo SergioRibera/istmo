@@ -13,6 +13,13 @@
 //! the App Actions specification, and hands its path to the crate as
 //! `ISTMO_APP_ACTIONS_MANIFEST`. The file belongs in the repository of the
 //! app: packagers install it, and a Nix flake sees only tracked files.
+//!
+//! An app with an `android/` project also gets the metadata of its
+//! `AppFunctions` among the assets, and one with an `ios/` project its App
+//! Intents in Swift.
+
+mod android;
+mod apple;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,6 +40,42 @@ const KNOWN_KEYS: &[&str] = &["trait", "source", "dynamic"];
 
 /// Of the specification.
 const LONGEST_ID: usize = 40;
+
+/// The two actions through which the system reaches those that are known only
+/// while the app runs, with what they do. The plugin has the same names.
+const LIST_MORE: (&str, &str) = (
+    "list-more-actions",
+    "Lists the actions that the plugins of the app add, with the JSON Schema of their arguments.",
+);
+const RUN_MORE: (&str, &str) = (
+    "run-more-action",
+    "Runs one of the actions that list-more-actions gives.",
+);
+
+fn run_more_fields() -> Vec<Field> {
+    let field = |name: &str, description: &str, optional| Field {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        shape: Shape::Text,
+        optional,
+    };
+    vec![
+        field("action", "The id that list-more-actions gives.", false),
+        field(
+            "arguments",
+            "Its arguments, as the text of a JSON object.",
+            true,
+        ),
+    ]
+}
+
+/// The native projects of the app, for the ones it has.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeProjects<'a> {
+    pub(crate) android_root: Option<&'a Path>,
+    /// The folder of the generated Swift.
+    pub(crate) ios_plugins: Option<&'a Path>,
+}
 
 /// Parsed `[app.actions]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,8 +121,9 @@ impl AppActionsConfig {
         })
     }
 
-    /// Writes the manifest and tells the crate where it is.
-    pub(crate) fn emit(&self, root: &Path, app_id: Option<&str>) {
+    /// Writes the manifest, tells the crate where it is, and declares the
+    /// actions to the systems of `projects`.
+    pub(crate) fn emit(&self, root: &Path, app_id: Option<&str>, projects: NativeProjects<'_>) {
         let app_id = app_id.unwrap_or_else(|| {
             panic!("istmo-build: [app.actions] needs [app] id, the name of the app on the bus")
         });
@@ -100,6 +144,12 @@ impl AppActionsConfig {
             "cargo::rustc-env=ISTMO_APP_ACTIONS_MANIFEST={}",
             dest.display()
         );
+        if let Some(android_root) = projects.android_root {
+            android::emit(&actions, self.dynamic, android_root);
+        }
+        if let Some(plugins) = projects.ios_plugins {
+            apple::emit(&actions, self.dynamic, plugins);
+        }
     }
 }
 
@@ -168,6 +218,10 @@ struct ActionDef {
     effect: &'static str,
     input: Vec<Field>,
     output: Option<Vec<Field>>,
+    /// Whether what it is for is the files it gives back.
+    files: bool,
+    /// Whether it brings the app to the front.
+    opens_app: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +330,8 @@ impl ActionDef {
             effect: "destroy",
             input: Vec::new(),
             output: None,
+            files: false,
+            opens_app: false,
             id,
         };
         for attr in &method.attrs {
@@ -344,7 +400,15 @@ impl ActionDef {
                 };
                 return Ok(());
             }
-            Err(meta.error("expected `title` or `effect`"))
+            if meta.path.is_ident("files") {
+                self.files = true;
+                return Ok(());
+            }
+            if meta.path.is_ident("opens_app") {
+                self.opens_app = true;
+                return Ok(());
+            }
+            Err(meta.error("expected `title`, `effect`, `files` or `opens_app`"))
         })
     }
 
@@ -407,6 +471,22 @@ fn object(fields: &[Field]) -> Map<String, Value> {
 }
 
 impl Shape {
+    fn has_file(&self) -> bool {
+        match self {
+            Self::File => true,
+            Self::List(item) => item.has_file(),
+            _ => false,
+        }
+    }
+
+    fn choices(&self) -> Option<&[String]> {
+        match self {
+            Self::Choice(names) => Some(names),
+            Self::List(item) => item.choices(),
+            _ => None,
+        }
+    }
+
     fn schema(&self) -> Map<String, Value> {
         let schema = match self {
             Self::Text => json!({"type": "string"}),
@@ -692,6 +772,72 @@ mod tests {
                 {"id": "erase", "title": "Erase", "description": "Erases all.", "effect": "destroy"},
             ]})
         );
+    }
+
+    /// The files are in `plugins/app-actions/tests/golden`, where the native
+    /// code of the plugin is checked against them.
+    #[test]
+    fn each_system_gets_what_it_can_pass() {
+        let actions = extract(
+            r#"
+            struct Add {
+                /// The id of the note.
+                note: String,
+                photos: Option<Vec<ActionFile>>,
+                size: Option<Size>,
+                sizes: Vec<Size>,
+                page_count: Option<u8>,
+                ratio: f64,
+                on: bool,
+                title: Option<Vec<String>>,
+            }
+            enum Size { Small, VeryLarge }
+            struct Bring { file: ActionFile }
+            #[app_actions]
+            trait Notes {
+                /// Adds "photos" & more to a note.
+                #[action(title = "Add photos", title(es = "Agregar fotos"), effect = "change")]
+                async fn add_photos(&self, input: Add) -> Result<String, ActionError>;
+                /// Needs a file.
+                #[action(title = "Bring", effect = "change")]
+                async fn bring(&self, input: Bring) -> Result<(), ActionError>;
+                /// Gives files.
+                #[action(title = "Export", effect = "read", files)]
+                async fn export(&self) -> Result<Outcome, ActionError>;
+                /// Opens.
+                #[action(title = "Open", effect = "read", opens_app)]
+                async fn open(&self) -> Result<(), ActionError>;
+            }"#,
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("istmo-app-intents-{}", std::process::id()));
+        android::emit(&actions, true, &root);
+        apple::emit(&actions, true, &root);
+        let golden =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/app-actions/tests/golden");
+        for (file, name) in [
+            (
+                "app/src/main/assets/istmo_app_functions.xml",
+                "istmo_app_functions.xml",
+            ),
+            (
+                "AppActions/Generated/AppActionIntents.swift",
+                "AppActionIntents.swift",
+            ),
+            (
+                "AppActions/Generated/AppActions.xcstrings",
+                "AppActions.xcstrings",
+            ),
+        ] {
+            let made = std::fs::read_to_string(root.join(file)).unwrap();
+            let golden = golden.join(name);
+            if std::env::var_os("ISTMO_BUILD_UPDATE_GOLDEN").is_some() {
+                std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
+                std::fs::write(&golden, &made).unwrap();
+            }
+            assert_eq!(made, std::fs::read_to_string(&golden).unwrap(), "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

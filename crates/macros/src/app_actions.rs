@@ -180,7 +180,10 @@ fn check_action_attr(method: &TraitItemFn) -> syn::Result<()> {
                 )),
             };
         }
-        Err(meta.error("expected `title` or `effect`"))
+        if meta.path.is_ident("files") || meta.path.is_ident("opens_app") {
+            return Ok(());
+        }
+        Err(meta.error("expected `title`, `effect`, `files` or `opens_app`"))
     })?;
     if has_title {
         Ok(())
