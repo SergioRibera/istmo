@@ -87,7 +87,8 @@ fn enrich(mut base: DeviceInfo) -> DeviceInfo {
 mod linux {
     use std::fs;
 
-    use zbus::blocking::Connection;
+    use istmo_bus::{Bus, wait};
+    use zbus::OwnedVariant;
 
     use super::machine_info_pretty_hostname;
 
@@ -120,18 +121,17 @@ mod linux {
     /// `PrettyHostname`, else `Hostname` (the transient one, which
     /// hostnamed resolves to the static name when one is set).
     fn hostnamed() -> zbus::Result<Option<String>> {
-        let bus = Connection::system()?;
+        let bus = Bus::system("istmo-hostnamed-bus")?;
         for property in ["PrettyHostname", "Hostname"] {
-            let value: zbus::zvariant::OwnedValue = bus
-                .call_method(
-                    Some(HOSTNAMED),
-                    HOSTNAMED_PATH,
-                    Some(PROPERTIES),
-                    "Get",
-                    &(HOSTNAMED, property),
-                )?
-                .body()
-                .deserialize()?;
+            let value: OwnedVariant = wait(bus.call_method(
+                Some(HOSTNAMED),
+                HOSTNAMED_PATH,
+                Some(PROPERTIES),
+                "Get",
+                &(HOSTNAMED, property),
+            ))?
+            .body()
+            .deserialize()?;
             if let Ok(name) = value.downcast_ref::<&str>()
                 && !name.trim().is_empty()
             {

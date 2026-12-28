@@ -137,10 +137,10 @@ mod linux {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use istmo_bus::{Bus, error_name, wait};
     use istmo_core::sync::lock;
-    use zbus::blocking::Connection;
-    use zbus::blocking::connection::Builder;
-    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::connection::Builder;
+    use zbus::{OwnedVariant, Variant};
 
     use super::ColorScheme;
 
@@ -158,7 +158,7 @@ mod linux {
 
     /// The session bus, opened on the first sample and kept: connecting
     /// is the expensive part of a sample.
-    static BUS: Mutex<Option<Connection>> = Mutex::new(None);
+    static BUS: Mutex<Option<Bus>> = Mutex::new(None);
 
     pub(super) fn color_scheme() -> ColorScheme {
         // The portal answers on any desktop running xdg-desktop-portal
@@ -196,10 +196,10 @@ mod linux {
 
     /// `text-scaling-factor` as the portal returns it, through any number
     /// of variant wrappers.
-    pub(super) fn scale_from_portal_value(value: &Value<'_>) -> Option<f64> {
+    pub(super) fn scale_from_portal_value(value: &Variant<'_>) -> Option<f64> {
         match value {
-            Value::F64(scale) => Some(*scale),
-            Value::Value(inner) => scale_from_portal_value(inner),
+            Variant::F64(scale) => Some(*scale),
+            Variant::Variant(inner) => scale_from_portal_value(inner),
             _ => None,
         }
     }
@@ -214,25 +214,28 @@ mod linux {
         Ok(scheme_from_portal_value(&value))
     }
 
-    fn portal_read(namespace: &str, key: &str) -> zbus::Result<OwnedValue> {
+    fn portal_read(namespace: &str, key: &str) -> zbus::Result<OwnedVariant> {
         let bus = {
             let mut bus = lock(&BUS);
             if let Some(bus) = bus.as_ref() {
                 bus.clone()
             } else {
-                let opened = Builder::session()?.method_timeout(PORTAL_TIMEOUT).build()?;
+                let opened = Bus::open(
+                    "istmo-theme-bus",
+                    Builder::session().method_timeout(PORTAL_TIMEOUT).build(),
+                )?;
                 *bus = Some(opened.clone());
                 opened
             }
         };
-        let read = |method: &str| -> zbus::Result<OwnedValue> {
-            bus.call_method(
+        let read = |method: &str| -> zbus::Result<OwnedVariant> {
+            wait(bus.call_method(
                 Some(PORTAL),
                 PORTAL_PATH,
                 Some(SETTINGS),
                 method,
                 &(namespace, key),
-            )?
+            ))?
             .body()
             .deserialize()
         };
@@ -240,7 +243,7 @@ mod linux {
         // portals only have the deprecated `Read`, which wraps the value
         // in one more variant.
         let value = match read("ReadOne") {
-            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == UNKNOWN_METHOD => {
+            Err(err) if error_name(&err).is_some_and(|name| name == UNKNOWN_METHOD) => {
                 read("Read")?
             }
             other => other?,
@@ -250,10 +253,10 @@ mod linux {
 
     /// `color-scheme` as the portal returns it, through any number of
     /// variant wrappers.
-    pub(super) fn scheme_from_portal_value(value: &Value<'_>) -> Option<ColorScheme> {
+    pub(super) fn scheme_from_portal_value(value: &Variant<'_>) -> Option<ColorScheme> {
         match value {
-            Value::U32(code) => scheme_from_portal_code(*code),
-            Value::Value(inner) => scheme_from_portal_value(inner),
+            Variant::U32(code) => scheme_from_portal_code(*code),
+            Variant::Variant(inner) => scheme_from_portal_value(inner),
             _ => None,
         }
     }
@@ -411,7 +414,7 @@ mod windows {
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     use super::ColorScheme;
     use super::linux::{
@@ -421,10 +424,10 @@ mod linux_tests {
 
     #[test]
     fn text_scale_from_portal_and_gsettings() {
-        assert_eq!(scale_from_portal_value(&Value::F64(1.25)), Some(1.25));
-        let read = Value::Value(Box::new(Value::F64(2.0)));
+        assert_eq!(scale_from_portal_value(&Variant::F64(1.25)), Some(1.25));
+        let read = Variant::Variant(Box::new(Variant::F64(2.0)));
         assert_eq!(scale_from_portal_value(&read), Some(2.0));
-        assert_eq!(scale_from_portal_value(&Value::U32(1)), None);
+        assert_eq!(scale_from_portal_value(&Variant::U32(1)), None);
         assert_eq!(scale_from_gsettings("1.5\n"), Some(1.5));
         assert_eq!(scale_from_gsettings("'x'"), None);
     }
@@ -448,18 +451,18 @@ mod linux_tests {
     #[test]
     fn portal_value_from_read_one_and_read() {
         assert_eq!(
-            scheme_from_portal_value(&Value::U32(1)),
+            scheme_from_portal_value(&Variant::U32(1)),
             Some(ColorScheme::Dark)
         );
-        let read = Value::Value(Box::new(Value::U32(2)));
+        let read = Variant::Variant(Box::new(Variant::U32(2)));
         assert_eq!(scheme_from_portal_value(&read), Some(ColorScheme::Light));
     }
 
     #[test]
     fn portal_value_of_no_preference_or_wrong_type_falls_through() {
-        assert_eq!(scheme_from_portal_value(&Value::U32(0)), None);
-        assert_eq!(scheme_from_portal_value(&Value::I32(1)), None);
-        assert_eq!(scheme_from_portal_value(&Value::from("1")), None);
+        assert_eq!(scheme_from_portal_value(&Variant::U32(0)), None);
+        assert_eq!(scheme_from_portal_value(&Variant::I32(1)), None);
+        assert_eq!(scheme_from_portal_value(&Variant::from("1")), None);
     }
 
     #[test]

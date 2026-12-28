@@ -33,7 +33,9 @@ block2 = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 # UPower (every battery it tracks, Bluetooth audio included) for the
 # power devices sampler.
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
+# The thread that keeps zbus running, and calls that block.
+istmo-bus = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # `Date.now()`: `SystemTime` panics in the browser.

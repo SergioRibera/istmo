@@ -579,9 +579,9 @@ mod linux {
     use std::path::Path;
     use std::sync::Mutex;
 
+    use istmo_bus::{Bus, wait};
     use istmo_core::sync::lock;
-    use zbus::blocking::Connection;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+    use zbus::{OwnedObjectPath, OwnedVariant};
 
     use super::{PowerDevice, UpowerDevice, sysfs_charging, sysfs_kind, sysfs_level};
 
@@ -593,7 +593,7 @@ mod linux {
 
     /// The system bus, opened on the first tick and kept: connecting is
     /// the expensive part of a sample.
-    static BUS: Mutex<Option<Connection>> = Mutex::new(None);
+    static BUS: Mutex<Option<Bus>> = Mutex::new(None);
 
     #[expect(
         clippy::unnecessary_wraps,
@@ -617,33 +617,31 @@ mod linux {
             if let Some(bus) = bus.as_ref() {
                 bus.clone()
             } else {
-                let opened = Connection::system()?;
+                let opened = Bus::system("istmo-upower-bus")?;
                 *bus = Some(opened.clone());
                 opened
             }
         };
-        let paths: Vec<OwnedObjectPath> = bus
-            .call_method(
-                Some(UPOWER),
-                UPOWER_PATH,
-                Some(UPOWER),
-                "EnumerateDevices",
-                &(),
-            )?
-            .body()
-            .deserialize()?;
+        let paths: Vec<OwnedObjectPath> = wait(bus.call_method(
+            Some(UPOWER),
+            UPOWER_PATH,
+            Some(UPOWER),
+            "EnumerateDevices",
+            &(),
+        ))?
+        .body()
+        .deserialize()?;
         let mut devices = Vec::new();
         for path in paths {
-            let properties: HashMap<String, OwnedValue> = bus
-                .call_method(
-                    Some(UPOWER),
-                    path.as_str(),
-                    Some(PROPERTIES),
-                    "GetAll",
-                    &(DEVICE_INTERFACE,),
-                )?
-                .body()
-                .deserialize()?;
+            let properties: HashMap<String, OwnedVariant> = wait(bus.call_method(
+                Some(UPOWER),
+                path.as_str(),
+                Some(PROPERTIES),
+                "GetAll",
+                &(DEVICE_INTERFACE,),
+            ))?
+            .body()
+            .deserialize()?;
             let read = |key: &str| properties.get(key);
             let string = |key: &str| {
                 read(key)
