@@ -26,7 +26,9 @@ istmo-window = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
+# The thread that keeps zbus running, and calls that block.
+istmo-bus = { workspace = true }
 # XDND drags out of X11 windows, on a connection of their own.
 x11rb = "0.13"
 
