@@ -55,6 +55,14 @@ macro_rules! id_impls {
             }
         }
 
+        impl std::str::FromStr for $ty {
+            type Err = InvalidField;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::try_from(value)
+            }
+        }
+
         impl TryFrom<String> for $ty {
             type Error = InvalidField;
 
@@ -161,6 +169,14 @@ impl TryFrom<&str> for ActionId {
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::try_from(value.to_owned())
+    }
+}
+
+impl std::str::FromStr for ActionId {
+    type Err = InvalidField;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 

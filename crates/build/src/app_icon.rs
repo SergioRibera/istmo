@@ -15,6 +15,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::OnceLock;
 
 use image::codecs::ico::{IcoEncoder, IcoFrame};
@@ -423,7 +424,7 @@ impl AdaptiveIconConfig {
                 "app.icon.android.foreground",
             )?,
             background: if background.starts_with('#') {
-                IconBackground::Color(IconColor::try_from(background)?)
+                IconBackground::Color(background.parse()?)
             } else {
                 IconBackground::Layer(IconLayer::parse(background, "app.icon.android.background")?)
             },
@@ -553,10 +554,10 @@ impl IconLayer {
     }
 }
 
-impl TryFrom<&str> for IconColor {
-    type Error = ManifestError;
+impl FromStr for IconColor {
+    type Err = ManifestError;
 
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let digits = raw.strip_prefix('#').unwrap_or_default();
         if matches!(digits.len(), 6 | 8) && digits.chars().all(|c| c.is_ascii_hexdigit()) {
             Ok(Self(raw.to_owned()))

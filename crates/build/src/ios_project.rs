@@ -701,13 +701,13 @@ fn native_group_name(name: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_config::{AppId, AppIdentity, CrateInfo};
+    use crate::app_config::{AppIdentity, CrateInfo};
     use crate::min_versions::MinVersions;
 
     fn app(icon: bool) -> AppMetadata {
         AppMetadata::resolve(
             &AppIdentity {
-                id: Some(AppId::try_from("dev.istmo.demo").unwrap()),
+                id: Some("dev.istmo.demo".parse().unwrap()),
                 name: Some("Demo \"App\"".into()),
                 build: Some(12),
                 icon: crate::app_icon::IconConfig {

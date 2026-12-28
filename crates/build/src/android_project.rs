@@ -221,13 +221,13 @@ impl AndroidProject {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app_config::{AppId, AppIdentity, CrateInfo};
+    use crate::app_config::{AppIdentity, CrateInfo};
     use crate::min_versions::MinVersions;
     use crate::native_deps::{GradleCoord, GradleDep, GradleScope};
 
     fn app(icon: bool) -> AppMetadata {
         let identity = AppIdentity {
-            id: Some(AppId::try_from("dev.istmo.demo").unwrap()),
+            id: Some("dev.istmo.demo".parse().unwrap()),
             icon: IconConfig {
                 image: icon.then(|| PathBuf::from("icon.png")),
                 desktop: None,

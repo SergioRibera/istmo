@@ -156,6 +156,14 @@ impl TryFrom<&str> for EndpointName {
     }
 }
 
+impl std::str::FromStr for EndpointName {
+    type Err = EndpointError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl fmt::Display for EndpointName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

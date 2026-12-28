@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
@@ -124,13 +125,13 @@ impl AppId {
     }
 }
 
-impl TryFrom<&str> for AppId {
-    type Error = ManifestError;
+impl FromStr for AppId {
+    type Err = ManifestError;
 
     /// Accepts at least two dot-separated segments, each starting with
     /// an ASCII letter and made of ASCII letters, digits and `_` — the
     /// intersection of what Android and Apple accept.
-    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let valid_segment = |segment: &str| {
             let mut chars = segment.chars();
             chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -301,7 +302,7 @@ impl AppConfig {
             android_permissions,
             identity: AppIdentity {
                 id: string("id", "app.id")?
-                    .map(|id| AppId::try_from(id.as_str()))
+                    .map(|id| id.parse::<AppId>())
                     .transpose()?,
                 name: string("name", "app.name")?,
                 version: string("version", "app.version")?,
@@ -774,7 +775,7 @@ image = "assets/icon.png"
     #[test]
     fn metadata_prefers_app_section() {
         let identity = AppIdentity {
-            id: Some(AppId::try_from("com.example.app").unwrap()),
+            id: Some("com.example.app".parse().unwrap()),
             name: Some("Example".to_owned()),
             version: Some("2.0.0".to_owned()),
             build: Some(7),

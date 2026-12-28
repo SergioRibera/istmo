@@ -298,6 +298,14 @@ impl TryFrom<&str> for SecretAlias {
     }
 }
 
+impl std::str::FromStr for SecretAlias {
+    type Err = BiometricError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<String> for SecretAlias {
     type Error = BiometricError;
 
