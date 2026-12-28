@@ -45,6 +45,7 @@
 
 use proc_macro::TokenStream;
 
+mod app_actions;
 mod common;
 mod message;
 mod mobile_app;
@@ -502,6 +503,35 @@ pub fn worker(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn mobile_app(attr: TokenStream, item: TokenStream) -> TokenStream {
     match mobile_app::expand(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.into_compile_error().into(),
+    }
+}
+
+/// Declares the actions an app offers to other programs. See the crate
+/// `istmo-app-actions`, which re-exports it.
+///
+/// Every method is one action: its name in `kebab-case` is the id, its doc
+/// comment the description, and
+/// `#[action(title = "…", title(es = "…"), effect = "read")]` the rest. An
+/// action without `effect` counts as one that destroys, so the person is
+/// asked before it runs. A method takes at most one struct with its
+/// arguments, a `#[derive(ActionValue)]`, and an `ActionContext`.
+///
+/// Emits `<Trait>Set<T>`, which runs the actions of an implementation.
+#[proc_macro_attribute]
+pub fn app_actions(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match app_actions::expand(&attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.into_compile_error().into(),
+    }
+}
+
+/// A struct or an enum without data that an action takes or returns. See
+/// `istmo-app-actions`.
+#[proc_macro_derive(ActionValue)]
+pub fn derive_action_value(item: TokenStream) -> TokenStream {
+    match app_actions::derive_value(item.into()) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.into_compile_error().into(),
     }

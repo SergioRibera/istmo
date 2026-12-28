@@ -13,6 +13,7 @@ pub(crate) enum TraitKind {
     Plugin,
     Service,
     Worker,
+    AppActions,
 }
 
 impl TraitKind {
@@ -21,6 +22,7 @@ impl TraitKind {
             Self::Plugin => "plugin",
             Self::Service => "service",
             Self::Worker => "worker",
+            Self::AppActions => "app actions",
         }
     }
 }
