@@ -2,9 +2,9 @@
 //! the system D-Bus.
 
 use futures_lite::StreamExt;
+use istmo_bus::error_name;
 use istmo_core::CancelToken;
-use zbus::Connection;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::{Connection, DBusError, OwnedObjectPath};
 
 use super::super::until_cancelled;
 use crate::{AuthMethod, BiometricError, BiometricStatus};
@@ -17,8 +17,7 @@ const ANY_FINGER: &str = "any";
 #[zbus::proxy(
     interface = "net.reactivated.Fprint.Manager",
     default_service = "net.reactivated.Fprint",
-    default_path = "/net/reactivated/Fprint/Manager",
-    gen_blocking = false
+    default_path = "/net/reactivated/Fprint/Manager"
 )]
 trait Manager {
     fn get_default_device(&self) -> zbus::Result<OwnedObjectPath>;
@@ -26,8 +25,7 @@ trait Manager {
 
 #[zbus::proxy(
     interface = "net.reactivated.Fprint.Device",
-    default_service = "net.reactivated.Fprint",
-    gen_blocking = false
+    default_service = "net.reactivated.Fprint"
 )]
 trait Device {
     fn list_enrolled_fingers(&self, username: &str) -> zbus::Result<Vec<String>>;
@@ -58,13 +56,19 @@ pub(super) enum FprintFailure {
 
 impl From<zbus::Error> for FprintFailure {
     fn from(err: zbus::Error) -> Self {
-        let zbus::Error::MethodError(name, description, _) = &err else {
+        let Some(name) = error_name(&err) else {
             return match err {
-                zbus::Error::InputOutput(_) | zbus::Error::Address(_) => Self::ServiceMissing,
+                zbus::Error::InputOutput(_)
+                | zbus::Error::Connection(..)
+                | zbus::Error::Address(_) => Self::ServiceMissing,
                 other => Self::Other(other.to_string()),
             };
         };
-        let detail = description.clone().unwrap_or_else(|| name.to_string());
+        let description = match &err {
+            zbus::Error::FDO(err) => err.description(),
+            err => err.description(),
+        };
+        let detail = description.map_or_else(|| name.to_string(), str::to_owned);
         match name.as_str() {
             "org.freedesktop.DBus.Error.ServiceUnknown"
             | "org.freedesktop.DBus.Error.NameHasNoOwner"
@@ -116,10 +120,7 @@ impl Reader {
         let connection = Connection::system().await?;
         let manager = ManagerProxy::new(&connection).await?;
         let path = manager.get_default_device().await?;
-        let device = DeviceProxy::builder(&connection)
-            .path(path)?
-            .build()
-            .await?;
+        let device = DeviceProxy::builder(&connection).path(path).build().await?;
         Ok(Self {
             device,
             user: user.unwrap_or(CURRENT_USER).to_owned(),
@@ -245,6 +246,33 @@ mod tests {
             Some(Err(BiometricError::NotAvailable(
                 BiometricStatus::HardwareUnavailable
             )))
+        );
+    }
+
+    #[test]
+    fn a_bus_without_fprintd_is_a_missing_service() {
+        for err in [
+            zbus::fdo::Error::ServiceUnknown("not activatable".to_owned()),
+            zbus::fdo::Error::NameHasNoOwner("nobody".to_owned()),
+            zbus::fdo::Error::SpawnServiceNotFound("no file".to_owned()),
+        ] {
+            let failure = FprintFailure::from(zbus::Error::from(err));
+            assert!(
+                matches!(failure, FprintFailure::ServiceMissing),
+                "{failure:?}"
+            );
+        }
+        let nowhere = zbus::connection::Builder::address("unix:path=/nonexistent/istmo-bus");
+        let failure = FprintFailure::from(pollster::block_on(nowhere.build()).unwrap_err());
+        assert!(
+            matches!(failure, FprintFailure::ServiceMissing),
+            "{failure:?}"
+        );
+        let refused = zbus::fdo::Error::AccessDenied("policy".to_owned());
+        let failure = FprintFailure::from(zbus::Error::from(refused));
+        assert!(
+            matches!(&failure, FprintFailure::Other(why) if why == "policy"),
+            "{failure:?}"
         );
     }
 

@@ -17,7 +17,7 @@ use istmo_biometric::{
 };
 use istmo_core::Runtime;
 use zbus::object_server::{ObjectServer, SignalEmitter};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const DEVICE_PATH: &str = "/net/reactivated/Fprint/Device/0";
 
@@ -121,9 +121,9 @@ struct FakeSecretService {
 // zbus dispatches D-Bus methods on `&self` and hands arguments by value.
 #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
 impl FakeSecretService {
-    fn open_session(&self, algorithm: &str, input: Value<'_>) -> (OwnedValue, OwnedObjectPath) {
-        assert_eq!((algorithm, input), ("plain", Value::from("")));
-        (OwnedValue::from(0u8), path(SESSION_PATH))
+    fn open_session(&self, algorithm: &str, input: Variant<'_>) -> (OwnedVariant, OwnedObjectPath) {
+        assert_eq!((algorithm, input), ("plain", Variant::from("")));
+        (OwnedVariant::from(0u8), path(SESSION_PATH))
     }
 
     fn search_items(
@@ -156,7 +156,7 @@ struct FakeCollection {
 impl FakeCollection {
     async fn create_item(
         &self,
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
         secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
         replace: bool,
         #[zbus(object_server)] server: &ObjectServer,
@@ -226,37 +226,37 @@ fn serve_fakes(
     log: &Arc<Mutex<Log>>,
 ) -> (zbus::Connection, zbus::Connection) {
     let fprintd = pollster::block_on(async {
-        zbus::connection::Builder::address(address)?
-            .name("net.reactivated.Fprint")?
-            .serve_at("/net/reactivated/Fprint/Manager", FakeManager)?
+        zbus::connection::Builder::address(address)
+            .name("net.reactivated.Fprint")
+            .serve_at("/net/reactivated/Fprint/Manager", FakeManager)
             .serve_at(
                 DEVICE_PATH,
                 FakeDevice {
                     scenario: Arc::clone(scenario),
                     log: Arc::clone(log),
                 },
-            )?
+            )
             .build()
             .await
     })
     .expect("serve fake fprintd");
     let store = Store::default();
     let secrets = pollster::block_on(async {
-        zbus::connection::Builder::address(address)?
-            .name("org.freedesktop.secrets")?
+        zbus::connection::Builder::address(address)
+            .name("org.freedesktop.secrets")
             .serve_at(
                 "/org/freedesktop/secrets",
                 FakeSecretService {
                     store: Arc::clone(&store),
                 },
-            )?
+            )
             .serve_at(
                 "/org/freedesktop/secrets/aliases/default",
                 FakeCollection {
                     store: Arc::clone(&store),
                     next: Mutex::new(0),
                 },
-            )?
+            )
             .build()
             .await
     })
