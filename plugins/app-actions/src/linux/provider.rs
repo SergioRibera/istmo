@@ -149,15 +149,18 @@ impl Actions {
         };
         let name =
             wire::entry(&mut options, "client-name").unwrap_or_else(|| "A program".to_owned());
+        // A broker older than the ids of clients gives none.
+        let id: Option<String> = wire::entry(&mut options, "client-id");
+        // The command line has ids of its own: see `run_here`.
+        let key = id.as_ref().map(|id| format!("broker:{id}"));
         let client = Client {
-            // A broker older than the ids of clients gives none.
-            id: wire::entry(&mut options, "client-id").unwrap_or_else(|| name.clone()),
+            id: id.unwrap_or_else(|| format!("unverified:{name}")),
             name,
         };
         let access = BrokerAccess {
             connection: connection.clone(),
             invocation: invocation.to_owned(),
-            own: self.shared.own_access(&client),
+            own: self.shared.own_access(key, &client),
         };
         let (reporter, steps) = flume::unbounded::<(f64, String)>();
         let report: Reporter = Arc::new(move |fraction, message: &str| {

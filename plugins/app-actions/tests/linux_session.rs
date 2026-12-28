@@ -110,7 +110,11 @@ impl NoteActions for Notes {
         context
             .grant_created("copy".to_owned(), Access::Change)
             .await?;
-        assert!(context.grants().await?.allow("copy", Access::Read));
+        // Nothing is kept for a client that may be any program.
+        assert_eq!(
+            context.grants().await?.allow("copy", Access::Read),
+            !context.client().id.starts_with("unverified:")
+        );
         Ok(Text {
             text: resource,
             client: context.client().id.clone(),
@@ -509,12 +513,15 @@ fn an_older_broker_leaves_the_question_to_the_app() {
             .unwrap();
         bus.request_name(BROKER).await.unwrap();
         let app = Provider1Proxy::new(&bus).await.unwrap();
-        let read = async || {
-            let options = HashMap::from([("client-name", Variant::from("Agent"))]);
+        let read = async |id: Option<&str>| {
+            let mut options = HashMap::from([("client-name", Variant::from("Agent"))]);
+            if let Some(id) = id {
+                options.insert("client-id", Variant::from(id));
+            }
             app.invoke("7", "read-note", r#"{"note": "a"}"#, options)
                 .await
         };
-        let refused = read().await.unwrap_err().to_string();
+        let refused = read(None).await.unwrap_err().to_string();
         assert!(refused.contains("Error.Denied"), "{refused}");
         let asked = person.was_asked();
         assert!(
@@ -522,11 +529,18 @@ fn an_older_broker_leaves_the_question_to_the_app() {
                 if client == "Agent" && offers.len() == 2),
             "{asked:?}"
         );
+        // Any program can have that name, so nothing is remembered for it.
+        for _ in 0..2 {
+            person.will_say(Answer::Always(vec![0]));
+            read(None).await.unwrap();
+            assert_ne!(person.was_asked().len(), 0);
+        }
         person.will_say(Answer::Always(vec![0]));
-        read().await.unwrap();
+        read(Some("agent-id")).await.unwrap();
         person.was_asked();
-        read().await.unwrap();
+        read(Some("agent-id")).await.unwrap();
         assert_eq!(person.was_asked().len(), 0);
+        read(Some("other-id")).await.unwrap_err();
     });
 }
 

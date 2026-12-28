@@ -244,11 +244,17 @@ impl Shared {
         self.manifest.with(more.unwrap_or_default())
     }
 
-    pub(crate) fn own_access(&self, client: &Client) -> OwnAccess {
+    /// Asks in the app. Without a `key`, which tells who the client is, it
+    /// remembers nothing: any program can take the name of another.
+    pub(crate) fn own_access(&self, key: Option<String>, client: &Client) -> OwnAccess {
         OwnAccess {
-            client_id: client.id.clone(),
+            grants: if key.is_some() {
+                Arc::clone(&self.grants)
+            } else {
+                Arc::new(GrantFile::new(None))
+            },
+            client_id: key.unwrap_or_default(),
             client_name: client.name.clone(),
-            grants: Arc::clone(&self.grants),
             asker: self.asker.clone(),
         }
     }
@@ -273,9 +279,9 @@ impl Shared {
         if call.access.is_none() && effect_of(action) == Effect::Destroy {
             self.confirm(&call.client, action, &arguments).await?;
         }
-        let access = call
-            .access
-            .unwrap_or_else(|| Arc::new(self.own_access(&call.client)));
+        let access = call.access.unwrap_or_else(|| {
+            Arc::new(self.own_access(Some(call.client.id.clone()), &call.client))
+        });
         let context = ActionContext {
             client: call.client,
             cancel: call.cancel,
