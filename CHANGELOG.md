@@ -9,8 +9,11 @@
   `#[derive(ActionValue)]`). On Linux through the App Actions broker, and on
   the command line of every desktop. It also runs without a window, and asks
   the person which document a client may use.
+  On Android 16 the same actions are `AppFunctions`, and on iOS 16 App
+  Intents for Siri and Shortcuts, once the app hosts `SystemActions`.
 - `istmo-build`: `[app.actions]` writes the manifest of those actions from
-  their source to `app-actions/<app id>.json`.
+  their source to `app-actions/<app id>.json`, their `AppFunctions` metadata
+  to the Android assets, and their App Intents in Swift.
 - `istmo-notifications` (Linux): `LinuxOptions::with_app_name`, the name
   the notification server shows instead of the app id.
 - `istmo-notifications` (Linux): `LinuxOptions::with_connection`, for an

@@ -20,6 +20,8 @@ pub trait NoteActions {
 | --- | --- |
 | Linux | [App Actions](interfaces/) over D-Bus, through its broker |
 | Linux, macOS, Windows | the command line: `<app> actions list`, `describe`, `run` |
+| Android 16 | `AppFunctions`, for the assistants that the system lets in |
+| iOS 16 | App Intents, for Siri, Shortcuts and Spotlight |
 
 ## What to know
 
@@ -39,6 +41,12 @@ pub trait NoteActions {
   goes through it. Without one, `Builder::open_command_line` lets the person
   open it to every program of theirs.
 - **Runs are threads.** An action may block. At most 16 run at once.
+
+- **Phones know the actions when the app is built.** Those that a plugin of
+  the app adds later go through two fixed ones, `list-more-actions` and
+  `run-more-action`. The app hosts `SystemActions`. Neither phone has run it
+  yet: the code is compiled against the Android 16 SDK and against stubs of
+  App Intents.
 
 `interfaces/` has the two D-Bus interfaces, copied from the specification. The
 tests compare what the crate serves with them.

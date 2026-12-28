@@ -526,7 +526,8 @@ file through its CDN, which may lag up to a day.
 ### `[app.actions]`
 
 What the app offers with the [`istmo-app-actions`](/istmo/plugins/app-actions/)
-plugin. The build reads the trait and writes `app-actions/<app id>.json`.
+plugin. The build reads the trait and writes `app-actions/<app id>.json`,
+`istmo_app_functions.xml` for Android and `AppActionIntents.swift` for iOS.
 Needs `[app] id`.
 
 ```toml

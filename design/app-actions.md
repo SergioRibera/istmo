@@ -232,9 +232,20 @@ turns on "keep in sync". Reading one note should not open the network.
   command line, which the person may open to every program instead.
 - JSON is `serde_json` without derives.
 
+- Phones have one contract, `istmo.app_actions`, with one method that takes and
+  returns a JSON text. The native code needs no generated types, and a change
+  of the actions touches only the declarations.
+- Android uses the platform API and not Jetpack's, which asks for a newer
+  Gradle plugin, Kotlin and KSP. `istmo-build` writes the metadata that KSP
+  would. An assistant is told apart by its package and its certificate.
+- iOS gets one Swift type for each action, because Xcode reads the source.
+- `Implements=` and the D-Bus service file come from `info.extraFiles` of
+  nix-bundle-app.
+
 ## Open
 
-- Packaging: `info.extraFiles` of nix-bundle-app can place the manifest and
-  the D-Bus service file. `Implements=` in the desktop entry has to be checked.
-- Whether AppFunctions accepts XML not made by KSP.
+- Nothing ran on a phone: whether Android indexes metadata that KSP did not
+  make, and whether Xcode reads the generated intents.
 - Whether `adb` can run a function, to test from a computer.
+- The Flatpak of nix-bundle-app does not copy the manifest nor the D-Bus
+  service file.

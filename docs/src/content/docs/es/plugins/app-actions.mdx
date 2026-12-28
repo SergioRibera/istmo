@@ -13,7 +13,9 @@ trait de Rust.
 | ---------- | ----------- |
 | Linux | la especificación App Actions por D-Bus, a través de su broker |
 | Linux, macOS, Windows | la línea de comandos de la app |
-| Android, iOS, web | todavía nada |
+| Android 16 | `AppFunctions`, para los asistentes que el sistema deja entrar |
+| iOS 16 | App Intents, para Siri, Atajos y Spotlight |
+| Web | nada |
 
 ## Instalar
 
@@ -143,6 +145,30 @@ let note = context
 - Lo que un cliente dice de sí mismo no prueba nada. Sin un id del broker no se
   recuerda nada, y tampoco para la línea de comandos, donde cualquier programa
   puede tomar cualquier nombre con `--client`.
+
+## Teléfonos
+
+La compilación le declara las acciones al sistema: los metadatos de
+`AppFunctions` entre los assets de Android, y un App Intent en Swift por cada
+acción. La app aloja lo que las ejecuta:
+
+```rust
+istmo::runtime!(hosts: [istmo_app_actions::SystemActions => actions()]);
+```
+
+- El sistema conoce las acciones al compilar la app. Con `dynamic = true`,
+  `list-more-actions` y `run-more-action` llegan a las que aparecen después.
+- Marca con `files` una acción cuyo resultado son sus archivos, y con `opens_app`
+  una que muestra algo en la app: `#[action(title = "Export", effect = "read", files)]`.
+  Android no recibe ninguna de las dos, ni las que necesitan un archivo:
+  `AppFunctions` no puede pasar archivos, y una app en segundo plano no puede
+  abrir su ventana.
+- En iOS el sistema muestra la pregunta y la app recuerda el «sí». En Android lo
+  hace el `Asker` de la app, así que un asistente espera a que la persona abra la
+  app, y recibe un rechazo cuando no hay a quién preguntar.
+- Android necesita `compileSdk = 36`. Las versiones anteriores del sistema lo
+  ignoran todo.
+- `Builder::with_question_text` da las palabras de las preguntas en otros idiomas.
 
 ## Línea de comandos
 

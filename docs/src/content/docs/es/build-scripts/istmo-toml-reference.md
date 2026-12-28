@@ -538,7 +538,8 @@ descarga el archivo a través de su CDN, que puede tardar hasta un día.
 
 Lo que la app ofrece con el plugin
 [`istmo-app-actions`](/istmo/es/plugins/app-actions/). La compilación lee el
-trait y escribe `app-actions/<id de la app>.json`. Necesita `[app] id`.
+trait y escribe `app-actions/<id de la app>.json`, `istmo_app_functions.xml` para
+Android y `AppActionIntents.swift` para iOS. Necesita `[app] id`.
 
 ```toml
 [app.actions]

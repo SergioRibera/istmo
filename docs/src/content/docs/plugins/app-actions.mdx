@@ -1,6 +1,6 @@
 ---
 title: App actions
-description: Offer what the app does to launchers, scripts, assistants and AI agents, over D-Bus on Linux and on the command line of every desktop.
+description: Offer what the app does to launchers, scripts, assistants and AI agents, over D-Bus on Linux, on the command line of every desktop, and through AppFunctions and App Intents on phones.
 sidebar:
   order: 14
 ---
@@ -12,7 +12,9 @@ person in control. The app declares its actions once, as a Rust trait.
 | -------- | --------------- |
 | Linux | the App Actions specification over D-Bus, through its broker |
 | Linux, macOS, Windows | the command line of the app |
-| Android, iOS, web | nothing yet |
+| Android 16 | `AppFunctions`, for the assistants that the system lets in |
+| iOS 16 | App Intents, for Siri, Shortcuts and Spotlight |
+| Web | nothing |
 
 ## Install
 
@@ -141,6 +143,29 @@ let note = context
 - What a client says of itself is no proof. Without an id from the broker,
   nothing is remembered, and neither for the command line, where any program
   can take any name with `--client`.
+
+## Phones
+
+The build declares the actions to the system: `AppFunctions` metadata among the
+Android assets, and one App Intent for each action in Swift. The app hosts what
+runs them:
+
+```rust
+istmo::runtime!(hosts: [istmo_app_actions::SystemActions => actions()]);
+```
+
+- The system knows the actions when the app is built. With `dynamic = true`,
+  `list-more-actions` and `run-more-action` reach those that appear later.
+- Mark with `files` an action whose result is its files, and with `opens_app` one
+  that shows something in the app: `#[action(title = "Export", effect = "read", files)]`.
+  Android gets neither, nor those that need a file: `AppFunctions` cannot pass
+  files, and an app in the background cannot open its window.
+- On iOS the system shows the question and the app remembers "yes". On Android
+  the `Asker` of the app does it, so an assistant has to wait for the person to
+  open the app, and gets a refusal when nobody can be asked.
+- Android needs `compileSdk = 36`. Older versions of the system ignore it all.
+- `Builder::with_question_text` gives the words of the questions in other
+  languages.
 
 ## Command line
 
