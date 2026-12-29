@@ -48,5 +48,5 @@ pub trait NoteActions {
   yet: the code is compiled against the Android 16 SDK and against stubs of
   App Intents.
 
-`interfaces/` has the two D-Bus interfaces, copied from the specification. The
+`interfaces/` has the three D-Bus interfaces, copied from the specification. The
 tests compare what the crate serves with them.

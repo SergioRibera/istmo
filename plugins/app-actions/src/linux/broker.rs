@@ -2,13 +2,13 @@
 
 use zbus::Connection;
 
-use super::wire::{self, Broker1Proxy, Error, MOST_FILES, Sent};
+use super::wire::{self, Access1Proxy, Broker1Proxy, Error, MOST_FILES, Sent};
 use crate::access::{AccessBackend, OwnAccess};
 use crate::endpoint::RunRequest;
 use crate::{Access, ActionError, BoxFuture, Grants, Offer, Outcome};
 
-/// Asks through the broker, or in a window of the app when the broker is
-/// older than that.
+/// Asks through the broker, or in a window of the app when the broker does
+/// not implement access.
 #[derive(Debug)]
 pub(super) struct BrokerAccess {
     pub(super) connection: Connection,
@@ -17,8 +17,8 @@ pub(super) struct BrokerAccess {
 }
 
 impl BrokerAccess {
-    async fn broker(&self) -> Result<Broker1Proxy<'_>, ActionError> {
-        Broker1Proxy::new(&self.connection)
+    async fn broker(&self) -> Result<Access1Proxy<'_>, ActionError> {
+        Access1Proxy::new(&self.connection)
             .await
             .map_err(|error| Error::ZBus(error).into())
     }
@@ -48,7 +48,9 @@ impl AccessBackend for BrokerAccess {
                 .request_access(&self.invocation, &asked, options)
                 .await;
             match granted {
-                Err(error) if error.is_unknown_method() => self.own.request(offers, multiple).await,
+                Err(error) if error.is_not_implemented() => {
+                    self.own.request(offers, multiple).await
+                }
                 granted => Ok(granted?),
             }
         })
@@ -57,7 +59,7 @@ impl AccessBackend for BrokerAccess {
     fn list(&self) -> BoxFuture<'_, Result<Grants, ActionError>> {
         Box::pin(async move {
             match self.broker().await?.list_access(&self.invocation).await {
-                Err(error) if error.is_unknown_method() => self.own.list().await,
+                Err(error) if error.is_not_implemented() => self.own.list().await,
                 granted => Ok(granted?
                     .into_iter()
                     .filter_map(|(resource, access)| Some((resource, Access::parse(&access)?)))
@@ -78,7 +80,7 @@ impl AccessBackend for BrokerAccess {
                 .add_access(&self.invocation, &new)
                 .await;
             match added {
-                Err(error) if error.is_unknown_method() => self.own.add(created).await,
+                Err(error) if error.is_not_implemented() => self.own.add(created).await,
                 added => Ok(added?),
             }
         })

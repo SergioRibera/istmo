@@ -197,13 +197,13 @@ impl Person {
     }
 }
 
-/// A broker that grants the last offer. An old one knows nothing of access.
+/// A broker that grants the last offer.
 #[derive(Default)]
 struct Broker(Mutex<Vec<(String, String)>>);
 
 type Offers = Vec<(String, String, String)>;
 
-#[interface(name = "io.github.app_actions.Broker1")]
+#[interface(name = "io.github.app_actions.Access1")]
 #[expect(
     clippy::unused_self,
     clippy::needless_pass_by_value,
@@ -237,7 +237,7 @@ impl Broker {
     }
 }
 
-/// It has the interface, without the methods for access.
+/// It has the main interface and not the one for access.
 struct OldBroker(Mutex<Vec<String>>);
 
 #[interface(name = "io.github.app_actions.Broker1")]

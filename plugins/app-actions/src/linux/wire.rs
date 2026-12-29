@@ -26,9 +26,11 @@ pub(super) enum Error {
 }
 
 impl Error {
-    /// The broker is older than the method.
-    pub(super) fn is_unknown_method(&self) -> bool {
-        self.is_method_error("org.freedesktop.DBus.Error.UnknownMethod")
+    /// The broker does not implement that part of the specification. The name
+    /// depends on its D-Bus library.
+    pub(super) fn is_not_implemented(&self) -> bool {
+        self.is_method_error("org.freedesktop.DBus.Error.UnknownInterface")
+            || self.is_method_error("org.freedesktop.DBus.Error.UnknownMethod")
     }
 
     /// There is no broker, nor a way to start one.
@@ -150,6 +152,15 @@ pub(super) trait Broker1 {
         arguments: &str,
         options: Sent,
     ) -> Result<Received, Error>;
+}
+
+/// Which part of the app a client may use. A broker may not serve it.
+#[proxy(
+    interface = "io.github.app_actions.Access1",
+    default_service = "io.github.app_actions.Broker",
+    default_path = "/io/github/app_actions/Broker"
+)]
+pub(super) trait Access1 {
     fn request_access(
         &self,
         invocation: &str,

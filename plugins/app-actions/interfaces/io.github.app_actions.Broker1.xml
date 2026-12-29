@@ -28,24 +28,6 @@
     <method name="Cancel">
       <arg name="invocation" type="s" direction="in"/>
     </method>
-    <method name="RequestAccess">
-      <arg name="invocation" type="s" direction="in"/>
-      <arg name="offers" type="a(sss)" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In1" value="QList&lt;AccessOffer&gt;"/>
-      <arg name="options" type="a{sv}" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In2" value="QVariantMap"/>
-      <arg name="granted" type="as" direction="out"/>
-    </method>
-    <method name="ListAccess">
-      <arg name="invocation" type="s" direction="in"/>
-      <arg name="granted" type="a(ss)" direction="out"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QList&lt;AccessGrant&gt;"/>
-    </method>
-    <method name="AddAccess">
-      <arg name="invocation" type="s" direction="in"/>
-      <arg name="created" type="a(ss)" direction="in"/>
-      <annotation name="org.qtproject.QtDBus.QtTypeName.In1" value="QList&lt;AccessGrant&gt;"/>
-    </method>
     <signal name="Progress">
       <arg name="invocation" type="s"/>
       <arg name="fraction" type="d"/>
