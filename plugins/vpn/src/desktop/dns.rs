@@ -19,8 +19,9 @@
 //! domains to [`SystemDns::upstreams`].
 //!
 //! [`DnsRouting::search_domain`] also completes short names (`laptop` for
-//! `laptop.acme.internal`) on every Linux backend; macOS and Windows only
-//! route the domain.
+//! `laptop.acme.internal`): through the backend on Linux, a resolver file
+//! on macOS and the tunnel adapter's `SearchList` on Windows, which ignores
+//! it when a policy sets a search list for the whole computer.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -117,8 +118,7 @@ impl DnsRouting {
 
     /// [`DnsRouting::domain`], and names without a dot are also looked up
     /// under `domain`: `laptop` finds `laptop.acme.internal`. The search
-    /// domains of the system are kept. Linux only; elsewhere the domain is
-    /// routed and short names stay as they were.
+    /// domains of the system are kept.
     #[must_use]
     pub fn search_domain(self, domain: impl AsRef<str>) -> Self {
         let domain = normalize_domain(domain.as_ref());

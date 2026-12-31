@@ -2,7 +2,8 @@
 //!
 //! * Split DNS: one `/etc/resolver/<domain>` file per domain
 //!   ([`super::resolver_files`]), which `mDNSResponder` picks up at once and
-//!   which takes a port.
+//!   which takes a port. The search domains go in one more file,
+//!   `search.<interface>`, with a `search` line and no server.
 //! * Default resolver: the primary network service's DNS in the
 //!   `SystemConfiguration` dynamic store (`State:/Network/Service/<id>/DNS`)
 //!   gets the resolver as its only `ServerAddresses` (and `ServerPort`),
@@ -176,10 +177,21 @@ pub(super) async fn apply(
         service: None,
     };
     let contents = resolver_files::render(interface.name(), routing.resolver());
-    for domain in routing.domains() {
-        let path = resolver_files::path(Path::new(RESOLVER_DIR), domain);
+    let search = resolver_files::render_search(interface.name(), routing.search_domains())
+        .map(|contents| (resolver_files::search_name(interface.name()), contents));
+    let files = routing
+        .domains()
+        .iter()
+        .map(|domain| (domain.as_str(), contents.as_str()))
+        .chain(
+            search
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str())),
+        );
+    for (name, contents) in files {
+        let path = resolver_files::path(Path::new(RESOLVER_DIR), name);
         record.push(journal, "resolver-file", path.display())?;
-        match resolver_files::write(Path::new(RESOLVER_DIR), domain, &contents) {
+        match resolver_files::write(Path::new(RESOLVER_DIR), name, contents) {
             Ok(path) => applied.files.push(path),
             Err(source) => {
                 let _ = revert_applied(&mut applied);
