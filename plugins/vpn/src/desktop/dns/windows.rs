@@ -1,6 +1,7 @@
 //! Windows system DNS: NRPT rules route the domains (and `.` for the
 //! default route) to the resolver, and the tunnel adapter's `NameServer`
-//! lists it, so the DNS Client service sends matching names there.
+//! lists it, so the DNS Client service sends matching names there. The
+//! adapter's `SearchList` holds the search domains.
 //!
 //! Rules go to the local `DnsPolicyConfig` key, or to the Group Policy one
 //! when that holds rules (Windows then ignores local rules). After each
@@ -286,6 +287,8 @@ pub(crate) struct Applied {
     policy: bool,
     /// `(key, previous NameServer)`.
     name_server: Option<(String, Option<String>)>,
+    /// `(key, previous SearchList)`.
+    search: Vec<(String, Option<String>)>,
 }
 
 #[expect(clippy::unused_async, reason = "same signature as the D-Bus backends")]
@@ -311,6 +314,7 @@ pub(super) async fn apply(
         rules: Vec::new(),
         policy,
         name_server: None,
+        search: Vec::new(),
     };
     let result = apply_into(interface, routing, journal, record, parent, &mut applied);
     refresh(policy);
@@ -341,8 +345,9 @@ fn apply_into(
                 .map_err(|code| win32_error("write an NRPT rule", code))?;
         }
     }
+    let guid = interface_guid(interface.luid())?;
     let base = if server.is_ipv6() { TCPIP6 } else { TCPIP };
-    let path = format!(r"{base}\{}", interface_guid(interface.luid())?);
+    let path = format!(r"{base}\{guid}");
     let key =
         Key::create(&path).map_err(|code| win32_error("open the adapter's TCP/IP key", code))?;
     let previous = key.get_string("NameServer");
@@ -353,21 +358,40 @@ fn apply_into(
     )?;
     applied.name_server = Some((path, previous));
     key.set("NameServer", &RegValue::Sz(server.to_string()))
-        .map_err(|code| win32_error("set the adapter's name server", code))
+        .map_err(|code| win32_error("set the adapter's name server", code))?;
+    let Some(list) = nrpt::search_list(routing) else {
+        return Ok(());
+    };
+    for base in [TCPIP, TCPIP6] {
+        let path = format!(r"{base}\{guid}");
+        let key = Key::create(&path)
+            .map_err(|code| win32_error("open the adapter's TCP/IP key", code))?;
+        let previous = key.get_string("SearchList");
+        record.push(
+            journal,
+            "search-list",
+            format!("{path}|{}", previous.as_deref().unwrap_or("-")),
+        )?;
+        applied.search.push((path, previous));
+        key.set("SearchList", &RegValue::Sz(list.clone()))
+            .map_err(|code| win32_error("set the adapter's search list", code))?;
+    }
+    Ok(())
 }
 
-fn restore_name_server(path: &str, previous: Option<&str>) -> Result<(), DnsError> {
+/// Puts a value of an adapter's key back; the adapter may be gone.
+fn restore_value(path: &str, name: &str, previous: Option<&str>) -> Result<(), DnsError> {
     let Ok(key) = Key::open(path) else {
         return Ok(());
     };
     previous.map_or_else(
         || {
-            key.delete_value("NameServer");
+            key.delete_value(name);
             Ok(())
         },
         |value| {
-            key.set("NameServer", &RegValue::Sz(value.to_owned()))
-                .map_err(|code| win32_error("restore the adapter's name server", code))
+            key.set(name, &RegValue::Sz(value.to_owned()))
+                .map_err(|code| win32_error("restore the adapter's DNS settings", code))
         },
     )
 }
@@ -380,9 +404,14 @@ fn revert_applied(applied: &mut Applied) -> Result<(), DnsError> {
         }
     }
     if let Some((path, previous)) = applied.name_server.take()
-        && let Err(e) = restore_name_server(&path, previous.as_deref())
+        && let Err(e) = restore_value(&path, "NameServer", previous.as_deref())
     {
         first.get_or_insert(e);
+    }
+    for (path, previous) in std::mem::take(&mut applied.search) {
+        if let Err(e) = restore_value(&path, "SearchList", previous.as_deref()) {
+            first.get_or_insert(e);
+        }
     }
     refresh(applied.policy);
     first.map_or(Ok(()), Err)
@@ -482,9 +511,11 @@ pub(super) async fn recover(record: &Record, _journal: &Journal) -> Result<(), D
             delete_tree(parent, name)?;
         }
     }
-    for value in record.values("name-server") {
-        if let Some((path, previous)) = value.split_once('|') {
-            restore_name_server(path, (previous != "-").then_some(previous))?;
+    for (entry, name) in [("name-server", "NameServer"), ("search-list", "SearchList")] {
+        for value in record.values(entry) {
+            if let Some((path, previous)) = value.split_once('|') {
+                restore_value(path, name, (previous != "-").then_some(previous))?;
+            }
         }
     }
     refresh(policy);
@@ -512,7 +543,13 @@ pub(super) async fn intact(
         Key::open(path)
             .is_ok_and(|key| key.get_string("NameServer").as_deref() == Some(server.as_str()))
     });
-    Ok(Some(rules && name_server))
+    let search = nrpt::search_list(routing).is_none_or(|list| {
+        applied.search.iter().all(|(path, _)| {
+            Key::open(path)
+                .is_ok_and(|key| key.get_string("SearchList").as_deref() == Some(list.as_str()))
+        })
+    });
+    Ok(Some(rules && name_server && search))
 }
 
 /// Keys whose subtrees hold what this backend writes.

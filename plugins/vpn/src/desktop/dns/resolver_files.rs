@@ -24,6 +24,22 @@ pub(crate) fn render(interface: &str, resolver: SocketAddr) -> String {
     text
 }
 
+/// The resolver file that adds `domains` to the system's search list, for
+/// names without a dot; `None` without any.
+pub(crate) fn render_search(interface: &str, domains: &[String]) -> Option<String> {
+    (!domains.is_empty()).then(|| {
+        format!(
+            "{MARKER} for {interface}; removed when it stops.\nsearch {}\n",
+            domains.join(" ")
+        )
+    })
+}
+
+/// The name of the search file: no domain anybody resolves.
+pub(crate) fn search_name(interface: &str) -> String {
+    format!("search.{interface}")
+}
+
 /// Whether the file at `path` is one of ours (or missing).
 pub(crate) fn ours_or_missing(path: &Path) -> io::Result<bool> {
     match fs::read_to_string(path) {
@@ -82,6 +98,16 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_file_names_the_domains_and_no_server() {
+        assert_eq!(render_search("utun4", &[]), None);
+        let text = render_search("utun4", &["acme.internal".into(), "b.example".into()]).unwrap();
+        assert!(text.starts_with(MARKER));
+        assert!(text.ends_with("\nsearch acme.internal b.example\n"));
+        assert!(!text.contains("nameserver"));
+        assert_eq!(search_name("utun4"), "search.utun4");
+    }
 
     #[test]
     fn writes_replaces_and_removes_only_its_own_files() {

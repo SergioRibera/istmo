@@ -11,6 +11,8 @@
   has one owner: the app and the notification portal's actions now share
   it, so other programs reach the app and a click still starts it when it
   is closed.
+- `istmo-vpn` (macOS, Windows): `DnsRouting::search_domain` completes names
+  without a dot there too, as on Linux.
 - `istmo-vpn` (desktop): `desktop::HostSecurity`, what the computer says
   about its protection: system volume encrypted, firewall on, screen lock
   of everyone signed in, last system update (Linux, macOS, Windows).

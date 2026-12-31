@@ -77,6 +77,13 @@ pub(crate) fn rule_values(namespaces: &[String], server: IpAddr) -> Vec<(&'stati
     ]
 }
 
+/// The adapter's `SearchList`: the domains Windows appends to names without
+/// a dot; `None` without any.
+pub(crate) fn search_list(routing: &DnsRouting) -> Option<String> {
+    let domains = routing.search_domains();
+    (!domains.is_empty()).then(|| domains.join(","))
+}
+
 /// The subkey name of rule `n` for the interface with `luid`.
 pub(crate) fn rule_name(luid: u64, n: usize) -> String {
     format!("{{istmo-vpn-{luid:016x}-{n}}}")
@@ -125,6 +132,19 @@ mod tests {
         assert_eq!(rule_name(0xab, 1), "{istmo-vpn-00000000000000ab-1}");
         assert!(LOCAL_KEY.ends_with(r"Dnscache\Parameters\DnsPolicyConfig"));
         assert!(POLICY_KEY.ends_with(r"DNSClient\DnsPolicyConfig"));
+    }
+
+    #[test]
+    fn lists_the_search_domains() {
+        let routing = DnsRouting::new("100.100.100.100:53".parse().unwrap()).domain("a.example");
+        assert_eq!(search_list(&routing), None);
+        let routing = routing
+            .search_domain("acme.internal")
+            .search_domain("b.example");
+        assert_eq!(
+            search_list(&routing).as_deref(),
+            Some("acme.internal,b.example")
+        );
     }
 
     #[test]
